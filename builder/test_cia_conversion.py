@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,21 @@ class SeedPrompt(unittest.TestCase):
                 seeddb.write_bytes(bytes(16))
                 decrypt.use_keys('')
                 self.assertEqual(seen, [bytes(16)])
+
+    def test_padded_seed_database_in_a_chosen_folder_is_used(self):
+        # A seeddb.bin padded past its last seed (as some tools write it) was skipped after 2.0.1, and every game needing a seed then
+        # failed to open; pyctr reads such a file fine.
+        import decrypt
+        import pyctr.crypto.seeddb as upstream
+
+        padded = struct.pack('<I', 1) + bytes(12) + bytes(range(32)) + bytes(0x1E0)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=False):
+            (Path(directory) / 'seeddb.bin').write_bytes(padded)
+            seen = []
+            with patch.object(upstream, 'load_seeddb', side_effect=lambda source: seen.append(source.read())):
+                decrypt.use_keys(directory)
+            self.assertEqual(os.environ.get('SEEDDB_PATH'), str(Path(directory) / 'seeddb.bin'))
+            self.assertEqual(seen, [padded])
 
     def test_dlc_checks_later_present_content_for_encryption(self):
         import dumps
