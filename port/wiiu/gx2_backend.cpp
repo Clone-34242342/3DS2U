@@ -5789,6 +5789,10 @@ void menu_input(u32 pressed, bool toggle) {
         screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
         wiiu::settings_due = true;
     }
+    if (menu_item == rows.keyboard && (dir || (pressed & VPAD_BUTTON_A))) {  // the keyboard a game asks for, from its next request
+        g_settings.keyboard = (std::clamp(g_settings.keyboard, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
+        wiiu::settings_due = true;
+    }
 #endif
 #ifdef RECOMP_RESUMABLE
     if (pressed & VPAD_BUTTON_A) {
@@ -5959,8 +5963,8 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     snprintf(res, sizeof res, "%dp", g_settings.resolution);
     if (cap_fps) snprintf(cap, sizeof cap, "%u fps", (unsigned)cap_fps);
     else snprintf(cap, sizeof cap, "Off");
-    const char *labels[18] = {"Back to Game", "Game Speed", "Volume", "Language", "TV Display", "GamePad Display", "Resolution", "FPS Counter", "Frame Limit"};
-    const char *values[18] = {"", speed, vol, k_languages[menu_language()], k_tv_layouts[tv_layout % screens::kTvLayouts],
+    const char *labels[20] = {"Back to Game", "Game Speed", "Volume", "Language", "TV Display", "GamePad Display", "Resolution", "FPS Counter", "Frame Limit"};
+    const char *values[20] = {"", speed, vol, k_languages[menu_language()], k_tv_layouts[tv_layout % screens::kTvLayouts],
                               k_pad_layouts[pad_layout % screens::kPadLayouts], res, g_settings.show_fps ? "On" : "Off", cap};
     if (cap_game && has_darkmoon_profile()) {
         const char *modes[] = {"Balanced", "Sharp", "Fast"};
@@ -5974,6 +5978,9 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
 #endif
     labels[rows.smooth] = "Screen Filter";
     values[rows.smooth] = screen_smooth.load(std::memory_order_relaxed) ? "Smooth" : "Sharp";
+    static const char *const k_keyboards[3] = {"3Dii U", "Wii U", "Off (Game's Text)"};
+    labels[rows.keyboard] = "Keyboard";
+    values[rows.keyboard] = k_keyboards[std::clamp(g_settings.keyboard, 0, 2)];
     labels[rows.network] = "Network Settings";
     labels[rows.backup] = "Back Up Save to SD Card";
     labels[rows.restore] = confirm == rows.restore ? "Confirm Restore Next Start" : "Restore Newest Backup Next Start";
@@ -6527,6 +6534,8 @@ static constexpr float KB_NUMPAD_OFFSET = 90;
 static std::mutex kb_m;
 static std::atomic<bool> kb_active;
 static bool kb_network;
+// the game's request went to the Wii U's own keyboard (network_keyboard.cpp; the menu's KEYBOARD: WII U), which keeps it until taken
+static std::atomic<bool> kb_native;
 static int kb_row = 1, kb_col = 0;
 static bool kb_shift;
 static std::string kb_text;
@@ -6588,11 +6597,20 @@ static int kb_press(int row, int col) {
     return 0;
 }
 
-bool keyboard_open() { return kb_active; }
+bool keyboard_open() { return kb_active || kb_native; }
 
 void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
     int choice = 0;
     std::string result;
+    if (kb_native) {  // the Wii U's keyboard (or the overlay standing in for it, below) has the game's text
+        bool ok = false;
+        if (network_keyboard::take(result, ok)) {
+            kb_native = false;
+            swkbd::finish(result, ok);
+            return;
+        }
+    }
+    bool skip = false;  // KEYBOARD: OFF: the game's own text, at once
     {
         std::lock_guard<std::mutex> lock(kb_m);
         if (!kb_active) {
@@ -6600,19 +6618,31 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
                 kb_req={};kb_req.hint=network_keyboard::label();kb_req.initial=network_keyboard::initial();
                 kb_req.max_len=network_keyboard::limit();kb_req.password=network_keyboard::secret();kb_req.numpad=network_keyboard::numeric();kb_req.can_cancel=true;
                 kb_text=kb_req.initial;kb_network=true;kb_active=true;kb_row=kb_req.numpad?0:1;kb_col=0;kb_shift=false;
-            } else if (swkbd::pending(&kb_req)) {
+            } else if (!kb_native && swkbd::pending(&kb_req)) {
                 kb_network=false;
-                size_t n = std::min<size_t>(kb_req.initial.size(), 63);
-                while (n && ((unsigned char)kb_req.initial[n] & 0xc0) == 0x80) --n;
-                kb_text.assign(kb_req.initial, 0, n);
-                kb_row = kb_req.numpad ? 0 : 1;
-                kb_col = 0;
-                kb_shift = !kb_req.numpad;
-                kb_active = true;
+                const int mode = g_settings.keyboard;
+                if (mode == 2 && kb_confirmable(kb_req, kb_req.initial)) {
+                    result = kb_req.initial;  // (finished below, out of the lock)
+                    skip = true;
+                } else if (mode == 1) {
+                    network_keyboard::request(kb_req.hint, kb_req.initial, kb_req.max_len > 0 ? kb_req.max_len : 63, kb_req.password,
+                                              kb_req.numpad, true);
+                    kb_native = true;
+                } else {
+                    size_t n = std::min<size_t>(kb_req.initial.size(), 63);
+                    while (n && ((unsigned char)kb_req.initial[n] & 0xc0) == 0x80) --n;
+                    kb_text.assign(kb_req.initial, 0, n);
+                    kb_row = kb_req.numpad ? 0 : 1;
+                    kb_col = 0;
+                    kb_shift = !kb_req.numpad;
+                    kb_active = true;
+                }
             }
-            return;
+            if (!skip) return;
+            choice = 1;  // confirmed as it came
         }
-        if (touch_began) {
+        if (skip) {
+        } else if (touch_began) {
             const float top = KB_Y + (kb_req.numpad ? KB_NUMPAD_OFFSET : 0);
             if (x >= KB_X && x < KB_X + KB_COLS * KB_W && y >= top) {
                 const int c = (int)((x - KB_X) / KB_W), r = (int)((y - top) / KB_H);
@@ -6644,13 +6674,23 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
             else if (pressed & VPAD_BUTTON_X) choice = kb_press(4, 2);    // space
             else if (pressed & VPAD_BUTTON_PLUS) choice = kb_press(4, 8); // OK
         }
-        if (choice) {
+        if (choice && !skip) {
             if (choice > 0) result = std::move(kb_text);
             else kb_text.clear();
             kb_active = false;
         }
     }
     if (choice) {if(kb_network){kb_network=false;network_keyboard::fallback_finish(result,choice>0);}else swkbd::finish(result,choice>0);}
+}
+
+// the TV's or the GamePad's buffer, cleared to the keyboard's blue, for the Wii U's keyboard to draw on
+static void native_keyboard_target(bool tv) {
+    GX2ColorBuffer *cb = tv ? tv_cb : drc_cb;
+    GX2ClearColor(cb, 0.11f, 0.17f, 0.35f, 1);
+    restore_context();
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    GX2SetViewport(0, 0, (float)cb->surface.width, (float)cb->surface.height, 0, 1);
+    GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
 }
 
 static bool draw_keyboard() {
@@ -7229,7 +7269,7 @@ void gfx_pump(bool quiet) {
     }
     if (!vblank_pending) {
         // the menu, the keyboard and the Mii list are drawn at a VBlank's look only, so while one is up nothing is shown in between
-        if (!menu_is_open && !kb_active && !mii_selector_open() && present_rule.between(quiet)) {
+        if (!menu_is_open && !kb_active && !kb_native && !mii_selector_open() && present_rule.between(quiet)) {
             screen_fresh = false;
             present();
         }
@@ -7258,6 +7298,10 @@ void gfx_pump(bool quiet) {
             if(!network_keyboard::draw()) draw_keyboard();
             restore_context();
         }
+        screen_fresh = true;
+    } else if (kb_native && network_keyboard::active() && network_keyboard::draw(native_keyboard_target)) {
+        restore_context();  // the Wii U's keyboard for the game's text, on both screens
+        tv_layout_shown = -1;  // the game's next picture clears the TV first
         screen_fresh = true;
     } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
         screen_fresh = true;
@@ -7566,7 +7610,7 @@ void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty) {
     (void)tx;
     (void)ty;
     static bool held_back;
-    if (menu_is_open || kb_active || mii_selector_open()) held_back = true;
+    if (menu_is_open || kb_active || kb_native || mii_selector_open()) held_back = true;
     else if (!buttons && !touch) held_back = false;
     if (held_back) {
         buttons = 0;

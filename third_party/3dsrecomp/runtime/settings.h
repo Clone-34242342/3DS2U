@@ -40,6 +40,8 @@ struct Settings {
     int wiiu_render_mode = 2; // retain local Fast default; saved per-game choices take precedence
     bool stack_items = false;  // stacks in the pockets, for games whose profile has them (runtime/stacks.mm)
     bool smooth = true;       // Wii U: filter the presented game screens
+    int keyboard = 0;         // Wii U: the keyboard a game asks for (gx2_backend.cpp keyboard_input): 0 the GamePad overlay, 1 the Wii U's own
+                              // keyboard (the overlay where it's missing), 2 none: the game gets the text it suggested (the overlay if that can't be confirmed)
 };
 
 extern Settings g_settings;

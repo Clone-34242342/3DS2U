@@ -35,16 +35,63 @@ namespace BuilderWindow
         public static bool Dark;
         static readonly Dictionary<string, SolidColorBrush> cache = new Dictionary<string, SolidColorBrush>();
 
+        // ---- colour themes: the ring's colours, the accent and the backdrop of each, over the palette above. "d:" keys are dark-only,
+        // "l:" light-only; plain keys both. (id, name to show) in the order Settings shows them.
+        public static string Theme = "default";
+        public static readonly string[][] Themes = {
+            new[] { "default", "Default" }, new[] { "ocean", "Ocean" }, new[] { "forest", "Forest" }, new[] { "sunset", "Sunset" },
+            new[] { "berry", "Berry" }, new[] { "console", "Console white" }, new[] { "handheld", "Handheld red" } };
+        static readonly Dictionary<string, Dictionary<string, string>> themes = new Dictionary<string, Dictionary<string, string>> {
+            { "default", new Dictionary<string, string>() },
+            { "ocean", new Dictionary<string, string> {
+                {"ring1","#00b4d8"},{"ring2","#0077b6"},{"ring3","#48cae4"},{"accent","#0077b6"},{"l:accentText","#005f8f"},{"d:accentText","#5fd0f2"},
+                {"l:navActive","#dff3fb"},{"d:navActive","#12384a"},{"l:bubble1","#90e0ef"},{"l:bubble2","#48cae4"},{"l:bubble3","#caf0f8"},
+                {"d:bubble1","#0b4f6c"},{"d:bubble2","#0a6a8a"},{"d:bubble3","#1d4e63"},{"l:bgTop","#e6f6fb"},{"l:bgBottom","#eef4fb"},{"d:bgTop","#0f1d26"},{"d:bgBottom","#0e1a24"} } },
+            { "forest", new Dictionary<string, string> {
+                {"ring1","#2ecc71"},{"ring2","#16a085"},{"ring3","#a3d977"},{"accent","#16a085"},{"l:accentText","#0e7a63"},{"d:accentText","#5fe0b4"},
+                {"l:navActive","#dff5ea"},{"d:navActive","#173b2b"},{"l:bubble1","#a8e6cf"},{"l:bubble2","#dcedc1"},{"l:bubble3","#ffd3b6"},
+                {"d:bubble1","#1e6b4f"},{"d:bubble2","#3d5e2a"},{"d:bubble3","#5e4630"},{"l:bgTop","#eaf7f0"},{"l:bgBottom","#f3f8ec"},{"d:bgTop","#111f19"},{"d:bgBottom","#161d14"} } },
+            { "sunset", new Dictionary<string, string> {
+                {"ring1","#ff9a3c"},{"ring2","#ff5e62"},{"ring3","#ffc94d"},{"accent","#e8590c"},{"l:accentText","#c2410c"},{"d:accentText","#ffb37a"},
+                {"l:navActive","#fff0e3"},{"d:navActive","#3d2412"},{"l:bubble1","#ffd3a5"},{"l:bubble2","#fd9e9e"},{"l:bubble3","#ffe8a3"},
+                {"d:bubble1","#7a4520"},{"d:bubble2","#7a2f35"},{"d:bubble3","#6b5520"},{"l:bgTop","#fff3ea"},{"l:bgBottom","#fdf0f3"},{"d:bgTop","#21160f"},{"d:bgBottom","#221318"} } },
+            { "berry", new Dictionary<string, string> {
+                {"ring1","#b15cff"},{"ring2","#ff4fa3"},{"ring3","#7c5cff"},{"accent","#9b3fd6"},{"l:accentText","#7a2fb0"},{"d:accentText","#d6a2ff"},
+                {"l:navActive","#f3e6fb"},{"d:navActive","#2f1f40"},{"l:bubble1","#e0b3ff"},{"l:bubble2","#ffb3d9"},{"l:bubble3","#c3b3ff"},
+                {"d:bubble1","#5a2d7a"},{"d:bubble2","#7a2d5a"},{"d:bubble3","#3d2d7a"},{"l:bgTop","#f6eefb"},{"l:bgBottom","#fbeef5"},{"d:bgTop","#1b1426"},{"d:bgBottom","#241424"} } },
+            { "console", new Dictionary<string, string> {
+                {"ring1","#3dbdd6"},{"ring2","#2fb4cc"},{"ring3","#9fdde8"},{"accent","#2fb4cc"},{"l:accentText","#1f8fa5"},{"d:accentText","#7fdcec"},
+                {"l:navActive","#e3f6f9"},{"d:navActive","#163a42"},{"l:bubble1","#d7e3e6"},{"l:bubble2","#c8f0f6"},{"l:bubble3","#eef1f0"},
+                {"d:bubble1","#2c3a3e"},{"d:bubble2","#1d4a52"},{"d:bubble3","#2a3134"},{"l:bgTop","#ffffff"},{"l:bgBottom","#eef1f0"},{"d:bgTop","#1d2326"},{"d:bgBottom","#171c1f"} } },
+            { "handheld", new Dictionary<string, string> {
+                {"ring1","#e4002b"},{"ring2","#ff5a5f"},{"ring3","#ff9aa2"},{"accent","#d6394b"},{"l:accentText","#c9283c"},{"d:accentText","#ff8a96"},
+                {"l:navActive","#fde8ea"},{"d:navActive","#4a1c24"},{"l:bubble1","#ffd1d6"},{"l:bubble2","#f0f0f0"},{"l:bubble3","#ffe3e6"},
+                {"d:bubble1","#5e1d27"},{"d:bubble2","#3a3a3a"},{"d:bubble3","#4a2a2e"},{"l:bgTop","#ffffff"},{"l:bgBottom","#f6eff0"},{"d:bgTop","#1f1517"},{"d:bgBottom","#1a1416"} } },
+        };
+
         public static Color C(string key)
         {
             string hex;
-            if (!(Dark ? dark : light).TryGetValue(key, out hex)) hex = "#ff00ff";
+            Dictionary<string, string> t;
+            if (!themes.TryGetValue(Theme, out t)) t = themes["default"];
+            if (!t.TryGetValue((Dark ? "d:" : "l:") + key, out hex) && !t.TryGetValue(key, out hex))
+                if (!(Dark ? dark : light).TryGetValue(key, out hex)) hex = "#ff00ff";
             return (Color)ColorConverter.ConvertFromString(hex);
+        }
+
+        // a theme's two colours, for its swatch in Settings
+        public static Brush Swatch(string theme)
+        {
+            var keep = Theme; Theme = theme;
+            var g = new LinearGradientBrush(C("ring1"), C("ring2"), 45);
+            Theme = keep;
+            g.Freeze();
+            return g;
         }
 
         public static SolidColorBrush B(string key)
         {
-            var k = (Dark ? "d" : "l") + key;
+            var k = (Dark ? "d" : "l") + Theme + key;
             SolidColorBrush b;
             if (!cache.TryGetValue(k, out b)) { b = new SolidColorBrush(C(key)); b.Freeze(); cache[k] = b; }
             return b;

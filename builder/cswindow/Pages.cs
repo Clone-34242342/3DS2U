@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -108,13 +109,120 @@ namespace BuilderWindow
             sub.VerticalAlignment = VerticalAlignment.Center; sub.Margin = new Thickness(0, 0, 16, 0);
             head.Children.Add(sub);
             col.Children.Add(head);
+            ContentControl tools = null;
+            tools = Live(() => LibraryTools(() => { Refresh(tools); Refresh(list); }), With(Busy, "library"));
+            libraryRedraw = () => { Refresh(tools); Refresh(list); };
+            col.Children.Add(tools);
             list = Live(LibraryView, With(Busy, "library", "libraryList", "otpOk", "sysOk", "keysOk", "keysNeeded"));
             col.Children.Add(list);
         }
 
+        // ---- the library's filter and order (kept in window-cs.json), and the button that builds every outdated game again
+        static int StatusRank(string st) { return st == "Complete" ? 0 : st == "Plays" ? 1 : st == "Limited" ? 2 : 3; }
+
+        bool Shown(object g)
+        {
+            switch (prefs.LibraryFilter)
+            {
+                case "plays": var st = Conv.F(g, "status"); return st == "Plays" || st == "Complete";
+                case "built": return Conv.FB(g, "built");
+                case "notbuilt": return !Conv.FB(g, "built");
+                case "outdated": return Conv.FB(g, "stale");
+                case "favorites": return IsFavorite(Conv.F(g, "path"));
+                default: return true;
+            }
+        }
+
+        // ---- favourites: starred games, first in every order (kept in window-cs.json by path)
+        Action libraryRedraw;
+
+        bool IsFavorite(string path) { return prefs.Favorites.Contains(path); }
+
+        void ToggleFavorite(string path)
+        {
+            Ui.Sound("select");
+            if (!prefs.Favorites.Remove(path)) prefs.Favorites.Add(path);
+            prefs.Save();
+            if (libraryRedraw != null) libraryRedraw();
+        }
+
+        UIElement Star(string path, double size)
+        {
+            bool on = IsFavorite(path);
+            var b = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size / 2), Cursor = Cursors.Hand,
+                                 Background = new SolidColorBrush(Color.FromArgb(on ? (byte)235 : (byte)150, 255, 255, 255)),
+                                 ToolTip = on ? tr("Remove from favourites") : tr("Add to favourites") };
+            b.SetValue(AutomationProperties.NameProperty, on ? tr("Remove from favourites") : tr("Add to favourites"));
+            var g = Ui.Icon(on ? "" : "", size * 0.55, "muted");
+            if (on) g.Foreground = new SolidColorBrush(Color.FromRgb(0xF2, 0xB7, 0x05));
+            b.Child = g;
+            b.MouseLeftButtonUp += (o, e) => { ToggleFavorite(path); e.Handled = true; };
+            return b;
+        }
+
+        List<object> Ordered(IEnumerable<object> games)
+        {
+            return OrderedBySort(games).OrderBy(g => IsFavorite(Conv.F(g, "path")) ? 0 : 1).ToList();  // OrderBy keeps the sort within each part
+        }
+
+        List<object> OrderedBySort(IEnumerable<object> games)
+        {
+            switch (prefs.LibrarySort)
+            {
+                case "name": return games.OrderBy(g => Conv.F(g, "name"), StringComparer.CurrentCultureIgnoreCase).ToList();
+                case "status": return games.OrderBy(g => StatusRank(Conv.F(g, "status"))).ThenBy(g => Conv.F(g, "name"), StringComparer.CurrentCultureIgnoreCase).ToList();
+                case "built": return games.OrderByDescending(g => Conv.F(g, "lastWhen")).ToList();  // "yyyy-mm-dd hh:mm" sorts as text; never built last
+                default: return games.Reverse().ToList();  // the library keeps the newest last
+            }
+        }
+
+        UIElement LibraryTools(Action redo)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 16), LastChildFill = false };
+            var all = app.L("library");
+            int stale = all.Count(g => Conv.FB(g, "stale"));
+            var chips = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            foreach (var f in new[] { new[] { "all", tr("All") }, new[] { "favorites", "★ " + tr("Favourites") }, new[] { "plays", tr("Playable") }, new[] { "built", tr("Built") }, new[] { "notbuilt", tr("Not built") },
+                                      new[] { "outdated", tr("Outdated") } })
+            {
+                var id = f[0];
+                int n = all.Count(g => { var keep = prefs.LibraryFilter; prefs.LibraryFilter = id; var r = Shown(g); prefs.LibraryFilter = keep; return r; });
+                var b = P(f[1] + "  " + n, "chip", () => { prefs.LibraryFilter = id; prefs.Save(); redo(); }, true, true, prefs.LibraryFilter == id);
+                b.Margin = new Thickness(0, 0, 6, 6);
+                chips.Children.Add(b);
+            }
+            DockPanel.SetDock(chips, System.Windows.Controls.Dock.Left);
+            row.Children.Add(chips);
+            if (stale > 0)
+            {
+                var rebuild = P(tr("Rebuild outdated") + " (" + stale + ")", "primary", () =>
+                    app.CallThen("queueOutdated", r => { if (Conv.Num(r) > 0) Go("builds"); }), !IsBusy() && !MissingFiles());
+                var label2 = new StackPanel { Orientation = Orientation.Horizontal };  // a refresh icon beside the words
+                var spin = Ui.Icon("", 15, "onAccent"); spin.Foreground = Brushes.White; spin.Margin = new Thickness(0, 1, 8, 0);
+                label2.Children.Add(spin);
+                label2.Children.Add(new TextBlock { Text = tr("Rebuild outdated") + " (" + stale + ")", VerticalAlignment = VerticalAlignment.Center });
+                rebuild.Content = label2;
+                rebuild.ToolTip = tr("Builds every game made with an older Builder again, with its own options, one after the other");
+                rebuild.Margin = new Thickness(10, 0, 0, 6);
+                DockPanel.SetDock(rebuild, System.Windows.Controls.Dock.Right);
+                row.Children.Add(rebuild);
+            }
+            var sorts = new[] { "added", "name", "status", "built" };
+            var sort = Ui.Combo(new[] { tr("Recently added"), tr("Name"), tr("Wii U status"), tr("Last built") }, Math.Max(0, Array.IndexOf(sorts, prefs.LibrarySort)),
+                                i => { prefs.LibrarySort = sorts[i]; prefs.Save(); redo(); }, 170);
+            sort.Margin = new Thickness(10, 0, 0, 6);
+            DockPanel.SetDock(sort, System.Windows.Controls.Dock.Right);
+            row.Children.Add(sort);
+            var label = Ui.Text(tr("Sort"), 13, "muted", null, false, false);
+            label.VerticalAlignment = VerticalAlignment.Center; label.Margin = new Thickness(10, 0, 0, 6);
+            DockPanel.SetDock(label, System.Windows.Controls.Dock.Right);
+            row.Children.Add(label);
+            return row;
+        }
+
         UIElement LibraryView()
         {
-            var games = app.L("library").Reverse().Where(g => gamesQuery.Length == 0 || Conv.F(g, "name").ToLower().Contains(gamesQuery.ToLower())).ToList();
+            var games = Ordered(app.L("library").Where(g => Shown(g) && (gamesQuery.Length == 0 || Conv.F(g, "name").ToLower().Contains(gamesQuery.ToLower()))));
             bool busy = IsBusy(), missing = MissingFiles();
             if (app.B("libraryList"))
             {
@@ -155,10 +263,16 @@ namespace BuilderWindow
             var col = new StackPanel { Margin = new Thickness(10) };
             var cover = Conv.F(g, "cover");
             var img = Ui.RoundImage(cover.Length > 0 ? cover : Conv.F(g, "icon"), 180, 180, 12, name, 360);
+            var pic = new Grid();
+            pic.Children.Add(img);
+            var star = Star(path, 34);
+            ((FrameworkElement)star).HorizontalAlignment = HorizontalAlignment.Left; ((FrameworkElement)star).VerticalAlignment = VerticalAlignment.Top;
+            ((FrameworkElement)star).Margin = new Thickness(8);
+            pic.Children.Add(star);
             img.Cursor = Cursors.Hand;
             img.ToolTip = tr("Open") + " " + name;
             img.MouseLeftButtonUp += (s, e) => OpenGame(path);
-            col.Children.Add(img);
+            col.Children.Add(pic);
             var info = new StackPanel { Margin = new Thickness(2, 8, 2, 0) };
             info.Children.Add(Ui.Text(name, 14, "text", FontWeights.SemiBold, false, false));
             var st = Conv.F(g, "status");
@@ -228,7 +342,13 @@ namespace BuilderWindow
             right.Children.Add(btns);
             inner.Children.Add(right);
             var mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
-            mid.Children.Add(Ui.Text(name, 24, "text", FontWeights.Black, true, false));
+            var title = new DockPanel();
+            var rowStar = Star(path, 30);
+            ((FrameworkElement)rowStar).Margin = new Thickness(0, 0, 10, 0);
+            DockPanel.SetDock(rowStar, System.Windows.Controls.Dock.Left);
+            title.Children.Add(rowStar);
+            title.Children.Add(Ui.Text(name, 24, "text", FontWeights.Black, true, false));
+            mid.Children.Add(title);
             var badges = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
             badges.Children.Add(Ui.Badge("Wii U: " + tr(st), Ui.StatusTone(st)));
             var cemu = Conv.F(g, "cemu"); if (cemu.Length == 0) cemu = "Untested";
@@ -655,7 +775,13 @@ namespace BuilderWindow
                 Action<Button> add = b => { b.Margin = new Thickness(0, 0, 8, 8); btns.Children.Add(b); };
                 if (view != "done") add(P(showLog ? tr("Hide details") : tr("Details"), "secondary", () => { showLog = !showLog; Refresh(now); }, true, false));
                 if (view == "building" && !app.B("queueRunning")) add(P(tr("Cancel"), "danger", () => app.Call("cancel"), app.B("building"), false));
-                if (view == "done") { add(P(tr("Open folder"), "primary", () => app.Call("openFolder"), !busy, false)); add(P(tr("Build another"), "secondary", () => { app.Call("back"); Go("games"); }, !busy, false)); }
+                if (view == "done")
+                {
+                    add(P(tr("Open folder"), "primary", () => app.Call("openFolder"), !busy, false));
+                    add(P(tr("Build another"), "secondary", () => { app.Call("back"); Go("games"); }, !busy, false));
+                    var last = app.L("history").FirstOrDefault();
+                    if (last != null && Conv.FB(last, "ok")) add(P(tr("How did it play?"), "ghost", () => OpenPlayReport(0, Conv.F(last, "name")), true, false));
+                }
                 if (view == "failed") add(P(tr("Back"), "secondary", () => { app.Call("back"); Go("game"); }, !busy, false));
                 c.Children.Add(btns);
                 if (showLog && view != "done") c.Children.Add(LogBox());
@@ -682,6 +808,7 @@ namespace BuilderWindow
                                     P(tr("Clear queue"), "secondary", () => app.Call("clearQueue"), !IsBusy(), false)));
                 return holder;
             }, With(Busy, "queueItems", "queuePending")));
+            col.Children.Add(Section(StatsPanel, "history"));
             col.Children.Add(Section(() =>
             {
                 var hist = app.L("history");
@@ -698,11 +825,56 @@ namespace BuilderWindow
                     Ui.Row(c, Conv.F(h, "name"), sub, ok ? "ok" : "bad", i > 0,
                            Visible(P(tr("Open folder"), "secondary", () => app.Call("openHistoryFolder", index)), ok),
                            Visible(P(tr("Report a problem"), "ghost", () => app.Call("reportProblem", index)), !ok),
+                           Visible(P(tr("How did it play?"), "ghost", () => OpenPlayReport(index, Conv.F(h, "name"))), ok),
                            P(tr("Build again"), "secondary", () => app.Call("rebuildGame", path), !busy && !missing));
                 }
                 if (hist.Length > 0) c.Children.Add(Line(P(tr("Clear history"), "ghost", () => app.Call("clearHistory"), !busy)));
                 return holder;
             }, With(Busy, "history", "otpOk", "sysOk", "keysOk", "keysNeeded")));
+        }
+
+        // ---- your statistics, from the builds the Builder remembers (gui.HISTORY_MAX, the last 40)
+        static string Duration(double seconds)
+        {
+            var t = TimeSpan.FromSeconds(seconds);
+            return t.TotalHours >= 1 ? string.Format("{0} h {1:00} min", (int)t.TotalHours, t.Minutes) : t.TotalMinutes >= 1 ? string.Format("{0} min", (int)Math.Round(t.TotalMinutes)) : string.Format("{0} s", (int)t.TotalSeconds);
+        }
+
+        UIElement StatsPanel()
+        {
+            var hist = app.L("history");
+            var holder = new StackPanel();
+            if (hist.Length == 0) return holder;
+            int ok = hist.Count(h => Conv.FB(h, "ok"));
+            double seconds = hist.Sum(h => Conv.Num(Conv.Field(h, "seconds")));
+            var okSeconds = hist.Where(h => Conv.FB(h, "ok") && Conv.Num(Conv.Field(h, "seconds")) > 0).Select(h => Conv.Num(Conv.Field(h, "seconds"))).ToList();
+            var games = hist.Select(h => Conv.F(h, "name")).Where(n => n.Length > 0).ToList();
+            var most = games.GroupBy(n => n).OrderByDescending(g => g.Count()).FirstOrDefault();
+            var c = Ui.Panel(holder, tr("Your statistics"), tr("From your last builds, as the Builder remembers them."));
+            var tiles = new UniformGrid { Columns = ActualWidth < 1100 ? 2 : 4, Margin = new Thickness(0, 6, 0, 4) };
+            Action<string, string, string> tile = (glyph, value, label) =>
+            {
+                var b = new Border { CornerRadius = new CornerRadius(18), Background = Pal.B("navActive"), Padding = new Thickness(16, 12, 16, 12), Margin = new Thickness(0, 0, 10, 10) };
+                var st = new StackPanel();
+                var top = new StackPanel { Orientation = Orientation.Horizontal };
+                var ic = Ui.Icon(glyph, 18, "accentText"); ic.Margin = new Thickness(0, 0, 8, 0); top.Children.Add(ic);
+                top.Children.Add(Ui.Text(label, 13, "muted", FontWeights.SemiBold, false, false));
+                st.Children.Add(top);
+                var v = Ui.Text(value, 28, "text", FontWeights.Black, true, false); v.Margin = new Thickness(0, 4, 0, 0);
+                st.Children.Add(v);
+                b.Child = st;
+                tiles.Children.Add(b);
+            };
+            tile("", hist.Length.ToString(), tr("Builds"));
+            tile("", Math.Round(100.0 * ok / hist.Length) + "%", tr("Succeeded"));
+            tile("", Duration(seconds), tr("Time building"));
+            tile("", games.Distinct().Count().ToString(), tr("Games"));
+            c.Children.Add(tiles);
+            var lines = new List<string>();
+            if (most != null && most.Count() > 1) lines.Add(tr("Built most") + ": " + most.Key + " (" + most.Count() + "x)");
+            if (okSeconds.Count > 0) lines.Add(tr("A build takes about") + " " + Duration(okSeconds.Average()) + (hist.Length - ok > 0 ? "  ·  " + (hist.Length - ok) + " " + tr("failed") : ""));
+            foreach (var l in lines) c.Children.Add(Ui.Text(l, 13, "muted"));
+            return holder;
         }
 
         UIElement LogBox()
@@ -808,6 +980,7 @@ namespace BuilderWindow
                     P(tr("What is this?"), "ghost", () => app.Call("explain", "otp")), P(tr("File"), "secondary", () => app.Call("chooseOtp")));
                 Ui.Row(c, tr("3DS system files"), tr(app.S("sysText")), app.B("sysOk") ? "ok" : "bad", true,
                     P(tr("What is this?"), "ghost", () => app.Call("explain", "system")), P(tr("Folder"), "secondary", () => app.Call("chooseSystem")));
+                c.Children.Add(Line(P(tr("Setup wizard"), "ghost", OpenWizard, true, true)));
                 return holder;
             }, With(Busy, "keysText", "keysOk", "keysNeeded", "otpText", "otpOk", "sysText", "sysOk")));
             var grid = new Grid();
@@ -859,6 +1032,32 @@ namespace BuilderWindow
                     b.Margin = new Thickness(0, 0, 6, 6); w.Children.Add(b);
                 }
                 c.Children.Add(w);
+                // the colour theme (Ui.cs, Pal.Themes): a swatch of its two colours and its name; kept in window-cs.json
+                var tl = Ui.Text(tr("Colour theme"), 15, "text", FontWeights.Bold, true); tl.Margin = new Thickness(0, 10, 0, 6);
+                c.Children.Add(tl);
+                var themes = new WrapPanel();
+                foreach (var t in Pal.Themes)
+                {
+                    var id = t[0];
+                    bool chosen = prefs.Theme == id;
+                    var chip = new Border { CornerRadius = new CornerRadius(18), Padding = new Thickness(6, 5, 12, 5), Margin = new Thickness(0, 0, 6, 6), Cursor = Cursors.Hand,
+                                            Background = Pal.B(chosen ? "glassStrong" : "glass"), BorderBrush = chosen ? (Brush)Pal.Ring(true) : Pal.B("glassLine"),
+                                            BorderThickness = new Thickness(chosen ? 3 : 1.5), ToolTip = tr(t[1]) };
+                    var r = new StackPanel { Orientation = Orientation.Horizontal };
+                    r.Children.Add(new Ellipse { Width = 22, Height = 22, Fill = Pal.Swatch(id), Stroke = Brushes.White, StrokeThickness = 2, Margin = new Thickness(0, 0, 8, 0) });
+                    var name = Ui.Text(tr(t[1]), 13, "text", FontWeights.SemiBold, false, false); name.VerticalAlignment = VerticalAlignment.Center;
+                    r.Children.Add(name);
+                    chip.Child = r;
+                    chip.SetValue(AutomationProperties.NameProperty, tr(t[1]));
+                    chip.MouseLeftButtonUp += (o, e) =>
+                    {
+                        Ui.Sound("select");
+                        prefs.Theme = id; prefs.Save();
+                        Dispatcher.BeginInvoke(new Action(BuildAll));  // every colour of the window, drawn again
+                    };
+                    themes.Children.Add(chip);
+                }
+                c.Children.Add(themes);
                 Ui.Row(c, tr("Notify me when a build ends"), tr("A Windows notification, when the window isn't in front"), null, true,
                     Ui.Toggle(app.B("notify"), on => app.Call("setNotify", on), tr("Notify me when a build ends")));
                 Ui.Row(c, tr("Light effects"), tr("No blur, shadows or drifting colour: easier on a slow or troublesome graphics card"), null, true,

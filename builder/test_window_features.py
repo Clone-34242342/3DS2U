@@ -38,6 +38,10 @@ try:
     holes = re.compile(r'\{(\w+)\}')
     bad = sorted(k for k, v in nl.items() if set(holes.findall(k)) != set(holes.findall(v)))
     assert not bad, f'translations whose {{holes}} differ from their English: {bad}'
+    # the C# window's texts (cswindow/*.cs, tr("...")) have theirs too
+    cs = ''.join(open(os.path.join(HERE, 'cswindow', n), encoding='utf-8').read() for n in os.listdir(os.path.join(HERE, 'cswindow')) if n.endswith('.cs'))
+    cs_missing = sorted(t.replace('\\"', '"') for t in re.findall(r'tr\("((?:[^"\\]|\\.)*)"\)', cs) if t.replace('\\"', '"') not in nl)
+    assert not cs_missing, f'lang/nl.json lacks the C# window\'s {cs_missing}'
     for key, value in gui.HELP.values():  # the Info buttons' texts have theirs
         assert key in nl and value in nl, key
     faq, faq_nl = gui.faq_for('en'), gui.faq_for('nl')
@@ -85,6 +89,24 @@ try:
     state.st['history'][0]['version'] = '0.9'
     state.refresh_library()
     assert state.library[0]['stale'], 'a game built by an older Builder is not marked'
+    # how it played: a filled-in issue on GitHub, the user's folder named by its variable; nothing for an answer it doesn't know
+    opened = []
+    from PySide6.QtGui import QDesktopServices
+    real_open = QDesktopServices.openUrl
+    QDesktopServices.openUrl = lambda url: opened.append(url.toString())
+    try:
+        state.reportPlay(0, 'great', 'about 30 fps; log in ' + os.path.join(os.path.expanduser('~'), 'x.txt'))
+        state.reportPlay(0, 'meh', '')
+    finally:
+        QDesktopServices.openUrl = real_open
+    from urllib.parse import unquote_plus
+    assert len(opened) == 1 and 'Playtest' in unquote_plus(opened[0]) and 'Plays great' in unquote_plus(opened[0]), opened
+    assert '%USERPROFILE%' in unquote_plus(opened[0]) and os.path.expanduser('~') not in unquote_plus(opened[0])
+    state.st['history'][0]['version'] = gui.VERSION  # built by this Builder: nothing outdated
+    state.refresh_library()
+    assert state.queueOutdated() == 0 and len(state.library) == 1, 'a library with nothing outdated queued something'
+    state.st['history'][0]['version'] = '0.9'
+    state.refresh_library()
     state.record(job, False, 'it stopped')
     assert not state.history[0]['ok'] and state.history[0]['detail'] == 'it stopped' and state.library[0]['built']
     state.clearHistory()
@@ -149,6 +171,30 @@ try:
             os.environ['QT_QUICK_BACKEND'] = kept_backend
     name, vendor = gui.main_graphics_card()
     assert not gui.WIN or (name and len(vendor) == 4), (name, vendor)
+    # a start that never draws its first frame (issue #124: an old settings.json from 1.0.x): the settings set aside once, the safe ones
+    # kept, the app started again with the backup named, and never a second time
+    kept_settings = open(settings, encoding='utf-8').read()
+    json.dump({'keys': os.path.join(base, 'keys'), 'otp': 'x/otp.bin', 'folder': 'D:/out', 'library': [{'path': 'a'}], 'art': {}, 'layout': 'simple'},
+              open(settings, 'w'))
+    started, ended = [], []
+    real = (gui.FROZEN, gui.subprocess.Popen, gui.os._exit)
+    try:
+        gui.FROZEN = True
+        gui.subprocess.Popen = lambda argv, env=None, **k: started.append(env)
+        gui.os._exit = lambda code: ended.append(code)
+        os.environ.pop(gui.RESET_ENV, None)
+        gui.recover_from_hang()
+        now = json.load(open(settings, encoding='utf-8'))
+        assert now == {'keys': os.path.join(base, 'keys'), 'otp': 'x/otp.bin', 'folder': 'D:/out'}, now
+        backup = started[0][gui.RESET_ENV]
+        assert ended == [0] and os.path.isfile(backup) and json.load(open(backup, encoding='utf-8'))['layout'] == 'simple'
+        os.environ[gui.RESET_ENV] = backup  # the start after: once is enough
+        gui.recover_from_hang()
+        assert len(started) == 1 and ended == [0], 'the settings were set aside twice'
+    finally:
+        gui.FROZEN, gui.subprocess.Popen, gui.os._exit = real
+        os.environ.pop(gui.RESET_ENV, None)
+        open(settings, 'w', encoding='utf-8').write(kept_settings)
     gui.watch_start(60)
     gui.watch_end()
     assert gui.watchdog is None

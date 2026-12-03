@@ -139,7 +139,7 @@ def save_settings(s):
 # so a translation can grow a piece at a time. "system" follows Windows' display language.
 LANG_DIR = os.path.join(HERE, 'lang')
 LANGUAGE_NAMES = {'en': 'English', 'nl': 'Nederlands', 'fr': 'Français', 'es': 'Español', 'de': 'Deutsch',
-                  'ja': '日本語', 'zh': '简体中文', 'ko': '한국어'}
+                  'ja': '日本語', 'zh': '简体中文', 'ko': '한국어', 'pt': 'Português (Brasil)', 'it': 'Italiano', 'ru': 'Русский', 'pl': 'Polski'}
 
 
 def ui_languages():
@@ -186,6 +186,7 @@ def faq_for(code):
 
 # ---- the compatibility list, fresh from GitHub: new playtests reach the window without a new app. Kept beside the settings with the app version
 # that fetched it, so a newer app starts again from the list it ships.
+PLAY_RESULTS = {'great': 'Plays great', 'issues': 'Plays, with issues', 'broken': "Doesn't work"}  # App.reportPlay's answers
 COMPAT_URL = 'https://raw.githubusercontent.com/J-Glitch2502/3dii-u/main/builder/compat.json'
 HISTORY_MAX = 40  # builds the Builds page remembers
 
@@ -646,6 +647,50 @@ def watch_native(main, seconds, samples=4):
             log(f'native stack of the main thread, sample {i + 1}:\n' + '\n'.join('    ' + f for f in stack))
         last = stack
         time.sleep(1.5)
+    if not first_frame.is_set():
+        recover_from_hang()
+
+
+# A window that never draws its first frame, even with Qt's software painter, was cured on players' PCs by deleting settings.json (one from
+# 1.0.x, issue #124): something in the old settings stops Qt Quick inside win.show(). The watchdog then does that for them, once: the old
+# file is kept beside as a backup, the settings a player can't easily set again stay, and the app starts anew. RESET_ENV keeps it to once.
+RESET_ENV = '3DIIU_SETTINGS_RESET'
+SAFE_SETTINGS = ('keys', 'otp', 'system', 'folder', 'card', 'target', 'sgdb_key', 'language', 'theme', 'wiiu_address', 'build_folder')
+
+
+def reset_settings():
+    """the settings set aside: settings.json copied to settings.before-reset-<time>.json, and only SAFE_SETTINGS kept. (backup, the names of
+    the settings left out); (None, []) when there's nothing to set aside"""
+    path = settings_file()
+    if not os.path.isfile(path):
+        return None, []
+    old = load_settings()
+    backup = os.path.join(os.path.dirname(path), time.strftime('settings.before-reset-%Y%m%d-%H%M%S.json'))
+    shutil.copyfile(path, backup)
+    keep = {k: old[k] for k in SAFE_SETTINGS if k in old}
+    save_settings(keep)
+    return backup, sorted(set(old) - set(keep))
+
+
+def recover_from_hang():
+    """the window still drew nothing: once, the settings set aside and the app started again (with RESET_ENV, so it tells what happened
+    and never does it twice); this process, stuck in Qt, then ends"""
+    if os.environ.get(RESET_ENV) or not FROZEN:
+        log('the window drew nothing: the settings were already set aside once, or this is a run from the source; left as it is')
+        return
+    try:
+        backup, dropped = reset_settings()
+        if not backup:
+            log('the window drew nothing, with no settings to set aside')
+            return
+        log(f'the window drew nothing: settings set aside in {os.path.basename(backup)}; left out: {", ".join(dropped) or "nothing"}; starting again')
+        env = restart_env()
+        env[RESET_ENV] = backup
+        subprocess.Popen([sys.executable] + sys.argv[1:], env=env, creationflags=0x00000008 if WIN else 0)
+    except Exception as e:  # whatever goes wrong here, the stuck window is no worse off
+        log(f'setting the settings aside failed: {e!r}')
+        return
+    os._exit(0)
 
 
 def watch_end():
@@ -903,6 +948,13 @@ class App(QObject):
         self.refresh_cards()
         self.refresh_files()
         self.refresh_build()
+        reset = os.environ.pop(RESET_ENV, '')
+        if reset:  # recover_from_hang: the last start drew no window, and the settings were set aside
+            log('started again with the settings set aside')
+            self.tell('Your old settings were set aside', "The window didn't open with them, so the Builder started again without "
+                      'them. Your keys, otp.bin, system files and folders are kept; your games list and the other options start fresh.\n\n'
+                      f'The old settings are kept in {reset}. Sending that file (without its SteamGridDB key) with a problem report helps '
+                      'find what stopped the window.', 'warn')
         if self._s['menuStyle'] == 'vc':
             self.vc_menu_status()
 
@@ -1379,6 +1431,7 @@ class App(QObject):
             secs = int(h.get('seconds', 0))
             rows.append(dict(name=h.get('name', ''), path=h.get('path', ''), ok=bool(h.get('ok')), when=h.get('when', ''),
                              where=h.get('where', ''), dest=h.get('dest', ''), detail=h.get('detail', ''), version=h.get('version', ''),
+                             seconds=secs,  # the C# window's statistics
                              duration=f'{secs // 60} min {secs % 60:02d} s' if secs >= 60 else f'{secs} s' if secs else ''))
         self.set(history=rows)
 
@@ -1406,6 +1459,40 @@ class App(QObject):
         where = rows[index]['where'] if 0 <= index < len(rows) else ''
         if os.path.isdir(where):
             os.startfile(where) if WIN else subprocess.Popen(['xdg-open', where])
+
+    @Slot(int, str, str)
+    def reportPlay(self, index, result, notes):
+        """how a game built here played, as a new issue on GitHub with what's known filled in: the compatibility list grows from these.
+        result is 'great', 'issues' or 'broken'; the user reads the issue and sends it, or not."""
+        rows = self.st.get('history', [])
+        if not 0 <= index < len(rows) or result not in PLAY_RESULTS:
+            return
+        h = rows[index]
+        from urllib.parse import urlencode
+        said = PLAY_RESULTS[result]
+        body = (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)}\n'
+                f'**Built:** {h.get("when", "")}\n**How it played:** {said}\n\n**Notes:**\n{private(notes.strip()) or "(none)"}\n\n'
+                '**On:** Wii U / Cemu (keep one)\n**Frame rate, roughly:**\n**Where it went wrong, if it did:**\n')
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' +
+                                      urlencode(dict(title=f'Playtest: {h.get("name", "")} - {said}', body=body))))
+
+    @Slot(result=int)
+    def queueOutdated(self):
+        """every game of the library built by an older Builder, into the queue with what's remembered for it, and the queue started: the
+        new Builder's fixes for all of them in one go. Returns how many went in."""
+        if self.busy():
+            return 0
+        added = 0
+        for g in [g for g in self._s['library'] if g.get('stale')]:
+            before = len(self.jobs)
+            self.openRecent(g['path'])
+            if self.game and self.game.path == g['path']:
+                self.enqueueBuild()
+            added += len(self.jobs) - before
+        if added:
+            self.startQueue()
+        return added
 
     @Slot(int)
     def reportProblem(self, index):
@@ -2789,7 +2876,9 @@ class App(QObject):
         try:
             if not os.path.isdir(job.destination):
                 raise OSError(f'The destination is unavailable: {job.destination}')
-            self.proc = subprocess.Popen(job.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+            # no stdin: under the C# window this process's own is the window's pipe (service.py), which a build must never share
+            self.proc = subprocess.Popen(job.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         encoding='utf-8', errors='replace',
                                          creationflags=NO_WINDOW, start_new_session=not WIN, env=job.env)
         except OSError as e:
             self.lines.put('@error ' + ' '.join(str(e).splitlines()))

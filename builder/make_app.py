@@ -28,7 +28,8 @@ ROOT = os.path.dirname(HERE)
 OUT = os.path.join(HERE, 'dist')
 DEVKITPRO = 'C:/devkitPro/opt/devkitpro'
 ENGINE_DIRS = ('third_party/3ds-link', 'tools', 'phase0/tools', 'phase0/title_code', 'port','third_party/3dsrecomp/runtime', 'third_party/3dsrecomp/tools', 'third_party/3dsrecomp/games',
-               'third_party/cafeglsl_fallback/windows-x86_64', 'third_party/nlohmann', 'third_party/system_archives', 'toolchain/network_ppc', 'third_party/stb', 'third_party/cafeglsl_ppc/cafeglsl-1.0.0-rc1-wiiu-ppc', 'toolchain/aac_ppc')
+               'third_party/cafeglsl_fallback/windows-x86_64', 'third_party/nlohmann', 'third_party/system_archives', 'toolchain/network_ppc', 'third_party/stb', 'third_party/cafeglsl_ppc/cafeglsl-1.0.0-rc1-wiiu-ppc', 'toolchain/aac_ppc',
+               'third_party/lua')  # the DS Virtual Console menu's scripts: port/wiiu/lua_all.cpp builds Lua into every game
 ENGINE_FILES = ('builder/multiplayer-defaults.json', 'third_party/cafeglsl/glslcompiler.exe', 'third_party/cafeglsl/libwinpthread-1.dll', 'third_party/cafeglsl/zlib1.dll',
                 'third_party/3dsrecomp/LICENSE')
 # Qt 6.12: Qt 6.11.3 left some Windows PCs' windows white and "Not Responding" (a tester's RX 580, 2026-11-30); 6.12 opens there, and
@@ -220,7 +221,7 @@ def unconfirmed(compat, games, catalog_games=None):
     return sorted(g['slug'] for k, g in compat.items() if not k.startswith('_') and g['status'] == 'Complete' and not listed(g['slug']))
 
 
-WINDOW_SOURCES = ('Bridge.cs', 'Ui.cs', 'Styles.cs', 'MainWindow.cs', 'Pages.cs')
+WINDOW_SOURCES = ('Bridge.cs', 'Ui.cs', 'Styles.cs', 'MainWindow.cs', 'Pages.cs', 'Extras.cs')
 WINDOW_REFERENCES = ('WPF/PresentationFramework.dll', 'WPF/PresentationCore.dll', 'WPF/WindowsBase.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll',
                      'System.Windows.Forms.dll', 'System.Core.dll', 'WPF/UIAutomationProvider.dll', 'WPF/UIAutomationTypes.dll')
 

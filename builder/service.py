@@ -21,10 +21,31 @@ import threading
 from PySide6.QtCore import QMetaMethod, QObject, Qt, QTimer, Signal
 
 
+def keep_to_ourselves():
+    """The protocol's two pipes, out of reach of every process this one starts. A build and its tools inherited stdin, the window's pipe
+    a thread here is always reading; on Windows a process starting with that as its own stdin waits for the read to end, which it never
+    does (a Shovel Knight build stopped at 17 %, its shader tool's exe stuck before Python loaded). So: our own copies of both, kept from
+    children, and stdin and stdout themselves pointed at NUL and stderr. Returns (protocol in, protocol out) as file objects."""
+    inp = os.fdopen(os.dup(sys.stdin.fileno()), 'r', encoding='utf-8', newline='\n')  # os.dup makes copies children don't inherit
+    out = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf-8', newline='\n')
+    nul = os.open(os.devnull, os.O_RDWR)
+    os.dup2(nul, 0)
+    os.dup2(sys.stderr.fileno(), 1)
+    if os.name == 'nt':
+        import ctypes
+        import msvcrt
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        k32.SetStdHandle(0xFFFFFFF6, msvcrt.get_osfhandle(0))  # STD_INPUT_HANDLE: what subprocess gives a child started with stdin=None
+        k32.SetStdHandle(0xFFFFFFF5, msvcrt.get_osfhandle(1))  # STD_OUTPUT_HANDLE
+    sys.stdin = open(os.devnull, encoding='utf-8')
+    sys.stdout = sys.stderr  # a stray print never breaks a line of the protocol
+    return inp, out
+
+
 class Wire:
     def __init__(self):
-        self.out = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf-8', newline='\n')
-        sys.stdout = sys.stderr  # a stray print never breaks a line of the protocol
+        self.inp, self.out = keep_to_ourselves()
         self.lock = threading.Lock()
         self.asked, self.answers, self.next_ask = {}, {}, 0
 
@@ -151,6 +172,8 @@ def serve():
     qt.setQuitOnLastWindowClosed(False)
     gui.start_logging(qt, 'service')
     state = gui.App()
+    # a build's end, said by the C# window (a card of its own, with buttons) instead of a tray icon of this windowless process
+    state.notify_done = lambda title, text: state._s['notify'] and wire.send(t='signal', name='buildEnded', args=[title, text])
     props = properties(state)
     value = lambda name: getattr(state, name)
 
@@ -212,7 +235,7 @@ def serve():
     inbox.got.connect(handle, Qt.ConnectionType.QueuedConnection)
 
     def read():
-        for line in sys.stdin:
+        for line in wire.inp:
             try:
                 msg = json.loads(line)
             except ValueError:

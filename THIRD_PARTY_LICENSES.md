@@ -63,7 +63,7 @@ bundled with the Builder. A valid user-supplied archive takes precedence.
 | [PyInstaller](https://pyinstaller.org/) bootloader | 6.22.3 | PyInstaller Development Team; Giovanni Bajo; McMillan Enterprises, Inc. | GPL-2.0-or-later with the PyInstaller Bootloader Exception; run-time hooks Apache-2.0 | no (the exception covers bundling) | app (`3Dii U Builder.exe`) |
 | Microsoft Visual C++ and Universal C runtimes | as shipped with Python | Microsoft Corporation | Microsoft's redistribution terms for these runtime files | no | app (`VCRUNTIME140*.dll`, `ucrtbase.dll`, `api-ms-win-*.dll`) |
 | [woomïnstaller](https://github.com/shinyquagsire23/woominstaller)'s boot movie | as in its repository | shinyquagsire23 (Max Thomas) | LGPL-2.1 | yes (weak) | repository (`phase0/title*/meta/bootMovie.h264`); copied into every game's title |
-| [Lua](https://www.lua.org/) | 5.4.7 | Lua.org, PUC-Rio (R. Ierusalimschy, L. H. de Figueiredo, W. Celes) | MIT | no | repository (`third_party/lua`, its `src` folder without `lua.c` and `luac.c`); games (`port/wiiu/lua_all.cpp`: the DS Virtual Console menu's scripts and data) |
+| [Lua](https://www.lua.org/) | 5.4.7 | Lua.org, PUC-Rio (R. Ierusalimschy, L. H. de Figueiredo, W. Celes) | MIT | no | repository (`third_party/lua`, its `src` folder without `lua.c` and `luac.c`); app (the same sources in `engine/third_party/lua`, compiled into each game); games (`port/wiiu/lua_all.cpp`: the DS Virtual Console menu's scripts and data) |
 
 ### Also in the app, unused by the build
 

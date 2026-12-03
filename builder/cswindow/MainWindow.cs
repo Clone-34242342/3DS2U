@@ -30,7 +30,7 @@ namespace BuilderWindow
             catch (Exception) { }
         }
 
-        public static string StartPage = "games", StartGame = "", StartTab = "";
+        public static string StartPage = "games", StartGame = "", StartTab = "", StartCard = "";
 
         [STAThread]
         public static void Main(string[] args)
@@ -39,6 +39,7 @@ namespace BuilderWindow
                 if (args[i] == "--page") StartPage = args[i + 1];  // for testing: open on this page, with this game and tab
                 if (args[i] == "--open") StartGame = args[i + 1];
                 if (args[i] == "--tab") StartTab = args[i + 1];
+                if (args[i] == "--card") StartCard = args[i + 1];
             }
             try { if (File.Exists(LogFile) && new FileInfo(LogFile).Length > 2000000) File.Delete(LogFile); } catch (Exception) { }
             Log("---- the C# window starts, " + Environment.OSVersion + ", WPF render tier " + (System.Windows.Media.RenderCapability.Tier >> 16));
@@ -80,6 +81,7 @@ namespace BuilderWindow
             app.Signal += (name, args) =>
             {
                 if (name == "destWanted") { gameTab = "dest"; Go("game"); }
+                if (name == "buildEnded") BuildEnded();  // Extras.cs: a card at the screen's corner, with what to do next
                 if (name == "handedOver") { Program.Log("a newer version opened in this one's place"); closing = true; Close(); }  // service.handed_over
             };
             app.Ask = AskDialog;
@@ -102,7 +104,7 @@ namespace BuilderWindow
                 if (!app.Start()) ShowFatal(app.StartError, "");
                 else Program.Log("engine: " + app.Engine);
             };
-            Closing += (s, e) => { closing = true; app.Quit(); };
+            Closing += (s, e) => { closing = true; if (toast != null) toast.Close(); app.Quit(); };
             PreviewKeyDown += KeyPressed;
             DragEnter += (s, e) => { if (dropLayer != null && e.Data.GetDataPresent(DataFormats.FileDrop) && !IsBusy()) dropLayer.Visibility = Visibility.Visible; };
             DragLeave += (s, e) => { if (dropLayer != null) dropLayer.Visibility = Visibility.Collapsed; };
@@ -125,6 +127,10 @@ namespace BuilderWindow
             if (shownSent || !rendered || !app.Ready) return;
             shownSent = true;
             app.Shown();
+            if (Program.StartCard == "toast") BuildEnded(true);
+            else if (Program.StartCard == "wizard") OpenWizard();
+            else if (Program.StartCard == "report" && app.L("history").Length > 0) OpenPlayReport(0, Conv.F(app.L("history")[0], "name"));
+            else if (!prefs.SetupDone && MissingFiles()) OpenWizard();  // a first start: the files a build needs, step by step
             if (Program.StartTab.Length > 0) gameTab = Program.StartTab;
             if (Program.StartGame.Length > 0) app.Call("openRecent", Program.StartGame);  // App.windowShown: the sounds start, and a release looks for updates
         }
@@ -154,6 +160,7 @@ namespace BuilderWindow
             if (names.Contains("building") && app.B("building") && page != "builds") { Go("builds"); return; }
             Fire(globalDeps, names);
             Fire(pageDeps, names);
+            if (wizardOpen && overlay != null && names.Any(n => WizardNames.Contains(n))) DrawOverlay();
         }
 
         static void Fire(Dictionary<string, List<Action>> deps, IEnumerable<string> names)
@@ -208,6 +215,7 @@ namespace BuilderWindow
         void BuildAll()
         {
             Pal.Dark = app.B("dark");
+            Pal.Theme = prefs.Theme;
             Ui.Motion = !app.B("liteGraphics");
             Background = Ui.Backdrop();
             globalDeps.Clear();
@@ -241,6 +249,9 @@ namespace BuilderWindow
             dl.Child = Ui.Text(tr("Drop to add"), 16, "onAccent", FontWeights.SemiBold, false, false);
             dropLayer.Children.Add(dl);
             root.Children.Add(dropLayer);
+            overlayLayer = new Grid { Visibility = Visibility.Collapsed };  // the window's own cards (Extras.cs), under the Builder's questions
+            root.Children.Add(overlayLayer);
+            DrawOverlay();
             root.Children.Add(Section(true, DialogLayer, "dialog"));
             ShowPage();
             Dispatcher.BeginInvoke(new Action(() => pageScroll.ScrollToTop()), DispatcherPriority.Loaded);  // not where WPF's first focus took it
@@ -507,7 +518,7 @@ namespace BuilderWindow
         {
             var d = app.M("dialog");
             yesPill = noPill = null;
-            if (frame != null) frame.IsEnabled = d == null;  // the pages wait while a question is open
+            if (frame != null) frame.IsEnabled = d == null && overlay == null;  // the pages wait while a question or a card is open
             if (d == null) { dialogLayer = null; return new Grid { Visibility = Visibility.Collapsed }; }
             var layer = new Grid { Background = Pal.B("dim") };
             var card = new Border { MaxWidth = 620, Margin = new Thickness(24), CornerRadius = new CornerRadius(18), Background = Pal.B("panel"), BorderBrush = Pal.B("line"),
@@ -545,6 +556,11 @@ namespace BuilderWindow
             {
                 if (e.Key == Key.Escape) { app.Call("answer", false); e.Handled = true; }
                 else if ((e.Key == Key.Enter || e.Key == Key.Return) && (noPill == null || !noPill.IsKeyboardFocused)) { app.Call("answer", true); e.Handled = true; }
+                return;
+            }
+            if (overlay != null)
+            {
+                if (e.Key == Key.Escape) { if (wizardOpen) EndWizard(); else CloseOverlay(); e.Handled = true; }
                 return;
             }
             if (e.Key == Key.O && Keyboard.Modifiers == ModifierKeys.Control && !IsBusy())

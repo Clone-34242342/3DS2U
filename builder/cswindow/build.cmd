@@ -7,4 +7,4 @@ cd /d "%~dp0"
   /r:"%FW%\WPF\PresentationFramework.dll" /r:"%FW%\WPF\PresentationCore.dll" /r:"%FW%\WPF\WindowsBase.dll" ^
   /r:"%FW%\System.Xaml.dll" /r:"%FW%\System.Web.Extensions.dll" /r:"%FW%\System.Windows.Forms.dll" /r:"%FW%\System.Core.dll" ^
   /r:"%FW%\WPF\UIAutomationProvider.dll" /r:"%FW%\WPF\UIAutomationTypes.dll" ^
-  Bridge.cs Ui.cs Styles.cs MainWindow.cs Pages.cs
+  Bridge.cs Ui.cs Styles.cs MainWindow.cs Pages.cs Extras.cs
