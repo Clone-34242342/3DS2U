@@ -68,8 +68,6 @@
   "Choose a game": "ゲームを選択",
   "Choose a GamePad bezel": "GamePadのフレームを選択",
   "Choose a GamePad start-up picture": "GamePadの起動画像を選択",
-  "Choose a mod .zip": "MODの .zip を選択",
-  "Choose a mod folder": "MODのフォルダーを選択",
   "Choose a PNG or JPEG picture.": "PNGまたはJPEGの画像を選んでください。",
   "Choose a save first": "先にセーブデータを選んでください",
   "Choose a Wii U Menu icon": "Wii Uメニューのアイコンを選択",
@@ -509,5 +507,17 @@
   "Sunset": "サンセット",
   "Berry": "ベリー",
   "Console white": "コンソールホワイト",
-  "Handheld red": "ハンドヘルドレッド"
+  "Handheld red": "ハンドヘルドレッド",
+  "Played on": "プレイした環境",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "チームが承認すると、すべてのBuilderの互換性リストが更新されます。",
+  "Mods": "Mod",
+  "Add a mod .zip": "Mod の .zip を追加",
+  "Add a mod folder": "Mod のフォルダーを追加",
+  "off": "オフ",
+  "Use this mod": "この Mod を使う",
+  "Move up": "上へ",
+  "Move down": "下へ",
+  "Move the mod up": "Mod を上へ移動",
+  "Move the mod down": "Mod を下へ移動",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mod は上から順に適用されます。2 つが同じファイルを変更する場合は、下にある方が優先されます。"
 }

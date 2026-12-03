@@ -234,7 +234,7 @@ namespace BuilderWindow
         // ================================================================ how did it play?
         void OpenPlayReport(int index, string name)
         {
-            string result = null, notes = "";
+            string result = null, notes = "", on = "wiiu";
             Func<UIElement> card = null;
             card = () =>
             {
@@ -261,15 +261,28 @@ namespace BuilderWindow
                     choices.Children.Add(tile);
                 }
                 col.Children.Add(choices);
+                // where it was played: the compatibility list keeps the Wii U's and Cemu's results apart
+                var where = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
+                var wl = Ui.Text(tr("Played on"), 13, "muted", FontWeights.SemiBold); wl.VerticalAlignment = VerticalAlignment.Center; wl.Margin = new Thickness(0, 0, 10, 0);
+                where.Children.Add(wl);
+                foreach (var w in new[] { new[] { "wiiu", "Wii U" }, new[] { "cemu", "Cemu" } })
+                {
+                    var key = w[0];
+                    var chip = P(w[1], "chip", () => { on = key; Ui.Sound("select"); ShowOverlayKeep(card); }, true, true, on == key);
+                    chip.Margin = new Thickness(0, 0, 6, 0);
+                    where.Children.Add(chip);
+                }
+                col.Children.Add(where);
                 col.Children.Add(Ui.Text(tr("Anything worth knowing? Frame rate, a scene that broke, Wii U or Cemu."), 13, "muted"));
                 var box = new TextBox { Text = notes, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 90, Margin = new Thickness(0, 6, 0, 8), Padding = new Thickness(8),
                                         FontSize = 13, Background = Pal.B("panel2"), Foreground = Pal.B("text"), BorderBrush = Pal.B("line"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
                 box.TextChanged += (s, e) => notes = box.Text;
                 col.Children.Add(box);
                 col.Children.Add(Ui.Text(tr("This opens a filled-in report on GitHub. You check it there and send it yourself."), 12, "muted"));
+                col.Children.Add(Ui.Text(tr("Once the team approves it, the compatibility list in every Builder is updated."), 12, "muted"));
                 var nav = new DockPanel { Margin = new Thickness(0, 18, 0, 0), LastChildFill = false };
                 nav.Children.Add(P(tr("Cancel"), "secondary", CloseOverlay, true, false));
-                var send = P(tr("Open on GitHub"), "primary", () => { app.Call("reportPlay", index, result, notes); CloseOverlay(); }, result != null, false);
+                var send = P(tr("Open on GitHub"), "primary", () => { app.Call("reportPlay", index, result, notes, on); CloseOverlay(); }, result != null, false);
                 DockPanel.SetDock(send, System.Windows.Controls.Dock.Right);
                 nav.Children.Add(send);
                 col.Children.Add(nav);

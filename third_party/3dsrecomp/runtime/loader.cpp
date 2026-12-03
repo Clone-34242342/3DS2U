@@ -54,8 +54,8 @@ static void init_config_mem() {
     w32(c + 0x18, 0x0000F297);
     w32(c + 0x30, g_game.system_mode);  // app memory type
     w32(c + 0x40, g_game.app_memory);
-    w32(c + 0x44, 0x06C00000 - g_game.app_memory);  // system memory: the rest of the 108 MB the two share
-    w32(c + 0x48, 0x01400000);  // base memory
+    w32(c + 0x44, g_game.new3ds ? 0x06400000 : 0x06C00000 - g_game.app_memory);  // system memory: the rest of the 108 MB the two share (256 MB on a New 3DS)
+    w32(c + 0x48, g_game.new3ds ? 0x02000000 : 0x01400000);  // base memory
     w8(c + 0x61, 0);
     w8(c + 0x62, 0x34);
     w8(c + 0x63, 0x02);
@@ -183,6 +183,15 @@ void load_game(const std::string &dir) {
     const u32 mode = ex[0x20E] >> 4;
     g_game.system_mode = mode >= 2 && mode <= 5 ? mode : 0;
     g_game.app_memory = k_app_memory[g_game.system_mode];
+    // A game made only for the New 3DS (its unique number in the 0xF0000s, as Xenoblade Chronicles 3D's 0xF7002) asks for 64 MB on an
+    // old one and one of the New 3DS's modes too (byte 0x20D): it checks for that console and its 124 MB before anything else, and stays
+    // on a black screen without them. Those it gets. Games that also run on an old 3DS keep the old one's, as they were tested.
+    const u32 new_mode = ex[0x20D] & 15;
+    g_game.new3ds = new_mode >= 1 && new_mode <= 3 && ((g_game.program_id >> 8) & 0xFFFFF) >= 0xF0000;
+    if (g_game.new3ds) {
+        g_game.system_mode = 5 + new_mode;  // the New 3DS's APPMEMTYPE: 6 (124 MB), 7 (178 MB) or 8 (124 MB)
+        g_game.app_memory = 0x07C00000;     // 124 MB in each: 178 MB would not fit under the stack in the old address map
+    }
     u32 base = g_game.text_addr;
     // code.bin is the three segments at their page-aligned offsets
     auto copy = [&](u32 addr, u32 size) {

@@ -1,0 +1,64 @@
+# A playtest report from the Builder ("How did it play?") that the team approves, by giving its issue the label compat-approved, becomes a
+# pull request that puts it in builder/compat.json (tools/compat_from_issue.py). Only people who can label issues can approve, and the
+# change still goes through review before every Builder sees it.
+name: Compatibility from playtest
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: compat-from-playtest
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.event.label.name == 'compat-approved' && startsWith(github.event.issue.title, 'Playtest:')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Put the report in compat.json
+        id: apply
+        env:
+          BODY: ${{ github.event.issue.body }}  # passed as data, never pasted into the script
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
+          set +e
+          python3 tools/compat_from_issue.py --number "$NUMBER" --body-file "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/summary.md"
+          code=$?
+          set -e
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/summary.md"
+          if [ "$code" != 0 ] && [ "$code" != 2 ] && [ "$code" != 3 ]; then exit "$code"; fi
+      - name: Open the pull request
+        if: steps.apply.outputs.code == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          branch="compat/playtest-$NUMBER"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add builder/compat.json
+          git commit -m "Compatibility: playtest report #$NUMBER"
+          git push --force origin "$branch"
+          { cat "$RUNNER_TEMP/summary.md"; printf '\n\nFrom the approved playtest report #%s. Check the status and the note, then merge.\n' "$NUMBER"; } > "$RUNNER_TEMP/pr.md"
+          url=$(gh pr create --base main --head "$branch" --title "Compatibility: playtest report #$NUMBER" --body-file "$RUNNER_TEMP/pr.md")
+          gh issue comment "$NUMBER" --body "Thanks! Your report is proposed for the compatibility list in $url."
+      - name: Say why it couldn't be used
+        if: steps.apply.outputs.code == '2' || steps.apply.outputs.code == '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          { printf 'This report could not be put in the compatibility list automatically:\n\n'; cat "$RUNNER_TEMP/summary.md"; } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$NUMBER" --body-file "$RUNNER_TEMP/comment.md"

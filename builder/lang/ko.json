@@ -68,8 +68,6 @@
   "Choose a game": "게임 선택",
   "Choose a GamePad bezel": "GamePad 테두리 선택",
   "Choose a GamePad start-up picture": "GamePad 시작 그림 선택",
-  "Choose a mod .zip": "모드 .zip 선택",
-  "Choose a mod folder": "모드 폴더 선택",
   "Choose a PNG or JPEG picture.": "PNG 또는 JPEG 그림을 고르세요.",
   "Choose a save first": "먼저 세이브를 고르세요",
   "Choose a Wii U Menu icon": "Wii U 메뉴 아이콘 선택",
@@ -509,5 +507,17 @@
   "Sunset": "선셋",
   "Berry": "베리",
   "Console white": "콘솔 화이트",
-  "Handheld red": "핸드헬드 레드"
+  "Handheld red": "핸드헬드 레드",
+  "Played on": "플레이한 곳",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "팀이 승인하면 모든 Builder의 호환성 목록이 업데이트됩니다.",
+  "Mods": "모드",
+  "Add a mod .zip": "모드 .zip 추가",
+  "Add a mod folder": "모드 폴더 추가",
+  "off": "끔",
+  "Use this mod": "이 모드 사용",
+  "Move up": "위로",
+  "Move down": "아래로",
+  "Move the mod up": "모드를 위로 이동",
+  "Move the mod down": "모드를 아래로 이동",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "모드는 위에서 아래로 적용됩니다. 두 모드가 같은 파일을 바꾸면 아래에 있는 모드가 우선합니다."
 }

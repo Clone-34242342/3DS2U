@@ -12,6 +12,7 @@ struct GameInfo {
     u32 stack_size = 0;
     int priority = 0x30;
     u32 system_mode = 0, app_memory = 0x04000000;  // the memory mode its header asks for, and the application memory that mode gives
+    bool new3ds = false;  // made only for the New 3DS (loader.cpp): it gets that console's memory and is told it runs on one
     bool may_load_modules = true;  // unknown ACLs retain the guest module region
     int region = -1;  // from the SMDH region lockout: 0 JPN, 1 USA, 2 EUR, 3 AUS, 4 CHN, 5 KOR, 6 TWN; -1 region free
     u32 regions = 0;  // all of its region lockout bits, as region numbers them (cfg.cpp tells the game one of them)

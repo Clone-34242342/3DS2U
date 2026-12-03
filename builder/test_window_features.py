@@ -95,12 +95,14 @@ try:
     real_open = QDesktopServices.openUrl
     QDesktopServices.openUrl = lambda url: opened.append(url.toString())
     try:
-        state.reportPlay(0, 'great', 'about 30 fps; log in ' + os.path.join(os.path.expanduser('~'), 'x.txt'))
-        state.reportPlay(0, 'meh', '')
+        state.reportPlay(0, 'great', 'about 30 fps; log in ' + os.path.join(os.path.expanduser('~'), 'x.txt'), 'wiiu')
+        state.reportPlay(0, 'meh', '', 'wiiu')
+        state.reportPlay(0, 'great', '', 'switch')
     finally:
         QDesktopServices.openUrl = real_open
     from urllib.parse import unquote_plus
     assert len(opened) == 1 and 'Playtest' in unquote_plus(opened[0]) and 'Plays great' in unquote_plus(opened[0]), opened
+    assert '**On:** Wii U' in unquote_plus(opened[0]) and 'on Wii U' in unquote_plus(opened[0]), opened
     assert '%USERPROFILE%' in unquote_plus(opened[0]) and os.path.expanduser('~') not in unquote_plus(opened[0])
     state.st['history'][0]['version'] = gui.VERSION  # built by this Builder: nothing outdated
     state.refresh_library()
@@ -149,9 +151,37 @@ try:
     # remembered extras: a mod chosen for a game is kept for it, and forgetting drops it
     state.game = SimpleNamespace(title_id=0x0004000000033500, path=game, unique=1, encrypted=lambda: False)
     state.set_extra('mod', os.path.join(base, 'mod.zip'), 'some files')
-    assert state.st['extras']['0004000000033500']['mod'] == os.path.join(base, 'mod.zip')
+    assert state.st['extras']['0004000000033500']['mods'] == [dict(path=os.path.join(base, 'mod.zip'), on=True)]
     state.resetGameOptions()
-    assert '0004000000033500' not in state.st['extras'] and not state.hasMod
+    assert '0004000000033500' not in state.st['extras'] and not state.hasMod and state.mods == []
+
+    # several mods for a game: each on or off, in the order they go on, and kept for the game that way
+    def make_mod(name, files):
+        for rel in files:
+            path = os.path.join(base, name, 'luma', 'titles', '0004000000033500', *rel.split('/'))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, 'wb').write(b'x')
+        return os.path.join(base, name)
+    music, models = make_mod('Music mod', ['romfs/sound/a.bcstm']), make_mod('Models mod', ['romfs/model/b.bin', 'code.ips'])
+    assert state.add_mod(music) and state.add_mod(models) and state.add_mod(music)  # the same one twice stays once
+    assert [m['name'] for m in state.mods] == ['Music mod', 'Models mod'] and state.hasMod and '2 of 2 on' in state.modText
+    assert state.mods[1]['what'] == '1 files, code.ips', state.mods
+    state.moveMod(1, -1)
+    state.toggleMod(1)
+    state.moveMod(0, -1)  # already first: nothing
+    assert [(m['name'], m['on']) for m in state.mods] == [('Models mod', True), ('Music mod', False)] and '1 of 2 on' in state.modText
+    assert state.st['extras']['0004000000033500']['mods'] == [dict(path=models, on=True), dict(path=music, on=False)]
+    state.toggleMod(0)
+    assert not state.hasMod and 'all off' in state.modText
+    # a game opened again gets them back as they were; one kept by an older Builder (a single path) too
+    state.mod_list = []
+    assert state.restore_extras(state.game, {'mods': [dict(path=models, on=True), dict(path=music, on=False), dict(path=os.path.join(base, 'gone'))]})
+    assert [(m['name'], m['on']) for m in state.mods] == [('Models mod', True), ('Music mod', False)]
+    state.mod_list = []
+    assert state.restore_extras(state.game, {'mod': music}) and [m['name'] for m in state.mods] == ['Music mod']
+    state.removeMod(5)  # nothing there
+    state.removeMod(0)
+    assert state.mods == [] and not state.hasMod and '0004000000033500' not in state.st.get('extras', {})
     state.game = None
     # how the window is drawn: a mode whose last start drew nothing gives way to the next, once; the first frame keeps it
     st = {'graphics': 'auto', 'graphics_pending': 'auto'}

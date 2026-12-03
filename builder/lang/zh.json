@@ -68,8 +68,6 @@
   "Choose a game": "选择游戏",
   "Choose a GamePad bezel": "选择 GamePad 边框",
   "Choose a GamePad start-up picture": "选择 GamePad 启动图片",
-  "Choose a mod .zip": "选择模组 .zip",
-  "Choose a mod folder": "选择模组文件夹",
   "Choose a PNG or JPEG picture.": "请选择 PNG 或 JPEG 图片。",
   "Choose a save first": "请先选择存档",
   "Choose a Wii U Menu icon": "选择 Wii U 菜单图标",
@@ -509,5 +507,17 @@
   "Sunset": "日落",
   "Berry": "莓果",
   "Console white": "主机白",
-  "Handheld red": "掌机红"
+  "Handheld red": "掌机红",
+  "Played on": "游玩平台",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "团队批准后，每个 Builder 中的兼容性列表都会更新。",
+  "Mods": "模组",
+  "Add a mod .zip": "添加模组 .zip",
+  "Add a mod folder": "添加模组文件夹",
+  "off": "关闭",
+  "Use this mod": "使用此模组",
+  "Move up": "上移",
+  "Move down": "下移",
+  "Move the mod up": "将模组上移",
+  "Move the mod down": "将模组下移",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "模组从上到下依次应用：如果两个模组修改同一个文件，以下面的为准。"
 }

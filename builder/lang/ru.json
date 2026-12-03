@@ -68,8 +68,6 @@
   "Choose a game": "Выбрать игру",
   "Choose a GamePad bezel": "Выбрать рамку GamePad",
   "Choose a GamePad start-up picture": "Выбрать заставку GamePad",
-  "Choose a mod .zip": "Выбрать мод .zip",
-  "Choose a mod folder": "Выбрать папку мода",
   "Choose a PNG or JPEG picture.": "Выберите картинку PNG или JPEG.",
   "Choose a save first": "Сначала выберите сохранение",
   "Choose a Wii U Menu icon": "Выбрать значок меню Wii U",
@@ -509,5 +507,17 @@
   "Sunset": "Закат",
   "Berry": "Ягода",
   "Console white": "Белая консоль",
-  "Handheld red": "Красная портативная"
+  "Handheld red": "Красная портативная",
+  "Played on": "Где играли",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "Когда команда одобрит отчёт, список совместимости обновится во всех Builder.",
+  "Mods": "Моды",
+  "Add a mod .zip": "Добавить мод (.zip)",
+  "Add a mod folder": "Добавить папку мода",
+  "off": "выкл.",
+  "Use this mod": "Использовать этот мод",
+  "Move up": "Вверх",
+  "Move down": "Вниз",
+  "Move the mod up": "Переместить мод вверх",
+  "Move the mod down": "Переместить мод вниз",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Моды применяются сверху вниз: если два мода меняют один файл, побеждает нижний."
 }

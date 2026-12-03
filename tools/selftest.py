@@ -376,6 +376,7 @@ def main():
                            [py, ROOT + '/builder/test_service.py'],
                            [py, ROOT + '/builder/test_engine_dirs.py']],
         'builder updater': [[py, ROOT + '/builder/test_updater.py']],
+        'compatibility from playtests': [[py, ROOT + '/tools/test_compat_from_issue.py']],
         'DLC reader': [[py, ROOT + '/builder/selftest.py']],
         'Download Play content': [[py, ROOT + '/builder/test_dlp_content.py']],
         'CIA conversion': [[py, ROOT + '/builder/test_cia_conversion.py']],

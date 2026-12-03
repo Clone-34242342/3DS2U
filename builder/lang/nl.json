@@ -68,8 +68,6 @@
   "Choose a game": "Game kiezen",
   "Choose a GamePad bezel": "Een GamePad-rand kiezen",
   "Choose a GamePad start-up picture": "Een GamePad-opstartafbeelding kiezen",
-  "Choose a mod .zip": "Een mod-.zip kiezen",
-  "Choose a mod folder": "Een modmap kiezen",
   "Choose a PNG or JPEG picture.": "Kies een PNG- of JPEG-afbeelding.",
   "Choose a save first": "Kies eerst een save",
   "Choose a Wii U Menu icon": "Een Wii U Menu-icoon kiezen",
@@ -509,5 +507,17 @@
   "Sunset": "Zonsondergang",
   "Berry": "Bes",
   "Console white": "Console wit",
-  "Handheld red": "Handheld rood"
+  "Handheld red": "Handheld rood",
+  "Played on": "Gespeeld op",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "Zodra het team het goedkeurt, wordt de compatibiliteitslijst in elke Builder bijgewerkt.",
+  "Mods": "Mods",
+  "Add a mod .zip": "Een mod-.zip toevoegen",
+  "Add a mod folder": "Een modmap toevoegen",
+  "off": "uit",
+  "Use this mod": "Deze mod gebruiken",
+  "Move up": "Omhoog",
+  "Move down": "Omlaag",
+  "Move the mod up": "De mod omhoog zetten",
+  "Move the mod down": "De mod omlaag zetten",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mods gaan er van boven naar beneden op: waar twee hetzelfde bestand veranderen, wint de onderste."
 }

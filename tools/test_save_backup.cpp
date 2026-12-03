@@ -357,6 +357,33 @@ int main() {
     assert(!export_backup(c, now, message));
     assert(bytes(ticket) == "synthetic ticket only" && fs::hard_link_count(ticket) == 2);
 
+    // Each stop says why, and none writes a backup.
+    reset_faults();
+    c = context();
+    fs::remove_all(c.save / "extdata"); fs::remove_all(c.save / "savedata"); fs::create_directories(c.save / "savedata");
+    assert(!export_backup(c, now, message) && message == no_save && !fs::exists(game(c, "saves")));
+    fs::remove_all(c.save / "savedata");
+    assert(!export_backup(c, now, message) && message == no_save);
+    c = context();
+    fs::remove_all(c.card);
+    assert(!export_backup(c, now, message) && message.rfind("Insert an SD card", 0) == 0);
+    c = context();
+    file(c.save / "extdata" / "stray.txt", "x");
+    assert(!export_backup(c, now, message) && message.find("unexpected file") != std::string::npos && !fs::exists(game(c, "saves")));
+    c = context();
+    file(c.card / "3ds", "a file where the folder goes");
+    assert(!export_backup(c, now, message) && message == card_locked);
+    c = context();
+    allow = [](const char *op, const fs::path &, const fs::path &) { return std::string(op) != "flush"; };
+    assert(!export_backup(c, now, message) && message.find("still saving") != std::string::npos);
+    reset_faults();
+    c = context();
+    allow = [](const char *op, const fs::path &, const fs::path &) { return std::string(op) != "copy"; };
+    assert(!export_backup(c, now, message) && message == card_copy && !fs::exists(game(c, "saves") / name));
+    reset_faults();
+    c = context();
+    assert(export_backup(c, now, message) && message.rfind("Backup saved to ", 0) == 0);
+
     // The exact production snapshot guard drains a Write that already released kmutex,
     // and does not let it reacquire kmutex while the snapshot or nested flush is active.
     reset_faults(); c = context();

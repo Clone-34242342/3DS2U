@@ -5,6 +5,7 @@
 #include <deque>
 
 #include "../mii_select.h"
+#include "../loader.h"
 #include "../service.h"
 #include "../swkbd.h"
 #include "apt_mii_qr.h"
@@ -502,9 +503,9 @@ struct AptService : Service {
             break;
         }
         case 0x0101:  // CheckNew3DSApp
-        case 0x0102:  // CheckNew3DS
+        case 0x0102:  // CheckNew3DS: an old 3DS, except to a game made only for the New 3DS (loader.cpp)
             ipc.ok(2);
-            ipc.set(2, 0);
+            ipc.set(2, g_game.new3ds ? 1 : 0);
             break;
         case 0x0046:  // Wrap(out size, in size, nonce offset, nonce size, in buffer, out buffer)
         case 0x0047:  // Unwrap

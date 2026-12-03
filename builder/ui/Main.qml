@@ -942,10 +942,30 @@ ApplicationWindow {
                                         Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the DLC"); tone: "danger"; visible: app.hasDlc; onClicked: app.removeExtra("dlc") }
                                     }
                                     SRow {
-                                        title: tr("Mod"); sub: app.hasMod ? app.modText : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."); dot: app.hasMod ? "ok" : "idle"
-                                        Btn { compact: true; text: ".zip"; accessibleName: tr("Choose a mod .zip"); onClicked: app.chooseMod("zip") }
-                                        Btn { compact: true; text: tr("Folder"); accessibleName: tr("Choose a mod folder"); onClicked: app.chooseMod("folder") }
-                                        Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the mod"); tone: "danger"; visible: app.hasMod; onClicked: app.removeExtra("mod") }
+                                        title: tr("Mods"); sub: app.mods.length > 0 ? app.modText : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."); dot: app.hasMod ? "ok" : "idle"
+                                        Btn { compact: true; text: ".zip"; accessibleName: tr("Add a mod .zip"); onClicked: app.chooseMod("zip") }
+                                        Btn { compact: true; text: tr("Folder"); accessibleName: tr("Add a mod folder"); onClicked: app.chooseMod("folder") }
+                                    }
+                                    // the game's mods, in the order they go on: each on or off, moved, or taken off the list
+                                    Repeater {
+                                        model: app.mods
+                                        SRow {
+                                            required property var modelData
+                                            required property int index
+                                            line: false
+                                            title: modelData.name
+                                            sub: modelData.what + (modelData.on ? "" : "  ·  " + tr("off"))
+                                            Toggle { on: modelData.on; accessibleName: tr("Use this mod"); onToggled: app.toggleMod(index) }
+                                            Btn { compact: true; text: "↑"; tip: tr("Move up"); accessibleName: tr("Move the mod up"); visible: index > 0; onClicked: app.moveMod(index, -1) }
+                                            Btn { compact: true; text: "↓"; tip: tr("Move down"); accessibleName: tr("Move the mod down"); visible: index < app.mods.length - 1; onClicked: app.moveMod(index, 1) }
+                                            Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the mod"); tone: "danger"; onClicked: app.removeMod(index) }
+                                        }
+                                    }
+                                    Label {
+                                        visible: app.mods.length > 1
+                                        Layout.fillWidth: true; Layout.topMargin: 4
+                                        text: tr("Mods go on from the top down: one lower in the list wins where two change the same file.")
+                                        color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                                     }
                                     Label {
                                         Layout.fillWidth: true; Layout.topMargin: 10

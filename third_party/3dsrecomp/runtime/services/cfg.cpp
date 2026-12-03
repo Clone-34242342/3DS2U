@@ -133,8 +133,8 @@ static void fill_block(u32 id, u32 dst, u32 size) {
     case 0x000D0000:  // EULA version agreed
         if (size >= 4) w32(dst, 0x00007F7F);
         break;
-    case 0x000F0004:  // system model: CTR
-        w8(dst, 0);
+    case 0x000F0004:  // system model: CTR, or a New 3DS XL to a game made only for the New 3DS (loader.cpp)
+        w8(dst, g_game.new3ds ? 4 : 0);
         break;
     case 0x00100001:
         break;
@@ -189,7 +189,7 @@ struct Cfg : Service {
             break;
         case 0x0005:  // GetSystemModel
             ipc.ok(2);
-            ipc.set(2, 0);
+            ipc.set(2, g_game.new3ds ? 4 : 0);
             break;
         case 0x0006:  // GetModelNintendo2DS (1: not a 2DS)
             ipc.ok(2);

@@ -449,7 +449,7 @@ namespace BuilderWindow
                     default: ExtrasTab(p); break;
                 }
                 return p;
-            }, With(Busy, "hasUpdate", "updateText", "hasDlc", "dlcText", "hasMod", "modText",
+            }, With(Busy, "hasUpdate", "updateText", "hasDlc", "dlcText", "hasMod", "modText", "mods",
                     "saveText", "hasSave", "saveEditing", "saveFiles", "saveFile", "saveValue", "saveFound", "saveHex", "savePage", "savePages", "saveBackups",
                     "artStyle", "hasArt", "artUrl", "tileUrl", "icon", "gameName", "coverState", "coverChoices", "artText", "artOwn", "iconText", "hasIconArt",
                     "padArtText", "hasPadArt", "bezelText", "hasBezel", "autoBezel", "bezelUrl", "hasGameSound", "soundSet",
@@ -466,9 +466,22 @@ namespace BuilderWindow
                 P(tr("Choose"), "secondary", () => app.Call("chooseExtra", "update")), Visible(P(tr("Remove"), "danger", () => app.Call("removeExtra", "update")), app.B("hasUpdate")));
             Ui.Row(p, "DLC", app.B("hasDlc") ? app.S("dlcText") : tr("None"), app.B("hasDlc") ? "ok" : "idle", true,
                 P(tr("Choose"), "secondary", () => app.Call("chooseExtra", "dlc")), Visible(P(tr("Remove"), "danger", () => app.Call("removeExtra", "dlc")), app.B("hasDlc")));
-            Ui.Row(p, tr("Mod"), app.B("hasMod") ? app.S("modText") : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."), app.B("hasMod") ? "ok" : "idle", true,
-                P(".zip", "secondary", () => app.Call("chooseMod", "zip")), P(tr("Folder"), "secondary", () => app.Call("chooseMod", "folder")),
-                Visible(P(tr("Remove"), "danger", () => app.Call("removeExtra", "mod")), app.B("hasMod")));
+            var mods = app.L("mods");
+            Ui.Row(p, tr("Mods"), mods.Length > 0 ? app.S("modText") : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."), app.B("hasMod") ? "ok" : "idle", true,
+                P(".zip", "secondary", () => app.Call("chooseMod", "zip"), tip: tr("Add a mod .zip")), P(tr("Folder"), "secondary", () => app.Call("chooseMod", "folder"), tip: tr("Add a mod folder")));
+            // the game's mods, in the order they go on: each on or off, moved, or taken off the list
+            for (int i = 0; i < mods.Length; i++)
+            {
+                int at = i;
+                bool on = Conv.Bool(Conv.Field(mods[i], "on"));
+                Ui.Row(p, Conv.F(mods[i], "name"), Conv.F(mods[i], "what") + (on ? "" : "  ·  " + tr("off")), null, false,
+                    Ui.Toggle(on, _ => app.Call("toggleMod", at), tr("Use this mod")),
+                    Visible(P("↑", "secondary", () => app.Call("moveMod", at, -1), tip: tr("Move up")), at > 0),
+                    Visible(P("↓", "secondary", () => app.Call("moveMod", at, 1), tip: tr("Move down")), at < mods.Length - 1),
+                    P(tr("Remove"), "danger", () => app.Call("removeMod", at)));
+            }
+            if (mods.Length > 1)
+                p.Children.Add(Note(tr("Mods go on from the top down: one lower in the list wins where two change the same file.")));
             p.Children.Add(Note(tr("Drop an update, DLC or mod on the window and it lands here. What you choose is remembered for this game.")));
         }
 

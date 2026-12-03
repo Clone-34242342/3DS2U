@@ -68,8 +68,6 @@
   "Choose a game": "Escolher um jogo",
   "Choose a GamePad bezel": "Escolher uma moldura do GamePad",
   "Choose a GamePad start-up picture": "Escolher uma imagem de abertura do GamePad",
-  "Choose a mod .zip": "Escolher um mod .zip",
-  "Choose a mod folder": "Escolher uma pasta de mod",
   "Choose a PNG or JPEG picture.": "Escolha uma imagem PNG ou JPEG.",
   "Choose a save first": "Escolha um save primeiro",
   "Choose a Wii U Menu icon": "Escolher um ícone do Menu do Wii U",
@@ -509,5 +507,17 @@
   "Sunset": "Pôr do sol",
   "Berry": "Frutas vermelhas",
   "Console white": "Console branco",
-  "Handheld red": "Portátil vermelho"
+  "Handheld red": "Portátil vermelho",
+  "Played on": "Jogado no",
+  "Once the team approves it, the compatibility list in every Builder is updated.": "Quando a equipe aprovar, a lista de compatibilidade é atualizada em todos os Builders.",
+  "Mods": "Mods",
+  "Add a mod .zip": "Adicionar um mod .zip",
+  "Add a mod folder": "Adicionar uma pasta de mod",
+  "off": "desligado",
+  "Use this mod": "Usar este mod",
+  "Move up": "Subir",
+  "Move down": "Descer",
+  "Move the mod up": "Subir o mod",
+  "Move the mod down": "Descer o mod",
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Os mods são aplicados de cima para baixo: se dois mudam o mesmo arquivo, vale o de baixo."
 }

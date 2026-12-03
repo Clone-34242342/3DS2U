@@ -187,6 +187,15 @@ def faq_for(code):
 # ---- the compatibility list, fresh from GitHub: new playtests reach the window without a new app. Kept beside the settings with the app version
 # that fetched it, so a newer app starts again from the list it ships.
 PLAY_RESULTS = {'great': 'Plays great', 'issues': 'Plays, with issues', 'broken': "Doesn't work"}  # App.reportPlay's answers
+PLAY_ON = {'wiiu': 'Wii U', 'cemu': 'Cemu'}  # where it was played
+
+
+def playtest_body(h, result, notes, on):
+    """a playtest report's text on GitHub: fields tools/compat_from_issue.py reads back once the team approves the report (the label
+    compat-approved), the notes last. h is a history entry; result a PLAY_RESULTS key; on a PLAY_ON key."""
+    return (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)}\n'
+            f'**Built:** {h.get("when", "")}\n**How it played:** {PLAY_RESULTS[result]}\n**On:** {PLAY_ON[on]}\n\n'
+            f'**Notes:**\n{private(notes.strip()) or "(none)"}\n')
 COMPAT_URL = 'https://raw.githubusercontent.com/J-Glitch2502/3dii-u/main/builder/compat.json'
 HISTORY_MAX = 40  # builds the Builds page remembers
 
@@ -819,7 +828,7 @@ class App(QObject):
     hasGame, gameName, maker, badge, known = _p(bool, 'hasGame'), _p(str, 'gameName'), _p(str, 'maker'), _p(str, 'badge'), _p(bool, 'known')
     note, meta, icon = _p(str, 'note'), _p(str, 'meta'), _p(str, 'icon')
     updateText, hasUpdate, dlcText, hasDlc = _p(str, 'updateText'), _p(bool, 'hasUpdate'), _p(str, 'dlcText'), _p(bool, 'hasDlc')
-    modText, hasMod = _p(str, 'modText'), _p(bool, 'hasMod')
+    modText, hasMod, mods = _p(str, 'modText'), _p(bool, 'hasMod'), _p('QVariantList', 'mods')
     artText, hasArt, artUrl, artOwn = _p(str, 'artText'), _p(bool, 'hasArt'), _p(str, 'artUrl'), _p(bool, 'artOwn')
     iconText, hasIconArt, iconArtUrl, tileUrl = _p(str, 'iconText'), _p(bool, 'hasIconArt'), _p(str, 'iconArtUrl'), _p(str, 'tileUrl')
     bezelText, hasBezel = _p(str, 'bezelText'), _p(bool, 'hasBezel')
@@ -879,7 +888,8 @@ class App(QObject):
         if not self.st.get('keys'):
             self.st['keys'] = decrypt.KEYS_DEFAULT
         decrypt.use_keys(self.st['keys'])
-        self.game = self.update = self.dlc = self.mod = self.art = self.icon_art = None  # the mod, the banner art and the icon art are paths
+        self.game = self.update = self.dlc = self.art = self.icon_art = None  # the banner art and the icon art are paths
+        self.mod_list = []  # the game's mods, in the order they go on: dict(path, on, what)
         self.bezel = None  # the GamePad's picture beside the screens, a path
         self.pad_art = self.game_sound = None  # the GamePad's start-up picture and the game's start-up sound (a .btsnd), paths
         self.save_in = None  # the folder of a 3DS save to pack into the build (saves.py)
@@ -909,7 +919,7 @@ class App(QObject):
                        vcMenuText='', vcMenuReady=False, vcMenuPreview='',
                        menuShortcut=shortcut if pipeline.valid_menu_shortcut(shortcut) else '',
                        note='Pick one of your 3DS games to start. The builder reads its name and icon, and asks about its update and DLC.',
-                       updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
+                       updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, mods=[], artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
                        buildName='', queueItems=[], queuePending=0, queueRunning=False,
@@ -1345,7 +1355,7 @@ class App(QObject):
         except dumps.DumpError as e:
             self.tell('Couldn\'t read this game', str(e), 'error')
             return
-        self.game, self.update, self.dlc, self.mod = d, None, None, None
+        self.game, self.update, self.dlc, self.mod_list = d, None, None, []
         remembered = dict(self.st.get('extras', {}).get(f'{d.title_id:016x}', {}))
         language = self.st.get('game_languages', {}).get(f'{d.title_id:016x}')
         info = pipeline.profile_for(d) or pipeline.derived(d)
@@ -1391,9 +1401,12 @@ class App(QObject):
                 if extra.kind == kind and extra.unique == d.unique:
                     self.set_extra(kind, extra)
                     back = True
-        path = remembered.get('mod')
-        if path and os.path.exists(path):
-            back = self.add_mod(path, quiet=True) or back
+        kept = remembered.get('mods')
+        if kept is None and remembered.get('mod'):  # one mod, as Builders before the list kept it
+            kept = [dict(path=remembered['mod'], on=True)]
+        for m in kept if isinstance(kept, list) else []:
+            if isinstance(m, dict) and isinstance(m.get('path'), str) and os.path.exists(m['path']):
+                back = self.add_mod(m['path'], quiet=True, on=m.get('on') is not False) or back
         return back
 
     # ---- the library: the games picked before, as the tiles on the Games page
@@ -1460,22 +1473,21 @@ class App(QObject):
         if os.path.isdir(where):
             os.startfile(where) if WIN else subprocess.Popen(['xdg-open', where])
 
-    @Slot(int, str, str)
-    def reportPlay(self, index, result, notes):
-        """how a game built here played, as a new issue on GitHub with what's known filled in: the compatibility list grows from these.
-        result is 'great', 'issues' or 'broken'; the user reads the issue and sends it, or not."""
+    @Slot(int, str, str, str)
+    def reportPlay(self, index, result, notes, on):
+        """how a game built here played, as a new issue on GitHub with what's known filled in: the compatibility list grows from these, once
+        the team approves one (playtest_body). result is 'great', 'issues' or 'broken', on 'wiiu' or 'cemu'; the user reads the issue and
+        sends it, or not."""
         rows = self.st.get('history', [])
-        if not 0 <= index < len(rows) or result not in PLAY_RESULTS:
+        if not 0 <= index < len(rows) or result not in PLAY_RESULTS or on not in PLAY_ON:
             return
         h = rows[index]
         from urllib.parse import urlencode
         said = PLAY_RESULTS[result]
-        body = (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)}\n'
-                f'**Built:** {h.get("when", "")}\n**How it played:** {said}\n\n**Notes:**\n{private(notes.strip()) or "(none)"}\n\n'
-                '**On:** Wii U / Cemu (keep one)\n**Frame rate, roughly:**\n**Where it went wrong, if it did:**\n')
+        body = playtest_body(h, result, notes, on)
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' +
-                                      urlencode(dict(title=f'Playtest: {h.get("name", "")} - {said}', body=body))))
+                                      urlencode(dict(title=f'Playtest: {h.get("name", "")} - {said} on {PLAY_ON[on]}', body=body))))
 
     @Slot(result=int)
     def queueOutdated(self):
@@ -1615,7 +1627,7 @@ class App(QObject):
         else:
             badge = 'Untested'
             note = result.get('wiiu_note') or result.get('cemu_note') or 'Wii U play is unverified. The game may fail to start or stop during play.'
-        if self.mod:
+        if any(m['on'] for m in self.mod_list):
             badge = 'Untested with mod'
             note += ' The playtest status applies to the game without this mod.'
         self.set(badge=badge, note=note, known=badge.startswith(('Plays', 'Complete')))
@@ -1679,7 +1691,8 @@ class App(QObject):
         if path:
             self.add_mod(path)
 
-    def add_mod(self, path, quiet=False):
+    def add_mod(self, path, quiet=False, on=True):
+        """a mod at the end of the game's list (one there already is switched on instead); whether it could be used"""
         try:
             m = mods.Mod(path, self.game.title_id)
         except (mods.ModError, OSError) as e:
@@ -1688,8 +1701,59 @@ class App(QObject):
             return False
         parts = ([f'{len(m.romfs)} files'] if m.romfs else []) + ([m.code.rsplit('/', 1)[-1]] if m.code else []) + (['exheader'] if m.exheader else [])
         m.close()
-        self.set_extra('mod', path, ', '.join(parts))
+        same = [x for x in self.mod_list if os.path.normcase(os.path.abspath(x['path'])) == os.path.normcase(os.path.abspath(path))]
+        if same:
+            same[0]['on'] = True
+        else:
+            self.mod_list.append(dict(path=path, on=on, what=', '.join(parts)))
+        self.mods_changed()
         return True
+
+    def mods_changed(self):
+        """the window's list and summary, and what's remembered for the game, after the list changed"""
+        on = [m for m in self.mod_list if m['on']]
+        if not self.mod_list:
+            text = 'None'
+        elif len(self.mod_list) == 1:
+            m = self.mod_list[0]
+            text = f'{m["what"]}  ·  {os.path.basename(m["path"])}' + ('' if m['on'] else '  ·  off')
+        else:
+            text = f'{len(on)} of {len(self.mod_list)} on: ' + ', '.join(os.path.basename(m['path']) for m in on) if on else f'{len(self.mod_list)} mods, all off'
+        self.set(modText=text, hasMod=bool(on),
+                 mods=[dict(name=os.path.basename(m['path'].rstrip('/\\')) or m['path'], what=m['what'], on=m['on']) for m in self.mod_list])
+        if self.game and not self.restoring:  # remembered for the game: it opens with them next time
+            tid = f'{self.game.title_id:016x}'
+            kept = self.st.setdefault('extras', {}).setdefault(tid, {})
+            kept.pop('mod', None)
+            if self.mod_list:
+                kept['mods'] = [dict(path=m['path'], on=m['on']) for m in self.mod_list]
+            else:
+                kept.pop('mods', None)
+                if not kept:
+                    del self.st['extras'][tid]
+            save_settings(self.st)
+        if self.game:
+            self.refresh_note()
+
+    @Slot(int)
+    def toggleMod(self, index):
+        if 0 <= index < len(self.mod_list) and not self._s['building']:
+            self.mod_list[index]['on'] = not self.mod_list[index]['on']
+            self.mods_changed()
+
+    @Slot(int, int)
+    def moveMod(self, index, step):
+        """a mod one place up (-1) or down (1): the lower one goes on over the higher"""
+        to = index + step
+        if 0 <= index < len(self.mod_list) and 0 <= to < len(self.mod_list) and not self._s['building']:
+            self.mod_list[index], self.mod_list[to] = self.mod_list[to], self.mod_list[index]
+            self.mods_changed()
+
+    @Slot(int)
+    def removeMod(self, index):
+        if 0 <= index < len(self.mod_list) and not self._s['building']:
+            del self.mod_list[index]
+            self.mods_changed()
 
     def ask_picture(self, title):
         """a picture the player picks, or None"""
@@ -2243,10 +2307,14 @@ class App(QObject):
         self.set_extra(kind, None)
 
     def set_extra(self, kind, d, what=''):
+        if kind == 'mod':  # every mod off the list, or (a path) just this one on it
+            self.mod_list = [dict(path=d, on=True, what=what)] if d else []
+            self.mods_changed()
+            return
         setattr(self, kind, d)
         if self.game and not self.restoring:  # remembered for the game: it opens with them next time
             kept = self.st.setdefault('extras', {}).setdefault(f'{self.game.title_id:016x}', {})
-            path = d if kind == 'mod' else d.path if d else None
+            path = d.path if d else None
             if path:
                 kept[kind] = path
             else:
@@ -2254,11 +2322,6 @@ class App(QObject):
                 if not kept:
                     del self.st['extras'][f'{self.game.title_id:016x}']
             save_settings(self.st)
-        if kind == 'mod':
-            self.set(modText=f'{what}  ·  {os.path.basename(d)}' if d else 'None', hasMod=d is not None)
-            if self.game:
-                self.refresh_note()
-            return
         text = f'{describe(d)}  ·  {os.path.basename(d.path)}' if d else 'None'  # the window cuts it to fit
         if kind == 'update':
             self.set(updateText=text, hasUpdate=d is not None)
@@ -2769,8 +2832,9 @@ class App(QObject):
         for kind in ('update', 'dlc'):
             if getattr(self, kind):
                 argv += [f'--{kind}', getattr(self, kind).path]
-        if self.mod:
-            argv += ['--mod', self.mod]
+        for m in self.mod_list:  # in the list's order: each goes on over the ones before it
+            if m['on']:
+                argv += ['--mod', m['path']]
         argv += ['--art-style', self._s['artStyle']]
         if self.art:
             argv += ['--art', self.art, '--tdb', covers_folder()]
