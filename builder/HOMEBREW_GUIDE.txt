@@ -1,4 +1,4 @@
-3Dii U Builder - Homebrew builds and small updates
+3DS2U - Homebrew builds and small updates
 
 BUILD A COMPLETE GAME FIRST
 1. Choose Output: Homebrew (.wuhb), then Build: Full game.

@@ -8,11 +8,11 @@ What a later build must keep, for apps already out there to find it, take it and
 - its tag, which says which build it is: builder-<version>[-<label>]-<yyyy>-<mm>-<dd>[.<n>] (TAG). Builds are ordered by version, date
   and counter, not by label: an app takes only a build that sorts after its own, so every zip put out needs a tag of its own (a later
   date, or .<n> on the same day), a mended one too
-- its zip named after that tag, 3Dii-U-Builder-<the rest of the tag>.zip, as an asset with GitHub's sha256 digest in a published release,
+- its zip named after that tag, 3DS2U-<the rest of the tag>.zip, as an asset with GitHub's sha256 digest in a published release,
   neither draft nor prerelease, among the repository's 100 newest. The release's own tag is free: a release's zip is replaced as games
   are finished, and an app takes the newest build it finds under any release. Its title and notes are what the app shows for the build,
-  so they are brought up to date with the zip. (A zip named otherwise, like 3Dii U Builder*.zip, is the build its release's tag names.)
-- the zip's one top folder "3Dii U Builder", holding "3Dii U Builder.exe"
+  so they are brought up to date with the zip. (A zip named otherwise, like 3DS2U*.zip, is the build its release's tag names.)
+- the zip's one top folder "3DS2U", holding "3DS2U.exe"
 - _internal/files.txt (the number of files), _internal/stamp.txt equal to engine/stamp.txt, and _internal/release.txt holding the tag
 - launch.json format 1: tag, exe relative to home(), state, since, failed; and launch.lock as the lock around it"""
 import contextlib
@@ -34,14 +34,14 @@ import credits
 SOURCE = credits.SOURCE.rstrip('/')
 API = 'https://api.github.com/repos/' + SOURCE.split('github.com/', 1)[1] + '/releases?per_page=100'  # all GitHub gives in one answer
 DOWNLOADS = SOURCE + '/releases/download/'  # the only place a zip is fetched from
-HEADERS = {'User-Agent': '3DiiU-Builder', 'Accept': 'application/vnd.github+json'}
+HEADERS = {'User-Agent': '3DS2U', 'Accept': 'application/vnd.github+json'}
 TIMEOUT, MAX_LIST, PIECE = 8, 2 << 20, 1 << 20
-TOP = '3Dii U Builder'  # the zip's one top folder
+TOP = '3DS2U'  # the zip's one top folder
 EXE = TOP + '.exe'
 TAG = re.compile(r'builder-([0-9]+(?:\.[0-9]+)*)(?:-[a-z]+)?-([0-9]{4})-([0-9]{2})-([0-9]{2})(?:\.([0-9]+))?')
 DIGEST = re.compile(r'sha256:([0-9a-f]{64})')
-ASSET = re.compile(r'3Dii[-. ]U[-. ]Builder.*\.zip', re.IGNORECASE)
-NAMED = re.compile(r'3Dii-U-Builder-(.+)\.zip')  # a zip named after its build's tag, as make_app.py names a release's
+ASSET = re.compile(r'3DS2U.*\.zip', re.IGNORECASE)
+NAMED = re.compile(r'3DS2U-(.+)\.zip')  # a zip named after its build's tag, as make_app.py names a release's
 RECORD, RECORD_LOCK = 'launch.json', 'launch.lock'
 TRYING = 120  # seconds a handed-over version has to show its window: a fresh 620 MB app's first start under an antivirus is slow
 DIED = 4  # seconds after a hand-over in which the version exiting means it failed: a window that comes up stays up far longer
@@ -74,7 +74,7 @@ def tag_key(tag):
 
 
 def build_tag(release_tag, asset):
-    """The build a release's zip is: the one its name gives (3Dii-U-Builder-1.0.1-2026-11-20.zip is builder-1.0.1-2026-11-20), else the
+    """The build a release's zip is: the one its name gives (3DS2U-1.0.1-2026-11-20.zip is builder-1.0.1-2026-11-20), else the
     release's own tag. None if neither is a build's tag."""
     named = NAMED.fullmatch(asset)
     for tag in ('builder-' + named[1] if named else None, release_tag):
@@ -263,7 +263,7 @@ def unpack(zip_path, folder):
     that is running is never taken from under it. A zip with any member that could land outside its folder is refused whole."""
     tag = os.path.basename(zip_path)[:-len('.zip')]
     if not zip_path.endswith('.zip') or not tag_key(tag):
-        raise UpdateError('That file isn\'t a 3Dii U Builder update.')
+        raise UpdateError('That file isn\'t a 3DS2U update.')
     dest, work = os.path.join(folder, tag), os.path.join(folder, f'{tag}.unpacking-{os.getpid()}')
     remove(long_path(work))
     try:
@@ -298,7 +298,7 @@ def home():
     """Where downloaded versions live: in the app's data folder, beside the work folder app.py's use_engine() names, so updating never
     touches the folder the person unzipped the app into"""
     base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-    return os.path.join(base, '3Dii U Builder', 'app')
+    return os.path.join(base, '3DS2U', 'app')
 
 
 def running_from():
@@ -422,7 +422,7 @@ def record_exe(record):
 
 
 def activate(app):
-    """Makes an unpacked, verified version (home()/<tag>/3Dii U Builder, from unpack()) the one the app hands over to from its next start,
+    """Makes an unpacked, verified version (home()/<tag>/3DS2U, from unpack()) the one the app hands over to from its next start,
     and removes its zip. Activating a release that failed before is a deliberate retry: it leaves the failed list."""
     app = os.path.abspath(app)
     tag = os.path.basename(os.path.dirname(app))
@@ -538,7 +538,8 @@ def may_hand_over(args, environ):
     """Whether a start with these arguments (python's own flags already taken off) may hand over: only a window may. A build or a script
     the window starts must run on that window's own engine, with its output reaching the window. And one hop only: a version started by
     a hand-over never hands over again, however its paths are spelled."""
-    return HANDED_OVER not in environ and not (args and (args[0] == '--pipeline' or args[0].endswith('.py')))
+    # --service is the engine of the C# window (service.py): the window hands over, as the window it is, so its engine never does
+    return HANDED_OVER not in environ and not (args and (args[0] in ('--pipeline', '--service') or args[0].endswith('.py')))
 
 
 def tidy():

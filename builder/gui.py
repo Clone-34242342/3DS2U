@@ -138,7 +138,8 @@ def save_settings(s):
 # ---- the window's languages: lang/<code>.json maps each English text of the window to its translation. A text missing there stays English,
 # so a translation can grow a piece at a time. "system" follows Windows' display language.
 LANG_DIR = os.path.join(HERE, 'lang')
-LANGUAGE_NAMES = {'en': 'English', 'nl': 'Nederlands'}
+LANGUAGE_NAMES = {'en': 'English', 'nl': 'Nederlands', 'fr': 'Français', 'es': 'Español', 'de': 'Deutsch',
+                  'ja': '日本語', 'zh': '简体中文', 'ko': '한국어', 'pt': 'Português (Brasil)', 'it': 'Italiano', 'ru': 'Русский', 'pl': 'Polski'}
 
 
 def ui_languages():
@@ -185,6 +186,16 @@ def faq_for(code):
 
 # ---- the compatibility list, fresh from GitHub: new playtests reach the window without a new app. Kept beside the settings with the app version
 # that fetched it, so a newer app starts again from the list it ships.
+PLAY_RESULTS = {'great': 'Plays great', 'issues': 'Plays, with issues', 'broken': "Doesn't work"}  # App.reportPlay's answers
+PLAY_ON = {'wiiu': 'Wii U', 'cemu': 'Cemu'}  # where it was played
+
+
+def playtest_body(h, result, notes, on):
+    """a playtest report's text on GitHub: fields tools/compat_from_issue.py reads back once the team approves the report (the label
+    compat-approved), the notes last. h is a history entry; result a PLAY_RESULTS key; on a PLAY_ON key."""
+    return (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)}\n'
+            f'**Built:** {h.get("when", "")}\n**How it played:** {PLAY_RESULTS[result]}\n**On:** {PLAY_ON[on]}\n\n'
+            f'**Notes:**\n{private(notes.strip()) or "(none)"}\n')
 COMPAT_URL = 'https://raw.githubusercontent.com/J-Glitch2502/3dii-u/main/builder/compat.json'
 HISTORY_MAX = 40  # builds the Builds page remembers
 
@@ -209,7 +220,7 @@ def cached_compat():
 def fetch_compat(opener=None):
     """the list on GitHub's main branch, checked to read as one, and kept; raises OSError or ValueError"""
     import urllib.request
-    req = urllib.request.Request(COMPAT_URL, headers={'User-Agent': '3Dii-U-Builder'})
+    req = urllib.request.Request(COMPAT_URL, headers={'User-Agent': '3DS2U'})
     with (opener or urllib.request.urlopen)(req, timeout=20) as r:
         data = r.read(4 << 20)
     compat = json.loads(data.decode('utf-8'))
@@ -420,6 +431,341 @@ def theme():
             'modern': {'light': modern_light, 'dark': modern_dark}}
 
 
+ART_BEZEL = 'Game art'  # the bezel line's word for one made from the game's art
+
+
+def art_bezel(source, out, icon=None, case_scan=False):
+    """A GamePad bezel made from a game's art, written to out as a PNG of 854x480: the picture filling it, softly blurred and dimmed, so the
+    screens in its middle stand out and the black beside them becomes the game's colours. source: a picture's path; icon: the game's own
+    icon's rows, for a game with no picture. Whether it could be made."""
+    from PySide6.QtGui import QLinearGradient, QPainter
+    w, h = 854, 480
+    src = QImage(source) if source else QImage()
+    if src.isNull() and icon:
+        src = QImage(len(icon[0]), len(icon), QImage.Format_RGB32)
+        for y, row in enumerate(icon):
+            for x, (r, g, b) in enumerate(row):
+                src.setPixel(x, y, QColor(r, g, b).rgb())
+    if src.isNull():
+        return False
+    if case_scan:  # a GameTDB scan of the case's front: its white NINTENDO 3DS band on the right and the rating along the bottom left out
+        src = src.copy(0, 0, int(src.width() * 0.885), int(src.height() * 0.9))
+    cover = src.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    cover = cover.copy((cover.width() - w) // 2, (cover.height() - h) // 2, w, h)
+    # a light blur: down to a third and up smooth, twice. The GamePad shows only the strips beside its screens, so the art stays known there
+    soft = cover
+    for size in (w // 3, w // 4):
+        soft = soft.scaled(size, max(1, size * h // w), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        soft = soft.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    canvas = QImage(w, h, QImage.Format_RGB32)
+    canvas.fill(QColor(0, 0, 0))
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+    painter.drawImage(0, 0, soft)
+    painter.fillRect(0, 0, w, h, QColor(0, 0, 0, 70))  # dimmed: the game's screens stay what the eye goes to
+    for x0, x1 in ((0, 140), (w, w - 140)):  # and darker towards the edges, as a frame
+        g = QLinearGradient(x0, 0, x1, 0)
+        g.setColorAt(0, QColor(0, 0, 0, 120))
+        g.setColorAt(1, QColor(0, 0, 0, 0))
+        painter.fillRect(min(x0, x1), 0, 140, h, g)
+    painter.end()
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    return canvas.save(out, 'PNG')
+
+
+# ---- the window's log and how it's drawn. Some PCs showed only a white window (an RX 580, 2026-11-30): Qt draws through Direct3D 11 on a
+# render thread of its own, which some AMD drivers and overlays don't take. So the window draws on its own thread ("basic"), and a window that
+# draws nothing starts again in the next mode, kept in the settings: Direct3D, then OpenGL, then Qt's software painter (light, no effects).
+GRAPHICS = ('auto', 'opengl', 'software')
+GRAPHICS_ENV = ('QSG_RENDER_LOOP', 'QSG_RHI_BACKEND', 'QT_QUICK_BACKEND', 'QSG_INFO')
+set_by_us = set()  # the variables graphics() set, left out when the app starts itself again
+
+
+def log_path():
+    return os.path.join(os.path.dirname(settings_file()), 'window.log')
+
+
+def log(line):
+    """a line in window.log: the PC, how the window is drawn, Qt's warnings and errors, and a crash's traceback. Opened for each line and
+    closed again, so the file is never held: another program can read it, and its folder be removed. Never fails."""
+    try:
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.isfile(path) and os.path.getsize(path) > 1 << 20:  # the last start's and this one's, not every start's
+            os.replace(path, path[:-4] + '.old.log')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + private(str(line)).rstrip() + '\n')
+    except Exception:
+        pass
+
+
+def main_graphics_card():
+    """(name, PCI vendor number) of the card that drives the main screen, read from Windows before Qt starts; ('', '') where it can't be
+    told. Qt draws through that card unless told otherwise."""
+    if not WIN:
+        return '', ''
+    import ctypes
+    from ctypes import wintypes
+
+    class DISPLAY_DEVICEW(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('DeviceName', wintypes.WCHAR * 32), ('DeviceString', wintypes.WCHAR * 128),
+                    ('StateFlags', wintypes.DWORD), ('DeviceID', wintypes.WCHAR * 128), ('DeviceKey', wintypes.WCHAR * 128)]
+    try:
+        user32 = ctypes.WinDLL('user32')
+        for i in range(64):
+            d = DISPLAY_DEVICEW()
+            d.cb = ctypes.sizeof(d)
+            if not user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
+                break
+            if d.StateFlags & 0x4:  # DISPLAY_DEVICE_PRIMARY_DEVICE
+                vendor = d.DeviceID.upper().split('VEN_', 1)[1][:4] if 'VEN_' in d.DeviceID.upper() else ''
+                return d.DeviceString, vendor
+    except (OSError, AttributeError, ValueError):
+        pass
+    return '', ''
+
+
+def graphics(st):
+    """sets how Qt draws the window, before it starts, from the settings' mode; a variable the player set by hand is left as it is. The mode."""
+    mode = st.get('graphics', 'auto')
+    mode = mode if mode in GRAPHICS else 'auto'
+    wanted = {'QSG_RENDER_LOOP': 'basic', 'QSG_INFO': '1'}  # one thread, and Qt says which card and which API it took (into the log)
+    if mode == 'opengl':
+        wanted['QSG_RHI_BACKEND'] = 'opengl'
+    elif mode == 'software':
+        wanted['QT_QUICK_BACKEND'] = 'software'
+    for k, v in wanted.items():
+        if k not in os.environ:
+            os.environ[k] = v
+            set_by_us.add(k)
+    return mode
+
+
+# Qt's Windows plugin (qwindows.dll, Qt 6.12) asks mscms.dll for each screen's colour profile. Wine and Proton have those four functions as
+# stubs that end the process when called, so the Builder never opened under Steam Proton with Qt 6.12. Under Wine only, they are made to
+# answer "no profile" before Qt starts: Qt then takes sRGB, as a real Windows without a profile gives it. On Windows nothing is touched.
+WINE_COLOR_FUNCTIONS = ('GetColorProfileFromHandle', 'CloseColorProfile', 'WcsCreateIccProfile', 'OpenColorProfileW')
+
+
+def under_wine():
+    if not WIN:
+        return False
+    import ctypes
+    try:
+        return hasattr(ctypes.WinDLL('ntdll'), 'wine_get_version')
+    except (OSError, AttributeError):
+        return False
+
+
+def quiet_wine_color_profiles():
+    """Under Wine: each of mscms.dll's WINE_COLOR_FUNCTIONS answers 0 (no profile, failure) instead of aborting. The names patched."""
+    if not under_wine():
+        return []
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetProcAddress.restype = ctypes.c_void_p
+    kernel.GetProcAddress.argtypes = [wintypes.HMODULE, ctypes.c_char_p]
+    kernel.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    kernel.FlushInstructionCache.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    try:
+        mscms = ctypes.WinDLL('mscms')  # the same module Qt's plugin links when it loads
+    except OSError:
+        return []
+    answer = b'\x31\xc0\xc3' if ctypes.sizeof(ctypes.c_void_p) == 8 else b'\x31\xc0\xc2\x08\x00'  # xor eax,eax; ret
+    patched = []
+    for name in WINE_COLOR_FUNCTIONS:
+        address = kernel.GetProcAddress(mscms._handle, name.encode())
+        if not address:
+            continue
+        old = wintypes.DWORD()
+        if kernel.VirtualProtect(address, len(answer), 0x40, ctypes.byref(old)):  # PAGE_EXECUTE_READWRITE
+            ctypes.memmove(address, answer, len(answer))
+            kernel.VirtualProtect(address, len(answer), old.value, ctypes.byref(old))
+            kernel.FlushInstructionCache(kernel.GetCurrentProcess(), address, len(answer))
+            patched.append(name)
+    return patched
+
+
+def drawn_mode(st):
+    """how this window is drawn: the settings' mode, or software where Qt was told so from outside (the safe-mode exe, app.py, or a
+    variable set by hand), which can't draw the effects"""
+    if os.environ.get('QT_QUICK_BACKEND') == 'software':
+        return 'software'
+    return st.get('graphics') if st.get('graphics') in GRAPHICS else 'auto'
+
+
+def starting_mode(st):
+    """The settings for this start: a mode whose last start never drew its window (closed by hand, or it crashed) gives way to the next one,
+    and this start is marked as not drawn yet (App.windowShown clears it). Saved; returned. Every card starts in automatic; a PC whose window
+    stays white has "3DS2U (safe mode).exe" (app.py)."""
+    mode = st.get('graphics') if st.get('graphics') in GRAPHICS else 'auto'
+    st['graphics'] = mode
+    if st.get('graphics_pending') == mode and mode != GRAPHICS[-1]:
+        later = GRAPHICS[GRAPHICS.index(mode) + 1]
+        log(f'the last start in {mode} drew nothing: now {later}')
+        mode = st['graphics'] = later
+    st['graphics_pending'] = mode
+    save_settings(st)
+    return st
+
+
+watchdog = None  # the open log file faulthandler writes into while the first frame is awaited
+first_frame = threading.Event()
+
+
+def watch_start(seconds=15):
+    """If the window hasn't drawn its first frame after seconds, every thread's Python stack goes into window.log, from a thread of
+    faulthandler's own: it shows where a start hangs, even one stuck in a graphics driver. The main thread's native stack follows, sampled a
+    few times (nativestack.py): a start stuck inside Qt, in win.show() say, shows there in which function, and whether it waits or loops.
+    App.windowShown calls it off."""
+    global watchdog
+    import faulthandler
+    import nativestack
+    first_frame.clear()
+    try:
+        watchdog = open(log_path(), 'a', encoding='utf-8')
+        watchdog.write(time.strftime('%Y-%m-%d %H:%M:%S ') + f'watching the start: a stack follows if no frame comes in {seconds} s\n')
+        watchdog.flush()
+        faulthandler.dump_traceback_later(seconds, repeat=False, file=watchdog)
+    except (OSError, ValueError, RuntimeError):
+        watchdog = None
+    main = nativestack.open_current_thread()
+    if main:
+        threading.Thread(target=watch_native, args=(main, seconds + 1), daemon=True).start()
+
+
+def watch_native(main, seconds, samples=4):
+    """the main thread's native stack, after seconds without a first frame: the first sample whole, the later ones where they differ"""
+    import nativestack
+    if first_frame.wait(seconds):
+        return
+    last = None
+    for i in range(samples):
+        if first_frame.is_set():
+            return
+        try:
+            stack = nativestack.describe(main)
+        except Exception as e:  # a diagnosis never takes the app down
+            log(f'native stack could not be read: {e!r}')
+            return
+        if stack == last:
+            log(f'native stack of the main thread, sample {i + 1}: the same')
+        else:
+            log(f'native stack of the main thread, sample {i + 1}:\n' + '\n'.join('    ' + f for f in stack))
+        last = stack
+        time.sleep(1.5)
+    if not first_frame.is_set():
+        recover_from_hang()
+
+
+# A window that never draws its first frame, even with Qt's software painter, was cured on players' PCs by deleting settings.json (one from
+# 1.0.x, issue #124): something in the old settings stops Qt Quick inside win.show(). The watchdog then does that for them, once: the old
+# file is kept beside as a backup, the settings a player can't easily set again stay, and the app starts anew. RESET_ENV keeps it to once.
+RESET_ENV = '3DIIU_SETTINGS_RESET'
+SAFE_SETTINGS = ('keys', 'otp', 'system', 'folder', 'card', 'target', 'sgdb_key', 'language', 'theme', 'wiiu_address', 'build_folder')
+
+
+def reset_settings():
+    """the settings set aside: settings.json copied to settings.before-reset-<time>.json, and only SAFE_SETTINGS kept. (backup, the names of
+    the settings left out); (None, []) when there's nothing to set aside"""
+    path = settings_file()
+    if not os.path.isfile(path):
+        return None, []
+    old = load_settings()
+    backup = os.path.join(os.path.dirname(path), time.strftime('settings.before-reset-%Y%m%d-%H%M%S.json'))
+    shutil.copyfile(path, backup)
+    keep = {k: old[k] for k in SAFE_SETTINGS if k in old}
+    save_settings(keep)
+    return backup, sorted(set(old) - set(keep))
+
+
+def recover_from_hang():
+    """the window still drew nothing: once, the settings set aside and the app started again (with RESET_ENV, so it tells what happened
+    and never does it twice); this process, stuck in Qt, then ends"""
+    if os.environ.get(RESET_ENV) or not FROZEN:
+        log('the window drew nothing: the settings were already set aside once, or this is a run from the source; left as it is')
+        return
+    try:
+        backup, dropped = reset_settings()
+        if not backup:
+            log('the window drew nothing, with no settings to set aside')
+            return
+        log(f'the window drew nothing: settings set aside in {os.path.basename(backup)}; left out: {", ".join(dropped) or "nothing"}; starting again')
+        env = restart_env()
+        env[RESET_ENV] = backup
+        subprocess.Popen([sys.executable] + sys.argv[1:], env=env, creationflags=0x00000008 if WIN else 0)
+    except Exception as e:  # whatever goes wrong here, the stuck window is no worse off
+        log(f'setting the settings aside failed: {e!r}')
+        return
+    os._exit(0)
+
+
+def watch_end():
+    global watchdog
+    import faulthandler
+    first_frame.set()
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:
+        pass
+    if watchdog:
+        try:
+            watchdog.close()
+        except OSError:
+            pass
+        watchdog = None
+
+
+def start_logging(qt, mode):
+    """window.log from here on: what PC and which Qt, the mode, then every message of Qt's and an uncaught exception's traceback"""
+    import platform
+    from PySide6 import __version__ as pyside
+    from PySide6.QtCore import qInstallMessageHandler, QtMsgType
+    log(f'---- {APP} {VERSION} ({updater.own_tag() or "test build"}) on {platform.platform()}, Python {platform.python_version()}, '
+        f'PySide6 {pyside}')
+    log(f'graphics: {drawn_mode({"graphics": mode})}; ' + ', '.join(f'{k}={os.environ[k]}' for k in GRAPHICS_ENV if k in os.environ))
+    for screen in qt.screens():
+        log(f'screen {screen.name()}: {screen.size().width()}x{screen.size().height()} at {screen.devicePixelRatio():g}x')
+    kinds = {QtMsgType.QtDebugMsg: 'debug', QtMsgType.QtInfoMsg: 'info', QtMsgType.QtWarningMsg: 'warning', QtMsgType.QtCriticalMsg: 'error',
+             QtMsgType.QtFatalMsg: 'fatal'}
+    previous = None
+
+    def handler(kind, context, message):
+        if kind != QtMsgType.QtDebugMsg or 'scenegraph' in (context.category or '') or message.startswith(('Using ', 'Graphics API', 'Adapter')):
+            log(f'qt {kinds.get(kind, kind)}: {message}')
+        if previous:
+            previous(kind, context, message)
+    previous = qInstallMessageHandler(handler)
+    hook = sys.excepthook
+
+    def crashed(kind, value, tb):
+        import traceback
+        log('crash:\n' + ''.join(traceback.format_exception(kind, value, tb)))
+        hook(kind, value, tb)
+    sys.excepthook = crashed
+
+
+def restart_env():
+    """the environment for starting this app again: without the bootloader's state, nor the drawing variables it set itself"""
+    env = updater.fresh_env()
+    for k in set_by_us:
+        env.pop(k, None)
+    return env
+
+
+def start_again():
+    """this app, started anew with the same arguments (it reads the settings again); whether it started"""
+    argv = [sys.executable] + (sys.argv[1:] if FROZEN else sys.argv)
+    try:
+        subprocess.Popen(argv, env=restart_env(), creationflags=0x00000008 if WIN else 0)  # DETACHED_PROCESS: it outlives this one
+        return True
+    except OSError as e:
+        log(f'starting again failed: {e}')
+        return False
+
+
 def build_compat_list(compat):
     """Unified cross-platform compatibility records for Wii U and Cemu."""
     wiiu = {program_id: g for program_id, g in compat.items() if not program_id.startswith('_')}
@@ -482,7 +828,7 @@ class App(QObject):
     hasGame, gameName, maker, badge, known = _p(bool, 'hasGame'), _p(str, 'gameName'), _p(str, 'maker'), _p(str, 'badge'), _p(bool, 'known')
     note, meta, icon = _p(str, 'note'), _p(str, 'meta'), _p(str, 'icon')
     updateText, hasUpdate, dlcText, hasDlc = _p(str, 'updateText'), _p(bool, 'hasUpdate'), _p(str, 'dlcText'), _p(bool, 'hasDlc')
-    modText, hasMod = _p(str, 'modText'), _p(bool, 'hasMod')
+    modText, hasMod, mods = _p(str, 'modText'), _p(bool, 'hasMod'), _p('QVariantList', 'mods')
     artText, hasArt, artUrl, artOwn = _p(str, 'artText'), _p(bool, 'hasArt'), _p(str, 'artUrl'), _p(bool, 'artOwn')
     iconText, hasIconArt, iconArtUrl, tileUrl = _p(str, 'iconText'), _p(bool, 'hasIconArt'), _p(str, 'iconArtUrl'), _p(str, 'tileUrl')
     bezelText, hasBezel = _p(str, 'bezelText'), _p(bool, 'hasBezel')
@@ -532,6 +878,8 @@ class App(QObject):
     wiiuAddress, wiiuState = _p(str, 'wiiuAddress'), _p(str, 'wiiuState')
     soundFx, soundMusic, fxVolume, musicVolume = _p(bool, 'soundFx'), _p(bool, 'soundMusic'), _p(int, 'fxVolume'), _p(int, 'musicVolume')
     libraryList = _p(bool, 'libraryList')
+    autoBezel, bezelUrl = _p(bool, 'autoBezel'), _p(str, 'bezelUrl')
+    graphicsMode, liteGraphics, graphicsPending = _p(str, 'graphicsMode'), _p(bool, 'liteGraphics'), _p(str, 'graphicsPending')
     for _name, _signal in _signals.items():
         locals()[_name + 'Changed'] = _signal  # a class body's namespace: each signal a member, as Qt needs
     del _p, _name, _signal
@@ -542,7 +890,8 @@ class App(QObject):
         if not self.st.get('keys'):
             self.st['keys'] = decrypt.KEYS_DEFAULT
         decrypt.use_keys(self.st['keys'])
-        self.game = self.update = self.dlc = self.mod = self.art = self.icon_art = None  # the mod, the banner art and the icon art are paths
+        self.game = self.update = self.dlc = self.art = self.icon_art = None  # the banner art and the icon art are paths
+        self.mod_list = []  # the game's mods, in the order they go on: dict(path, on, what)
         self.bezel = None  # the GamePad's picture beside the screens, a path
         self.pad_art = self.game_sound = None  # the GamePad's start-up picture and the game's start-up sound (a .btsnd), paths
         self.save_in = None  # the folder of a 3DS save to pack into the build (saves.py)
@@ -572,7 +921,7 @@ class App(QObject):
                        vcMenuText='', vcMenuReady=False, vcMenuPreview='',
                        menuShortcut=shortcut if pipeline.valid_menu_shortcut(shortcut) else '',
                        note='Pick one of your 3DS games to start. The builder reads its name and icon, and asks about its update and DLC.',
-                       updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
+                       updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, mods=[], artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        launcherShaderStorage=self.st.get('launcher_shader_storage') if self.st.get('launcher_shader_storage') in pipeline.launcher_shaders.DEVICES else 'usb',
                        compileShaderMisses=self.st.get('compile_shader_misses', True),
                        otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew','launcher-shaders') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
@@ -588,7 +937,10 @@ class App(QObject):
                        saveEditing=False, saveFiles=[], saveFile='', saveHex='', savePage=0, savePages=0, saveBackups=[], saveValue='',
                        saveFound='', saveFoundAt=-1, saveSize=0, coverChoices=[], coverState='', wiiuAddress=self.st.get('wiiu_address', ''), wiiuState='',
                        soundFx=self.st.get('sound_fx', True) is not False, soundMusic=self.st.get('sound_music', True) is not False,
-                       fxVolume=int(self.st.get('fx_volume', 70)), musicVolume=int(self.st.get('music_volume', 35)), libraryList=self.st.get('library_list', True) is not False)
+                       fxVolume=int(self.st.get('fx_volume', 70)), musicVolume=int(self.st.get('music_volume', 35)), libraryList=self.st.get('library_list', True) is not False,
+                       autoBezel=self.st.get('auto_bezel', False) is True, bezelUrl='',
+                       graphicsMode=drawn_mode(self.st),
+                       liteGraphics=self.st.get('lite', False) is True or drawn_mode(self.st) == 'software', graphicsPending='')
         self.player = sounds.Player(os.path.join(os.path.dirname(settings_file()), 'sounds'))
         self.apply_sound()
         self.release, self.update_job, self.check_job, self.update_stop, self.shown, self.ask_again = None, None, None, threading.Event(), False, False
@@ -610,6 +962,13 @@ class App(QObject):
         self.refresh_cards()
         self.refresh_files()
         self.refresh_build()
+        reset = os.environ.pop(RESET_ENV, '')
+        if reset:  # recover_from_hang: the last start drew no window, and the settings were set aside
+            log('started again with the settings set aside')
+            self.tell('Your old settings were set aside', "The window didn't open with them, so the Builder started again without "
+                      'them. Your keys, otp.bin, system files and folders are kept; your games list and the other options start fresh.\n\n'
+                      f'The old settings are kept in {reset}. Sending that file (without its SteamGridDB key) with a problem report helps '
+                      'find what stopped the window.', 'warn')
         if self._s['menuStyle'] == 'vc':
             self.vc_menu_status()
 
@@ -821,6 +1180,44 @@ class App(QObject):
             p.fx_on, p.fx_volume = self._s['soundFx'], self._s['fxVolume'] / 100
             p.music_on, p.music_volume = self._s['soundMusic'], (self._s['musicVolume'] / 100) ** 1.5
 
+    @Slot(str)
+    def setGraphics(self, mode):
+        """how the window is drawn from the next start on: auto (Direct3D), opengl, or software (no effects)"""
+        if mode not in GRAPHICS:
+            return
+        self.st['graphics'] = mode
+        self.st.pop('graphics_pending', None)
+        save_settings(self.st)
+        log(f'graphics set to {mode} for the next start')
+        self.set(graphicsPending=mode if mode != self._s['graphicsMode'] else '')
+
+    @Slot(bool)
+    def setLite(self, on):
+        """light effects: no blur, no shadows, no drifting colour; for a slow or troublesome card"""
+        self.st['lite'] = bool(on)
+        save_settings(self.st)
+        self.set(liteGraphics=bool(on) or drawn_mode(self.st) == 'software')
+
+    @Slot()
+    def restartApp(self):
+        if self.busy():
+            self.tell('A build is running', 'Restart once the build has finished, or cancel it first.', 'warn')
+            return
+        if start_again():
+            self.stop_for_close()
+            QApplication.quit()
+
+    @Slot()
+    def openLog(self):
+        """the folder with window.log, the log selected, to send along with a report"""
+        path = log_path()
+        log('the log was opened from the window')
+        if WIN:
+            subprocess.Popen(['explorer', '/select,', path])
+        else:
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
+
     @Slot(bool)
     def setLibraryList(self, on):
         """Your games as a list of big rows, or as tiles"""
@@ -962,7 +1359,7 @@ class App(QObject):
         except dumps.DumpError as e:
             self.tell('Couldn\'t read this game', str(e), 'error')
             return
-        self.game, self.update, self.dlc, self.mod = d, None, None, None
+        self.game, self.update, self.dlc, self.mod_list = d, None, None, []
         remembered = dict(self.st.get('extras', {}).get(f'{d.title_id:016x}', {}))
         language = self.st.get('game_languages', {}).get(f'{d.title_id:016x}')
         info = pipeline.profile_for(d) or pipeline.derived(d)
@@ -1008,9 +1405,12 @@ class App(QObject):
                 if extra.kind == kind and extra.unique == d.unique:
                     self.set_extra(kind, extra)
                     back = True
-        path = remembered.get('mod')
-        if path and os.path.exists(path):
-            back = self.add_mod(path, quiet=True) or back
+        kept = remembered.get('mods')
+        if kept is None and remembered.get('mod'):  # one mod, as Builders before the list kept it
+            kept = [dict(path=remembered['mod'], on=True)]
+        for m in kept if isinstance(kept, list) else []:
+            if isinstance(m, dict) and isinstance(m.get('path'), str) and os.path.exists(m['path']):
+                back = self.add_mod(m['path'], quiet=True, on=m.get('on') is not False) or back
         return back
 
     # ---- the library: the games picked before, as the tiles on the Games page
@@ -1048,6 +1448,7 @@ class App(QObject):
             secs = int(h.get('seconds', 0))
             rows.append(dict(name=h.get('name', ''), path=h.get('path', ''), ok=bool(h.get('ok')), when=h.get('when', ''),
                              where=h.get('where', ''), dest=h.get('dest', ''), detail=h.get('detail', ''), version=h.get('version', ''),
+                             seconds=secs,  # the C# window's statistics
                              duration=f'{secs // 60} min {secs % 60:02d} s' if secs >= 60 else f'{secs} s' if secs else ''))
         self.set(history=rows)
 
@@ -1076,6 +1477,39 @@ class App(QObject):
         if os.path.isdir(where):
             os.startfile(where) if WIN else subprocess.Popen(['xdg-open', where])
 
+    @Slot(int, str, str, str)
+    def reportPlay(self, index, result, notes, on):
+        """how a game built here played, as a new issue on GitHub with what's known filled in: the compatibility list grows from these, once
+        the team approves one (playtest_body). result is 'great', 'issues' or 'broken', on 'wiiu' or 'cemu'; the user reads the issue and
+        sends it, or not."""
+        rows = self.st.get('history', [])
+        if not 0 <= index < len(rows) or result not in PLAY_RESULTS or on not in PLAY_ON:
+            return
+        h = rows[index]
+        from urllib.parse import urlencode
+        said = PLAY_RESULTS[result]
+        body = playtest_body(h, result, notes, on)
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' +
+                                      urlencode(dict(title=f'Playtest: {h.get("name", "")} - {said} on {PLAY_ON[on]}', body=body))))
+
+    @Slot(result=int)
+    def queueOutdated(self):
+        """every game of the library built by an older Builder, into the queue with what's remembered for it, and the queue started: the
+        new Builder's fixes for all of them in one go. Returns how many went in."""
+        if self.busy():
+            return 0
+        added = 0
+        for g in [g for g in self._s['library'] if g.get('stale')]:
+            before = len(self.jobs)
+            self.openRecent(g['path'])
+            if self.game and self.game.path == g['path']:
+                self.enqueueBuild()
+            added += len(self.jobs) - before
+        if added:
+            self.startQueue()
+        return added
+
     @Slot(int)
     def reportProblem(self, index):
         """a new issue on GitHub, its title and what's known filled in; the user reads it and sends it, or not. Paths in the user's own folder
@@ -1087,7 +1521,7 @@ class App(QObject):
         from urllib.parse import urlencode
         body = (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)} on '
                 f'{"Windows" if WIN else sys.platform}\n**When:** {h.get("when", "")}\n\n**What the build said:**\n```\n{private(h.get("detail", ""))}\n```\n\n'
-                '**What happened:**\n\n(Attach the build log from the Builds page if you can.)\n')
+                '**What happened:**\n\n(Attach the build log from the Builds page, and window.log from Settings > Graphics > Open the log, if you can.)\n')
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' + urlencode(dict(title=f'Build failed: {h.get("name", "")}', body=body))))
 
@@ -1197,7 +1631,7 @@ class App(QObject):
         else:
             badge = 'Untested'
             note = result.get('wiiu_note') or result.get('cemu_note') or 'Wii U play is unverified. The game may fail to start or stop during play.'
-        if self.mod:
+        if any(m['on'] for m in self.mod_list):
             badge = 'Untested with mod'
             note += ' The playtest status applies to the game without this mod.'
         self.set(badge=badge, note=note, known=badge.startswith(('Plays', 'Complete')))
@@ -1261,7 +1695,8 @@ class App(QObject):
         if path:
             self.add_mod(path)
 
-    def add_mod(self, path, quiet=False):
+    def add_mod(self, path, quiet=False, on=True):
+        """a mod at the end of the game's list (one there already is switched on instead); whether it could be used"""
         try:
             m = mods.Mod(path, self.game.title_id)
         except (mods.ModError, OSError) as e:
@@ -1270,8 +1705,59 @@ class App(QObject):
             return False
         parts = ([f'{len(m.romfs)} files'] if m.romfs else []) + ([m.code.rsplit('/', 1)[-1]] if m.code else []) + (['exheader'] if m.exheader else [])
         m.close()
-        self.set_extra('mod', path, ', '.join(parts))
+        same = [x for x in self.mod_list if os.path.normcase(os.path.abspath(x['path'])) == os.path.normcase(os.path.abspath(path))]
+        if same:
+            same[0]['on'] = True
+        else:
+            self.mod_list.append(dict(path=path, on=on, what=', '.join(parts)))
+        self.mods_changed()
         return True
+
+    def mods_changed(self):
+        """the window's list and summary, and what's remembered for the game, after the list changed"""
+        on = [m for m in self.mod_list if m['on']]
+        if not self.mod_list:
+            text = 'None'
+        elif len(self.mod_list) == 1:
+            m = self.mod_list[0]
+            text = f'{m["what"]}  ·  {os.path.basename(m["path"])}' + ('' if m['on'] else '  ·  off')
+        else:
+            text = f'{len(on)} of {len(self.mod_list)} on: ' + ', '.join(os.path.basename(m['path']) for m in on) if on else f'{len(self.mod_list)} mods, all off'
+        self.set(modText=text, hasMod=bool(on),
+                 mods=[dict(name=os.path.basename(m['path'].rstrip('/\\')) or m['path'], what=m['what'], on=m['on']) for m in self.mod_list])
+        if self.game and not self.restoring:  # remembered for the game: it opens with them next time
+            tid = f'{self.game.title_id:016x}'
+            kept = self.st.setdefault('extras', {}).setdefault(tid, {})
+            kept.pop('mod', None)
+            if self.mod_list:
+                kept['mods'] = [dict(path=m['path'], on=m['on']) for m in self.mod_list]
+            else:
+                kept.pop('mods', None)
+                if not kept:
+                    del self.st['extras'][tid]
+            save_settings(self.st)
+        if self.game:
+            self.refresh_note()
+
+    @Slot(int)
+    def toggleMod(self, index):
+        if 0 <= index < len(self.mod_list) and not self._s['building']:
+            self.mod_list[index]['on'] = not self.mod_list[index]['on']
+            self.mods_changed()
+
+    @Slot(int, int)
+    def moveMod(self, index, step):
+        """a mod one place up (-1) or down (1): the lower one goes on over the higher"""
+        to = index + step
+        if 0 <= index < len(self.mod_list) and 0 <= to < len(self.mod_list) and not self._s['building']:
+            self.mod_list[index], self.mod_list[to] = self.mod_list[to], self.mod_list[index]
+            self.mods_changed()
+
+    @Slot(int)
+    def removeMod(self, index):
+        if 0 <= index < len(self.mod_list) and not self._s['building']:
+            del self.mod_list[index]
+            self.mods_changed()
 
     def ask_picture(self, title):
         """a picture the player picks, or None"""
@@ -1327,7 +1813,44 @@ class App(QObject):
         self.bezel = path
         if self.game and remember:
             self.keep_for_game('pad_bezel', path)
-        self.set(bezelText=CUSTOM if path else NO_BEZEL, hasBezel=bool(path))
+        made = bool(path) and os.path.basename(path).startswith('bezel_')
+        self.set(bezelText=ART_BEZEL if made else CUSTOM if path else ART_BEZEL if self._s.get('autoBezel') else NO_BEZEL, hasBezel=bool(path),
+                 bezelUrl=QUrl.fromLocalFile(path).toString() if path else '')
+
+    def bezel_source(self):
+        """the picture a bezel of the game's art is made from: its start-up art, else its GameTDB cover, else none (its icon then)"""
+        if self.art and os.path.isfile(self.art):
+            return self.art
+        code = covers.game_code(getattr(self.game, 'product', '') or '')
+        cover = os.path.join(covers_folder(), code + '.jpg') if code else ''
+        return cover if cover and os.path.isfile(cover) else None
+
+    def make_art_bezel(self):
+        """the open game's bezel of its art, in the covers folder; its path, or None"""
+        out = os.path.join(covers_folder(), f'bezel_{self.game.title_id:016x}.png')
+        source = self.bezel_source()
+        scan = bool(source) and covers.is_case_scan(source, covers_folder())
+        return out if art_bezel(source, out, getattr(self.game, 'icon', None), scan) else None
+
+    @Slot()
+    def artBezel(self):
+        """a GamePad bezel made from the game's art, kept for it"""
+        if not self.game:
+            return
+        path = self.make_art_bezel()
+        if not path:
+            self.tell("The game's art can't be used", 'There is no picture of it yet. Choose start-up art first, or a picture for the bezel.', 'warn')
+            return
+        self.set_bezel(path)
+
+    @Slot(bool)
+    def setAutoBezel(self, on):
+        """every game without a bezel of its own gets one made from its art when it's built"""
+        self.st['auto_bezel'] = bool(on)
+        save_settings(self.st)
+        self.set(autoBezel=bool(on))
+        if not self.bezel:
+            self.set(bezelText=ART_BEZEL if on else NO_BEZEL)
 
     def keep_for_game(self, key, path):
         """a path chosen for the open game (settings[key][title id]), or forgotten with None"""
@@ -1788,10 +2311,14 @@ class App(QObject):
         self.set_extra(kind, None)
 
     def set_extra(self, kind, d, what=''):
+        if kind == 'mod':  # every mod off the list, or (a path) just this one on it
+            self.mod_list = [dict(path=d, on=True, what=what)] if d else []
+            self.mods_changed()
+            return
         setattr(self, kind, d)
         if self.game and not self.restoring:  # remembered for the game: it opens with them next time
             kept = self.st.setdefault('extras', {}).setdefault(f'{self.game.title_id:016x}', {})
-            path = d if kind == 'mod' else d.path if d else None
+            path = d.path if d else None
             if path:
                 kept[kind] = path
             else:
@@ -1799,11 +2326,6 @@ class App(QObject):
                 if not kept:
                     del self.st['extras'][f'{self.game.title_id:016x}']
             save_settings(self.st)
-        if kind == 'mod':
-            self.set(modText=f'{what}  ·  {os.path.basename(d)}' if d else 'None', hasMod=d is not None)
-            if self.game:
-                self.refresh_note()
-            return
         text = f'{describe(d)}  ·  {os.path.basename(d.path)}' if d else 'None'  # the window cuts it to fit
         if kind == 'update':
             self.set(updateText=text, hasUpdate=d is not None)
@@ -2112,6 +2634,10 @@ class App(QObject):
         if self.shown:
             return
         self.shown = True
+        if self.st.pop('graphics_pending', None) is not None:  # the mode it was started in draws: kept
+            save_settings(self.st)
+        log('the window drew its first frame')
+        watch_end()
         try:  # create()'s connection to every frame: the first was the one wanted
             QObject.disconnect(self.frames)
         except Exception:  # started() must run whatever happens to the connection
@@ -2277,8 +2803,8 @@ class App(QObject):
                           'Choose the .base.json saved beside the exact full WUP installed on the Wii U.', 'warn')
                 return
         if not self._s['rootOk']:
-            self.tell('The build engine is missing', 'The engine folder next to 3Dii U Builder.exe holds the recompiler and its toolchain. Copy the '
-                                                     'whole 3Dii U Builder folder again, engine folder included.', 'error')
+            self.tell('The build engine is missing', 'The engine folder next to 3DS2U.exe holds the recompiler and its toolchain. Copy the '
+                                                     'whole 3DS2U folder again, engine folder included.', 'error')
             return
         if self._s['outputFormat'] in ('wup', 'wup-update') and not otp_ok(self.st.get('otp', '')):
             self.tell('otp.bin is missing', 'Choose your Wii U\'s otp.bin: it should be exactly 1024 bytes.', 'warn')
@@ -2328,15 +2854,17 @@ class App(QObject):
         for kind in ('update', 'dlc'):
             if getattr(self, kind):
                 argv += [f'--{kind}', getattr(self, kind).path]
-        if self.mod:
-            argv += ['--mod', self.mod]
+        for m in self.mod_list:  # in the list's order: each goes on over the ones before it
+            if m['on']:
+                argv += ['--mod', m['path']]
         argv += ['--art-style', self._s['artStyle']]
         if self.art:
             argv += ['--art', self.art, '--tdb', covers_folder()]
         if self.icon_art:
             argv += ['--icon-art', self.icon_art]
-        if self.bezel:
-            argv += ['--pad-bezel', self.bezel]
+        bezel = self.bezel or (self.make_art_bezel() if self._s['autoBezel'] and getattr(self.game, 'title_id', None) is not None else None)
+        if bezel:
+            argv += ['--pad-bezel', bezel]
         if self.pad_art:
             argv += ['--pad-art', self.pad_art]
         if self.game_sound:
@@ -2434,7 +2962,9 @@ class App(QObject):
         try:
             if not os.path.isdir(job.destination):
                 raise OSError(f'The destination is unavailable: {job.destination}')
-            self.proc = subprocess.Popen(job.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+            # no stdin: under the C# window this process's own is the window's pipe (service.py), which a build must never share
+            self.proc = subprocess.Popen(job.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         encoding='utf-8', errors='replace',
                                          creationflags=NO_WINDOW, start_new_session=not WIN, env=job.env)
         except OSError as e:
             self.lines.put('@error ' + ' '.join(str(e).splitlines()))
@@ -2595,8 +3125,17 @@ def place(win):
 
 def create(argv=None):
     """the application, its window and the App behind it, not yet running"""
+    log(f'---- starting {APP} {VERSION} ({updater.own_tag() or "test build"})')  # before Qt: a start that hangs in it still shows here
+    card = main_graphics_card()
+    log(f'main graphics card: {card[0] or "unknown"} (vendor {card[1] or "?"})')
+    watch_start()
+    mode = graphics(starting_mode(load_settings()))
+    quieted = quiet_wine_color_profiles()  # before QApplication: its screens are read as it starts
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qt = QApplication(argv or sys.argv)
+    start_logging(qt, mode)
+    if quieted:
+        log('under Wine: colour profiles answered as none (' + ', '.join(quieted) + ')')
     qt.setApplicationName(APP)
     qt.setWindowIcon(QIcon(QPixmap.fromImage(draw_icon(256))))
     if WIN:
@@ -2613,8 +3152,13 @@ def create(argv=None):
         state.st['layout'] = 'modern'
         save_settings(state.st)
         engine.load(window_qml('modern'))
+    if not engine.rootObjects():
+        log('the window could not be loaded')
     for win in engine.rootObjects():  # its first frame on screen is when it has really been shown (App.windowShown)
         quick = shiboken6.wrapInstance(shiboken6.getCppPointer(win)[0], QQuickWindow)
+        quick.sceneGraphInitialized.connect(lambda q=quick: log(f'drawn with {q.rendererInterface().graphicsApi().name}'),
+                                            Qt.ConnectionType.DirectConnection)
+        quick.sceneGraphError.connect(lambda error, message: log(f'scene graph error {error}: {message}'))
         # it comes at every frame, from the render thread: windowShown ends the connection at the first
         state.frames = quick.frameSwapped.connect(state.windowShown, Qt.ConnectionType.QueuedConnection)
     return qt, engine, state
@@ -2642,7 +3186,25 @@ def run():
     # The first frame is the sign the window came up. A window started minimised draws none, so a timer says it for one that isn't showing.
     # One that is showing and has still drawn nothing is broken, and is left unconfirmed: updater sets that version aside.
     qt.aboutToQuit.connect(state.stop_for_close)  # not a swap: the new window is shown before the old one closes
-    QTimer.singleShot(10000, lambda: None if not engine.rootObjects() or engine.rootObjects()[-1].isExposed() else state.windowShown())
+    def check():
+        if state.shown or not engine.rootObjects():
+            return
+        if not engine.rootObjects()[-1].isExposed():  # minimised: no frame was owed
+            state.windowShown()
+            return
+        mode = state.st.get('graphics', 'auto')
+        if mode in GRAPHICS and mode != GRAPHICS[-1]:
+            later = GRAPHICS[GRAPHICS.index(mode) + 1]
+            log(f'the window drew nothing in 10 s with {mode}: starting again with {later}')
+            state.st['graphics'] = later
+            state.st.pop('graphics_pending', None)
+            save_settings(state.st)
+            if start_again():
+                state.stop_for_close()
+                qt.quit()
+        else:
+            log('the window drew nothing in 10 s, in every mode')
+    QTimer.singleShot(10000, check)
     code = qt.exec()
     del engine  # before the App it shows, or its bindings read a gone app on the way out
     return code

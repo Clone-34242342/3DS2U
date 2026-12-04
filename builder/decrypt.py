@@ -25,7 +25,10 @@ def use_keys(folder):
         os.environ['BOOT9_PATH'] = boot9
         if 'pyctr.crypto.engine' in sys.modules:
             sys.modules['pyctr.crypto.engine'].b9_paths.insert(0, boot9)
-    if os.path.isfile(seeddb) and check_seeddb(seeddb) is None:
+    problem = check_seeddb(seeddb) if os.path.isfile(seeddb) else 'none'
+    if problem not in (None, 'none'):  # left out, but said: a game that needs a seed then names the file that was skipped
+        print(f'[!] {seeddb} was not used: {problem}', flush=True)
+    if problem is None:
         if custom:
             os.environ['SEEDDB_PATH'] = seeddb
         # pyctr caches its default search, so retrying after adding a file must reload it.

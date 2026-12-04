@@ -58,6 +58,7 @@ static std::atomic<bool> screen_smooth{true};
 static bool menu_can_restart, menu_restart;
 static volatile int menu_item, menu_speed=100, menu_volume=100;
 static bool menu_allowed=true, settings_due;
+static bool vc_enabled; static volatile bool vc_fresh, vc_options;  // the DS Virtual Console menu (off here)
 void next_language(int) {} void next_tv_layout(int) {} void next_pad_layout(int) {}
 '''
 settings = (ROOT / 'third_party/3dsrecomp/runtime/settings.cpp').read_text()
@@ -155,7 +156,7 @@ int main(int argc, char **argv) {
         cap_game=cap; cap_fps=cap; menu_is_open=false; menu_quit=false;
         menu_input(0, true);
         assert(menu_is_open && menu_confirm == -1);
-        assert(menu_rows().count() == (cap ? 14 : 13));
+        assert(menu_rows().count() == (cap ? 15 : 14));
         menu_item=menu_rows().restore;
         menu_input(VPAD_BUTTON_A,0);
         assert(menu_confirm == menu_rows().restore && !save_backup::requests.view().busy);
@@ -195,6 +196,22 @@ int main(int argc, char **argv) {
     settings_save();
     g_settings = Settings{}; settings_load();
     CHECK(!g_settings.smooth);
+
+    // KEYBOARD: 3Dii U, Wii U, Off, around again; kept in settings.ini
+    CHECK(rows.keyboard == rows.smooth + 1 && rows.keyboard < rows.states);
+    g_settings = Settings{};
+    tap(rows.keyboard);
+    CHECK(menu_item == rows.keyboard && g_settings.keyboard == 0);
+    for (int want : {1, 2, 0, 1}) {
+        settings_due = false; menu_input(VPAD_BUTTON_RIGHT, 0);
+        CHECK(g_settings.keyboard == want && settings_due);
+    }
+    menu_input(VPAD_BUTTON_LEFT, 0); menu_input(VPAD_BUTTON_LEFT, 0);
+    CHECK(g_settings.keyboard == 2);
+    settings_save();
+    g_settings = Settings{}; settings_load();
+    CHECK(g_settings.keyboard == 2);
+    g_settings.keyboard = 0;
 
     tap(rows.restart);
     CHECK(menu_item == rows.restart && menu_confirm == -1 && !menu_restart);

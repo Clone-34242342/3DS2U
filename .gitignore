@@ -69,3 +69,4 @@ movable.sed
 # Only devkitPro's public signing keys. aac_ppc is built by tools/aac_build.sh.
 /toolchain/*
 !/toolchain/keyring/
+/builder/cswindow/*.exe

@@ -82,7 +82,8 @@ bool field(std::string_view xml,std::string_view tag,size_t &at,u64 &value){
     return parsed.ec==std::errc{} && parsed.ptr==end;
 }
 bool own_metadata(Client &c,u64 title,std::string &path,std::string &volume,std::string &xml){
-    if((title>>32)!=0x00050000 || (((title>>24)&255)!=0x3d && ((title>>24)&255)!=0x1d))return false;
+    const unsigned prefix=(title>>24)&255;
+    if((title>>32)!=0x00050000 || (prefix!=0x3d && prefix!=0x1d && prefix!=0x1e))return false;
     char tail[128];snprintf(tail,sizeof tail,"/usr/title/%08x/%08x/meta/meta.xml",(u32)(title>>32),(u32)title);
     for(const char *v:{"/vol/storage_usb01","/vol/storage_mlc01"}){
         std::string candidate=std::string(v)+tail;

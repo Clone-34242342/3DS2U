@@ -1,8 +1,10 @@
-# Qt 6.12 calls WcsCreateIccProfile during screen discovery. Proton 11
-# exports a stub that aborts the process. Keep the tested Qt runtime for
-# Windows packages until that API is supported and a newer runtime is tested.
-PySide6-Essentials==6.11.3
+# Qt 6.12: 6.11.3 left the window white and "Not Responding" on some Windows
+# PCs. Qt 6.12 reads colour profiles through mscms.dll, whose functions are
+# stubs that abort under Steam Proton; gui.quiet_wine_color_profiles makes
+# them answer "no profile" under Wine only, before Qt starts.
+PySide6-Essentials==6.12.0
 pyinstaller
 pyctr
 pycryptodome
 cryptography
+pillow

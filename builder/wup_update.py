@@ -26,6 +26,9 @@ def native_base_id(title_id, program_id=None):
     saves with the last byte cleared, but groups software by its complete ID.
     Encode the 3DS game's unique number in bits 8..23; never truncate it or
     derive it by masking a legacy WUP ID (which can have custom test bits).
+    New 3DS-only games have 20-bit unique numbers 0xF0000..0xFFFFF (Xenoblade
+    Chronicles 3D is 0xF7000); they get their own reserved 1E prefix with the
+    low 16 bits, so they can never share an ID with a 1D game or each other.
     """
     from wup_safety import check_title_id
     check_title_id(title_id)
@@ -35,10 +38,12 @@ def native_base_id(title_id, program_id=None):
         if program_id >> 32 != 0x00040000 or program_id & 0xff:
             raise ValueError('Expected a 3DS base game ID with a zero variation byte')
         unique = (program_id & 0xffffffff) >> 8
-        if unique > 0xffff:
-            raise ValueError('3DS unique number exceeds the reserved WUP ID range; refusing to truncate it')
-        return 0x000500001d000000 | (unique << 8)
-    if title_id & 0xff or (title_id & 0xff000000) != 0x1d000000:
+        if unique <= 0xffff:
+            return 0x000500001d000000 | (unique << 8)
+        if unique >> 16 == 0xf:
+            return 0x000500001e000000 | ((unique & 0xffff) << 8)
+        raise ValueError('3DS unique number exceeds the reserved WUP ID range; refusing to truncate it')
+    if title_id & 0xff or (title_id & 0xff000000) not in (0x1d000000, 0x1e000000):
         raise ValueError('This legacy WUP ID cannot group software and saves correctly. Rebuild the base from the original 3DS game; existing saves need migration to its corrected ID.')
     return title_id
 

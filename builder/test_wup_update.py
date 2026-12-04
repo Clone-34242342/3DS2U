@@ -21,6 +21,13 @@ class UpdateTests(unittest.TestCase):
   self.assertEqual(len(set(ids)),0x10000)
   self.assertTrue(all(t&0xff==0 and ((t&0x0fffffff)|0x10000000)==(t&0xffffffff) for t in ids))
   self.assertEqual(ids[0x308],0x000500001d030800)
+  # New 3DS-only games (Xenoblade Chronicles 3D: 000400000F700000): their own 1E range, still one ID per game
+  self.assertEqual(u.native_base_id(0x000500003d0f7000,0x000400000f700000),0x000500001e700000)
+  self.assertEqual(u.native_base_id(0x000500001e700000),0x000500001e700000)
+  new3ds=[u.native_base_id(0x000500003d000000,0x0004000000000000|(unique<<8)) for unique in range(0xf0000,0x100000)]
+  self.assertEqual(len(set(new3ds+ids)),0x20000)
+  for program in (0x0004000001000000,0x000400000e000000,0x0004000010000000):
+   with self.assertRaisesRegex(ValueError,'refusing to truncate'):u.native_base_id(0x000500003d000000,program)
   self.assertNotEqual(ids[0x308],ids[0x309])
   for program in (0x0004000001000000,0x0004000000030801,0x0004000e00030800):
    with self.assertRaises(ValueError):u.native_base_id(0x000500003d000308,program)

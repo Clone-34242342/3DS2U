@@ -44,7 +44,7 @@ print('tag_key ok')
 
 
 # newest
-def release(tag, digest='sha256:' + 'a' * 64, url=None, draft=False, name='3Dii U Builder.zip', prerelease=False):
+def release(tag, digest='sha256:' + 'a' * 64, url=None, draft=False, name='3DS2U.zip', prerelease=False):
     return {'tag_name': tag, 'name': 'Title ' + tag, 'body': 'notes', 'draft': draft, 'prerelease': prerelease, 'assets': [
         {'name': 'notes.txt', 'size': 3, 'digest': digest, 'browser_download_url': P + tag + '/notes.txt'},
         {'name': name, 'size': 10, 'digest': digest, 'browser_download_url': url or P + tag + '/' + name}]}
@@ -52,31 +52,31 @@ def release(tag, digest='sha256:' + 'a' * 64, url=None, draft=False, name='3Dii 
 
 LIST = [release('builder-1.0-beta-2026-11-22', prerelease=True), release('builder-1.0-beta-2026-11-21', name='Source code.zip'),
         release('builder-1.0-beta-2026-11-20', draft=True), release('deps-1'), release('builder-1.0-beta-2026-11-19', digest=None),
-        release('builder-1.0-beta-2026-11-18', url='https://example.com/3Dii U Builder.zip'),
+        release('builder-1.0-beta-2026-11-18', url='https://example.com/3DS2U.zip'),
         release('builder-1.0-beta-2026-11-17', url='https://github.com/someone/else/releases/download/x/a.zip'),
         release('builder-1.0-beta-2026-11-16', digest='sha1:' + 'a' * 40),
         release('builder-1.0-beta-2026-11-12'), release('builder-1.0-beta-2026-11-14'), 'junk', {'tag_name': 'builder-1.0-2026-11-30'}]
 r = up.newest(LIST)
-assert r and r.tag == 'builder-1.0-beta-2026-11-14' and r.url.endswith('/3Dii U Builder.zip') and r.size == 10 and r.sha256 == 'a' * 64, r
+assert r and r.tag == 'builder-1.0-beta-2026-11-14' and r.url.endswith('/3DS2U.zip') and r.size == 10 and r.sha256 == 'a' * 64, r
 assert r.title == 'Title builder-1.0-beta-2026-11-14, 2026-11-14' and r.notes == 'notes'
 assert up.newest([]) is None and up.newest({'message': 'rate limited'}) is None and up.newest(LIST[:8]) is None
-for name in ('3Dii U Builder.zip', '3Dii-U-Builder-1.0-win.ZIP', '3dii.u.builder.zip'):
+for name in ('3DS2U.zip', '3DS2U-1.0-win.ZIP', '3ds2u-preview.zip'):
     assert up.ASSET.fullmatch(name), name
-for name in ('3Dii U Builder.zip.sig', 'other 3Dii U Builder.zip', '3DiiUBuilder.zip', '3Dii U Builder.7z'):
+for name in ('3DS2U.zip.sig', 'other 3DS2U.zip', '3DiiUBuilder.zip', '3DS2U.7z'):
     assert not up.ASSET.fullmatch(name), name
 # a release whose zip is replaced as games are finished: the zip's name says which build it is, whatever the release's own tag
-KEPT = [release('v1.0.1', name='3Dii-U-Builder-1.0.1-2026-11-20.zip'), release('builder-1.0-beta-2026-11-12')]
+KEPT = [release('v1.0.1', name='3DS2U-1.0.1-2026-11-20.zip'), release('builder-1.0-beta-2026-11-12')]
 r = up.newest(KEPT)
-assert r.tag == 'builder-1.0.1-2026-11-20' and r.url.endswith('/v1.0.1/3Dii-U-Builder-1.0.1-2026-11-20.zip') and r.title == 'Title v1.0.1, 2026-11-20', r
+assert r.tag == 'builder-1.0.1-2026-11-20' and r.url.endswith('/v1.0.1/3DS2U-1.0.1-2026-11-20.zip') and r.title == 'Title v1.0.1, 2026-11-20', r
 assert up.newest(KEPT, skip={'builder-1.0.1-2026-11-20'}).tag == 'builder-1.0-beta-2026-11-12'
 assert up.newest([release('v1.0.1')]) is None, 'neither the zip nor the release names a build'
-assert up.newest([release('builder-1.0-beta-2026-11-12', name='3Dii-U-Builder-1.0-beta-2026-11-13.zip')]).tag == 'builder-1.0-beta-2026-11-13'
-both = release('v1.0.1', name='3Dii-U-Builder-1.0.1-2026-11-20.zip')
-both['assets'].append(dict(both['assets'][1], name='3Dii-U-Builder-1.0.1-2026-11-27.zip'))
+assert up.newest([release('builder-1.0-beta-2026-11-12', name='3DS2U-1.0-beta-2026-11-13.zip')]).tag == 'builder-1.0-beta-2026-11-13'
+both = release('v1.0.1', name='3DS2U-1.0.1-2026-11-20.zip')
+both['assets'].append(dict(both['assets'][1], name='3DS2U-1.0.1-2026-11-27.zip'))
 assert up.newest([both]).tag == 'builder-1.0.1-2026-11-27', 'the newer of two zips in one release'
 both['assets'][2]['state'] = 'open'
 assert up.newest([both]).tag == 'builder-1.0.1-2026-11-20', 'a zip still being uploaded is not taken'
-assert up.build_tag('v1.0.1', '3Dii-U-Builder-../x.zip') is None and up.build_tag('deps-1', '3Dii U Builder.zip') is None
+assert up.build_tag('v1.0.1', '3DS2U-../x.zip') is None and up.build_tag('deps-1', '3DS2U.zip') is None
 print('newest ok')
 
 
@@ -98,8 +98,8 @@ def serve(data):
 api = serve(json.dumps(LIST).encode())
 assert up.check('builder-1.0-beta-2026-11-12', api).tag == 'builder-1.0-beta-2026-11-14'
 request, timeout = asked[0]
-assert request.full_url == up.API == 'https://api.github.com/repos/J-Glitch2502/3dii-u/releases?per_page=100' and timeout == 8
-assert request.get_header('User-agent') == '3DiiU-Builder' and request.get_header('Accept') == 'application/vnd.github+json'
+assert request.full_url == up.API == 'https://api.github.com/repos/Clone-34242342/3DS-to-Wii-U-Converter/releases?per_page=100' and timeout == 8
+assert request.get_header('User-agent') == '3DS2U' and request.get_header('Accept') == 'application/vnd.github+json'
 assert request.data is None
 assert up.check('builder-1.0-beta-2026-11-14', api) is None, 'up to date'
 assert up.check('builder-1.0-beta-2026-11-14.1', api) is None, 'newer than any release'
@@ -198,8 +198,8 @@ with tempfile.TemporaryDirectory() as tmp:
     new = tree(os.path.join(tmp, 'src_new'), stamp='2', notices=False)
     app = up.unpack(zipped(new, tag), out)
     assert app == os.path.join(out, tag, TOP) and open(os.path.join(app, up.EXE)).read() == 'new'
-    for also, says in ((['3Dii U Builder/../evil.txt'], 'outside'), (['/evil.txt'], 'outside'), (['C:/evil.txt'], 'outside'),
-                       (['3Dii U Builder\\..\\..\\evil.txt'], 'outside'), (['Other/evil.txt'], 'outside'), (['evil.txt'], 'outside')):
+    for also, says in ((['3DS2U/../evil.txt'], 'outside'), (['/evil.txt'], 'outside'), (['C:/evil.txt'], 'outside'),
+                       (['3DS2U\\..\\..\\evil.txt'], 'outside'), (['Other/evil.txt'], 'outside'), (['evil.txt'], 'outside')):
         raises(up.unpack, zipped(new, 'builder-1.0-beta-2026-11-15', also), out, says=says)
         assert not os.path.exists(os.path.join(out, 'builder-1.0-beta-2026-11-15')) and not os.path.exists(os.path.join(tmp, 'evil.txt'))
     raises(up.unpack, zipped(tree(os.path.join(tmp, 'few'), extra=5), 'builder-1.0-beta-2026-11-16'), out, says='missing')
@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # activate and the launch record: in a stand-in for the app's data folder
     os.environ['LOCALAPPDATA'] = os.path.join(tmp, 'local')
     home = up.home()
-    assert home == os.path.join(tmp, 'local', '3Dii U Builder', 'app')
+    assert home == os.path.join(tmp, 'local', '3DS2U', 'app')
     OLD, NEW = 'builder-1.0-beta-2026-11-12', 'builder-1.0-beta-2026-11-14'
     launch = os.path.join(home, 'launch.json')
 

@@ -1,4 +1,4 @@
-// The 3Dii U Builder window, 2.0. `app` (gui.py's App) holds what it shows and does what its buttons ask; `T` is the theme: fonts, and the
+// The 3DS2U window, 2.0. `app` (gui.py's App) holds what it shows and does what its buttons ask; `T` is the theme: fonts, and the
 // light and dark colours of this window under T.modern. A console launcher's look: soft colour behind frosted glass, a bar on top with the page
 // and the time, a dock of the pages at the bottom, and a ring of colour round what's chosen. Pages: your games (the library), the open game,
 // builds (the running one, the queue and the history), the compatibility list, settings and help. It plays a click for what's pressed and
@@ -17,7 +17,7 @@ ApplicationWindow {
     minimumWidth: 960
     minimumHeight: 540
     visible: false  // gui.run() sizes it to its screen and shows it, so a check can load it unseen
-    title: "3Dii U Builder"
+    title: "3DS2U"
     font.family: T.font
     color: pal.bgBottom
 
@@ -94,8 +94,16 @@ ApplicationWindow {
         anchors.fill: parent
         Loader {
             anchors.fill: parent
-            active: ringItem.visible
+            active: ringItem.visible && !win.lite
             sourceComponent: ringFace
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: win.lite
+            radius: ringItem.radius
+            color: "transparent"
+            border.width: 3
+            border.color: pal.ring2
         }
     }
     Component {
@@ -107,8 +115,6 @@ ApplicationWindow {
             id: grad
             anchors.fill: parent
             radius: parent.radius
-            visible: false
-            layer.enabled: true
             gradient: Gradient {
                 orientation: Gradient.Horizontal
                 GradientStop { position: 0; color: pal.ring1 }
@@ -123,10 +129,10 @@ ApplicationWindow {
             color: "transparent"
             border.width: 3
             border.color: "white"
-            visible: false
-            layer.enabled: true
         }
-        MultiEffect { anchors.fill: parent; source: grad; maskEnabled: true; maskSource: edge; maskThresholdMin: 0.5; maskSpreadAtMin: 0.2 }
+        ShaderEffectSource { id: gradTex; anchors.fill: parent; sourceItem: grad; hideSource: true; live: true; visible: false }
+        ShaderEffectSource { id: edgeTex; anchors.fill: parent; sourceItem: edge; hideSource: true; live: true; visible: false }
+        MultiEffect { anchors.fill: parent; source: gradTex; maskEnabled: true; maskSource: edgeTex; maskThresholdMin: 0.5; maskSpreadAtMin: 0.2 }
         }
     }
 
@@ -153,7 +159,7 @@ ApplicationWindow {
         }
         MultiEffect {
             source: gshape; anchors.fill: gshape
-            visible: gl.shadow
+            visible: gl.shadow && !win.lite
             shadowEnabled: true; shadowColor: pal.shadow; shadowBlur: 0.8; shadowVerticalOffset: 4; blurMax: 24
             z: -1
         }
@@ -273,9 +279,20 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap; verticalAlignment: Text.AlignBottom; elide: Text.ElideRight
             }
         }
-        Image { id: img; anchors.fill: parent; source: ri.source; fillMode: Image.PreserveAspectCrop; smooth: true; mipmap: true; visible: false; asynchronous: true }
-        Rectangle { id: mask; anchors.fill: parent; radius: ri.radius; visible: false; layer.enabled: true }
-        MultiEffect { anchors.fill: parent; source: img; maskEnabled: true; maskSource: mask; maskThresholdMin: 0.5; maskSpreadAtMin: 0.2; visible: img.status === Image.Ready }
+        Image {
+            id: img
+            anchors.fill: parent
+            source: ri.source
+            fillMode: Image.PreserveAspectCrop; smooth: true; mipmap: true; asynchronous: true
+            // a picture that can't be read is said in window.log (gui.start_logging), with the start of its address
+            onStatusChanged: if (status === Image.Error) console.warn("picture could not be shown: " + String(source).slice(0, 80))
+        }
+        // The rounded corners: the picture and a rounded shape, each through a ShaderEffectSource that hides it and is redrawn as it changes.
+        // Hidden layered items (visible: false) were used before, and the pictures went blank after a while on a tester's PC (2026-11-30).
+        Rectangle { id: mask; anchors.fill: parent; radius: ri.radius; color: "white" }
+        ShaderEffectSource { id: imgTex; anchors.fill: parent; sourceItem: img; hideSource: !win.lite; live: true; visible: false }
+        ShaderEffectSource { id: maskTex; anchors.fill: parent; sourceItem: mask; hideSource: true; live: true; visible: false }
+        MultiEffect { anchors.fill: parent; source: imgTex; maskEnabled: true; maskSource: maskTex; maskThresholdMin: 0.5; maskSpreadAtMin: 0.2; visible: !win.lite && img.status === Image.Ready }
     }
 
     // a page: a scrolling column, centred and at most 1160 wide
@@ -468,14 +485,14 @@ ApplicationWindow {
             visible: false
             id: backArt
         }
-        MultiEffect { anchors.fill: parent; source: backArt; blurEnabled: true; blur: 1; blurMax: 64; opacity: 0.35; visible: app.hasGame && backArt.status === Image.Ready }
+        MultiEffect { anchors.fill: parent; source: backArt; blurEnabled: true; blur: 1; blurMax: 64; opacity: 0.35; visible: !win.lite && app.hasGame && backArt.status === Image.Ready }
         Repeater {
             model: [
                 { c: pal.bubble1, s: 520, x: 0.08, y: 0.18, dx: 60, dy: 40, t: 21000 },
                 { c: pal.bubble2, s: 440, x: 0.78, y: 0.12, dx: -50, dy: 60, t: 26000 },
                 { c: pal.bubble3, s: 380, x: 0.62, y: 0.78, dx: 70, dy: -40, t: 23000 },
                 { c: pal.bubble1, s: 300, x: 0.28, y: 0.86, dx: -40, dy: -50, t: 29000 }
-            ]
+            ].filter(() => !win.lite)
             Rectangle {
                 required property var modelData
                 width: modelData.s; height: width; radius: width / 2
@@ -527,8 +544,8 @@ ApplicationWindow {
                     Row {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: !win.narrow
-                        Label { text: "3D"; color: pal.red; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
-                        Label { text: "ii U"; color: pal.accentText; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
+                        Label { text: "3DS"; color: pal.red; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
+                        Label { text: "2U"; color: pal.accentText; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
                     }
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
@@ -923,10 +940,30 @@ ApplicationWindow {
                                         Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the DLC"); tone: "danger"; visible: app.hasDlc; onClicked: app.removeExtra("dlc") }
                                     }
                                     SRow {
-                                        title: tr("Mod"); sub: app.hasMod ? app.modText : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."); dot: app.hasMod ? "ok" : "idle"
-                                        Btn { compact: true; text: ".zip"; accessibleName: tr("Choose a mod .zip"); onClicked: app.chooseMod("zip") }
-                                        Btn { compact: true; text: tr("Folder"); accessibleName: tr("Choose a mod folder"); onClicked: app.chooseMod("folder") }
-                                        Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the mod"); tone: "danger"; visible: app.hasMod; onClicked: app.removeExtra("mod") }
+                                        title: tr("Mods"); sub: app.mods.length > 0 ? app.modText : tr("A Luma3DS mod: a .zip or a folder. With a mod, the game counts as untested."); dot: app.hasMod ? "ok" : "idle"
+                                        Btn { compact: true; text: ".zip"; accessibleName: tr("Add a mod .zip"); onClicked: app.chooseMod("zip") }
+                                        Btn { compact: true; text: tr("Folder"); accessibleName: tr("Add a mod folder"); onClicked: app.chooseMod("folder") }
+                                    }
+                                    // the game's mods, in the order they go on: each on or off, moved, or taken off the list
+                                    Repeater {
+                                        model: app.mods
+                                        SRow {
+                                            required property var modelData
+                                            required property int index
+                                            line: false
+                                            title: modelData.name
+                                            sub: modelData.what + (modelData.on ? "" : "  ·  " + tr("off"))
+                                            Toggle { on: modelData.on; accessibleName: tr("Use this mod"); onToggled: app.toggleMod(index) }
+                                            Btn { compact: true; text: "↑"; tip: tr("Move up"); accessibleName: tr("Move the mod up"); visible: index > 0; onClicked: app.moveMod(index, -1) }
+                                            Btn { compact: true; text: "↓"; tip: tr("Move down"); accessibleName: tr("Move the mod down"); visible: index < app.mods.length - 1; onClicked: app.moveMod(index, 1) }
+                                            Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the mod"); tone: "danger"; onClicked: app.removeMod(index) }
+                                        }
+                                    }
+                                    Label {
+                                        visible: app.mods.length > 1
+                                        Layout.fillWidth: true; Layout.topMargin: 4
+                                        text: tr("Mods go on from the top down: one lower in the list wins where two change the same file.")
+                                        color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                                     }
                                     Label {
                                         Layout.fillWidth: true; Layout.topMargin: 10
@@ -1141,7 +1178,11 @@ ApplicationWindow {
                                         Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the GamePad picture"); tone: "danger"; visible: app.hasPadArt; onClicked: app.removePadArt() }
                                     }
                                     SRow {
-                                        title: tr("GamePad bezel"); sub: tr(app.bezelText); dot: app.hasBezel ? "ok" : "idle"
+                                        title: tr("GamePad bezel")
+                                        sub: tr(app.bezelText) + (app.hasBezel ? "" : app.autoBezel ? " · " + tr("made from its art when it's built") : " · " + tr("black beside the screens"))
+                                        dot: app.hasBezel || app.autoBezel ? "ok" : "idle"
+                                        RoundImage { visible: app.hasBezel && app.bezelUrl.length > 0; width: 96; height: 54; radius: 8; source: app.bezelUrl; fallback: "" }
+                                        Btn { compact: true; text: tr("From game art"); accessibleName: tr("Make a bezel from the game's art"); tip: tr("The game's art beside the GamePad's screens, in place of black"); onClicked: app.artBezel() }
                                         Btn { compact: true; text: tr("Choose"); accessibleName: tr("Choose a GamePad bezel"); onClicked: app.chooseBezel() }
                                         Btn { compact: true; text: tr("Remove"); accessibleName: tr("Remove the bezel"); tone: "danger"; visible: app.hasBezel; onClicked: app.removeBezel() }
                                     }
@@ -1662,6 +1703,33 @@ ApplicationWindow {
                     }
                     Panel {
                         Layout.alignment: Qt.AlignTop
+                        title: tr("Graphics")
+                        sub: tr("If the window stays white or flickers on a PC, another way of drawing helps. A window that draws nothing starts again in the next way by itself.")
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Btn { compact: true; tone: "chip"; role: Accessible.RadioButton; text: tr("Automatic"); accessibleName: tr("Draw with Direct3D"); selected: (app.graphicsPending || app.graphicsMode) === "auto"; onClicked: app.setGraphics("auto") }
+                            Btn { compact: true; tone: "chip"; role: Accessible.RadioButton; text: "OpenGL"; accessibleName: tr("Draw with OpenGL"); selected: (app.graphicsPending || app.graphicsMode) === "opengl"; onClicked: app.setGraphics("opengl") }
+                            Btn { compact: true; tone: "chip"; role: Accessible.RadioButton; text: tr("Safe"); accessibleName: tr("Draw without the graphics card's help"); selected: (app.graphicsPending || app.graphicsMode) === "software"; onClicked: app.setGraphics("software") }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: app.graphicsPending.length > 0
+                            text: tr("Takes effect when the Builder starts again.")
+                            color: pal.accentText; font.pixelSize: 12; font.weight: Font.Bold; wrapMode: Text.WordWrap
+                        }
+                        SRow {
+                            title: tr("Light effects"); sub: tr("No blur, shadows or drifting colour: easier on a slow or troublesome graphics card")
+                            Toggle { on: app.liteGraphics; accessibleName: tr("Light effects"); enabled: app.graphicsMode !== "software"; onToggled: (on) => app.setLite(on) }
+                        }
+                        Row {
+                            spacing: 8
+                            Btn { compact: true; text: tr("Restart now"); accessibleName: tr("Start the Builder again"); visible: app.graphicsPending.length > 0; enabled: !win.busy; onClicked: app.restartApp() }
+                            Btn { compact: true; text: tr("Open the log"); accessibleName: tr("Show window.log, to send with a report"); onClicked: app.openLog() }
+                        }
+                    }
+                    Panel {
+                        Layout.alignment: Qt.AlignTop
                         title: tr("Sound")
                         sub: tr("A click for what you press, and calm music behind the window. Both are made by the Builder itself.")
                         SRow {
@@ -1718,6 +1786,11 @@ ApplicationWindow {
                             sub: app.artKeySet ? tr("From SteamGridDB, with your key. GameTDB's covers fill in where it has nothing.")
                                                : tr("Covers from GameTDB. With a free SteamGridDB key (steamgriddb.com, Preferences, API) each game gets a wide banner.")
                             Btn { compact: true; text: app.artKeySet ? tr("Key") : tr("Add key"); accessibleName: "SteamGridDB key"; onClicked: app.setArtKey() }
+                        }
+                        SRow {
+                            title: tr("Game art beside the GamePad's screens")
+                            sub: tr("Every game without a bezel of its own gets one made from its art, in place of black")
+                            Toggle { on: app.autoBezel; accessibleName: tr("Game art beside the GamePad's screens"); onToggled: (on) => app.setAutoBezel(on) }
                         }
                         SRow {
                             title: tr("Default start-up sound")
@@ -1809,7 +1882,7 @@ ApplicationWindow {
                             id: updatesRow
                             readonly property string st: app.updateState
                             line: false
-                            title: app.releaseTag ? "3Dii U Builder " + app.version : tr("A test build")
+                            title: app.releaseTag ? "3DS2U " + app.version : tr("A test build")
                             sub: st === "checking" ? tr("Checking...") : st === "none" ? tr("Up to date.")
                                 : st === "downloading" || st === "unpacking" ? tr("The update is downloading.")
                                 : st === "ready" || st === "restarting" ? tr("The update is ready.")

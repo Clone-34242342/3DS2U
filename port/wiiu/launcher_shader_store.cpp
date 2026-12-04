@@ -290,7 +290,7 @@ void stage_remote_launcher_modules(std::uint64_t running_title) {
     std::error_code error;
     for (fs::directory_iterator it(inbox, error), end; !error && it != end; it.increment(error)) {
         const auto name = it->path().filename().string();
-        if (!name.starts_with("module-000500001D") || name.size() <= 24 || name[23] != '-' ||
+        if ((!name.starts_with("module-000500001D") && !name.starts_with("module-000500001E")) || name.size() <= 24 || name[23] != '-' ||
             name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
             continue;
         const auto native = name.substr(7, 16);
@@ -299,7 +299,8 @@ void stage_remote_launcher_modules(std::uint64_t running_title) {
         if (title == running_title) continue;
         char low_id[9], guest[17];
         snprintf(low_id, sizeof low_id, "%08x", static_cast<unsigned>(title));
-        snprintf(guest, sizeof guest, "%016llx", 0x0004000000000000ull | (title & 0x00ffff00ull));
+        const auto new_3ds_bits = (title & 0xff000000ull) == 0x1e000000ull ? 0x0f000000ull : 0;
+        snprintf(guest, sizeof guest, "%016llx", 0x0004000000000000ull | new_3ds_bits | (title & 0x00ffff00ull));
         const auto manifest = read_json(it->path() / "manifest.json");
         if (!manifest.is_object() || manifest.value("format", Json{}) != 1 ||
             manifest.value("module_abi", Json{}) != 1 || field(manifest, "kind") != "module" ||

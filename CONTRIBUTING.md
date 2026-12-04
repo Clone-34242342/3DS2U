@@ -93,7 +93,7 @@ works for any game:
 
 It decrypts and unpacks the dump, finds the code, recompiles, compiles the shaders, and packs a WUP into `<folder>`.
 `--update`, `--dlc` and `--mod` add those, and `--help` lists the rest. To run the builder's window from the source,
-open `builder/3Dii U Builder.pyw`.
+open `builder/3DS2U.pyw`.
 
 To work on a game step by step:
 
@@ -176,3 +176,10 @@ ordinary commits on top. To bring in a newer upstream:
 
 Then build and check the ports, as for any runtime change. `git log -- third_party/3dsrecomp` lists this project's
 changes.
+
+## Upstream syncs
+
+When syncing 3DS2U with 3Dii U, fetch upstream main and check
+Creeper Boy's open pull requests for changes we can use. Prefer 3DS2U's
+existing behavior when implementations overlap. Review the combined
+result and run the relevant Builder and runtime checks before packaging.

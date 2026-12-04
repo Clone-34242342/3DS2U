@@ -114,7 +114,8 @@ try:
     icon = gui.icon_url([[(90, 120, 150)] * 48] * 48)
     state.set(hasGame=True, gameName='A game', badge='Untested', icon=icon, hasArt=True, artUrl=QUrl.fromLocalFile(art).toString(),
               library=[dict(path='C:/a.3ds', name='One', icon=icon, cover='', current=True), dict(path='C:/b.3ds', name='Two', icon=icon, cover='', current=False)],
-              cards=[dict(path='E:\\', label='E:\\    set up for a Wii U'), dict(path='F:\\', label='F:\\    removable drive')])
+              cards=[dict(path='E:\\', label='E:\\    set up for a Wii U'), dict(path='F:\\', label='F:\\    removable drive')],
+              mods=[dict(name='Music mod', what='3 files', on=True), dict(name='Models mod', what='1 files, code.ips', on=False)], modText='1 of 2 on: Music mod', hasMod=True)
     for page in ('games', 'game', 'builds', 'compat', 'settings', 'help'):
         win.setProperty('page', page)
         settle(f'page {page}')

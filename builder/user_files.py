@@ -55,8 +55,10 @@ def check_seeddb(path):
     with open(path, 'rb') as f:
         head = f.read(4)
     count = struct.unpack('<I', head)[0] if len(head) == 4 else -1
-    if count < 0 or size != 0x10 + count * 0x20:
-        return 'That seeddb.bin isn\'t a seed database: its size doesn\'t match the number of seeds it says it holds.'
+    # pyctr reads the count, then that many entries from 0x10, and nothing after them: a file padded past its last seed (as some tools
+    # write it) is as good as an exact one. Only a file too short for the seeds it says it holds is refused.
+    if count < 0 or size < 0x10 + count * 0x20:
+        return 'That seeddb.bin isn\'t a seed database: it is shorter than the number of seeds it says it holds.'
     return None
 
 

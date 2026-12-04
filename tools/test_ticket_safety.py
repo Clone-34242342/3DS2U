@@ -27,7 +27,7 @@ class TicketSafety(unittest.TestCase):
                 title_id = int(entry['title_id'], 16)
                 safety.check_title_id(title_id)
                 safety.check_title_id(title_id | (0xe << 32))
-        for title_id in (0x000500003d000000, 0x000500003dffffff, 0x0005000e3d008630):
+        for title_id in (0x000500003d000000, 0x000500003dffffff, 0x0005000e3d008630, 0x000500001e700000, 0x0005000e1e700000):
             safety.check_title_id(title_id)
         for title_id in (0x0005000010101f00, 0x0005000e10101f00, 0x0005001010040100,
                          0x0005001b10054000, 0x0005000c3d008630, 0x000500103d008630,

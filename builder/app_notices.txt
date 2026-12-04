@@ -28,6 +28,7 @@ makerom 0.19.0 from Project_CTR by 3DSGuy, applestash and Jakcron (MIT), with Mb
 Python 3.14 (Python Software Foundation License), with OpenSSL 3 (Apache 2.0) and the libraries Python ships
 Qt 6.12 and PySide6 / Shiboken6 6.12 (GNU LGPL v3), as separate DLLs that can be replaced with other builds
 pyctr (MIT), PyCryptodome (BSD 2-Clause and public domain), cryptography (Apache 2.0 or BSD 3-Clause), cffi and setuptools (MIT)
+Pillow 13 (MIT-CMU), with the image libraries in its wheel under their own licences: Pillow LICENSE.txt
 PyInstaller bootloader (GNU GPL v2 or later, with its exception for bundled programs)
 Microsoft Visual C++ and Universal C runtime files, redistributed with Python under Microsoft's terms
   all in _internal

@@ -1,20 +1,19 @@
-# 3DS to Wii U Converter
+# 3DS2U
 
 Development fork of 3Dii U. See the [shared-runtime and renderer audit](SHARED_RUNTIME_DESIGN.md) for the design and review standards. The existing Builder and standalone WUP workflow are the starting point.
 
-# 3Dii U
 
-3Dii U turns Nintendo 3DS games you own into Wii U games. It recompiles the game's ARM code to C, compiles that for the
+3DS2U turns Nintendo 3DS games you own into Wii U games. It recompiles the game's ARM code to C, compiles that for the
 Wii U's PowerPC CPU, translates the 3DS GPU's work to the Wii U GPU, and packs the result as a title that WUP Installer GX2
 installs on a modded Wii U.
 
 ## Built on
 
-3Dii U exists because of these open-source projects. Their full notices and licence texts are in
+3DS2U exists because of these open-source projects. Their full notices and licence texts are in
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 - **[3dsrecomp](https://github.com/nathsou/3dsrecomp)** by **Nathan Soufflet (nathsou)**, EUPL-1.2: the 3DS recompiler
-  and runtime 3Dii U is built on. It lives in `third_party/3dsrecomp`, with this project's changes for the Wii U.
+  and runtime 3DS2U is built on. It lives in `third_party/3dsrecomp`, with this project's changes for the Wii U.
 - **[devkitPro](https://devkitpro.org/)**: devkitPPC (GCC, Binutils, newlib), [wut](https://github.com/devkitPro/wut) and
   [wut-tools](https://github.com/devkitPro/wut-tools), the Wii U toolchain.
 - **[CafeGLSL](https://github.com/Exzap/CafeGLSL)** by **Exzap**, on Mesa (MIT): the shader compiler for the Wii U GPU.
@@ -32,7 +31,7 @@ learned from Maschell's [NUSPacker](https://github.com/Maschell/NUSPacker), but 
 
 ## Free and open-source
 
-3Dii U is **100% free and open-source**, under the [European Union Public Licence v1.2](LICENSE). Every build is free:
+3DS2U is **100% free and open-source**, under the [European Union Public Licence v1.2](LICENSE). Every build is free:
 there are no paid builds, no paid beta tiers and no paywalled features. You may use, study, share and change it under the
 EUPL-1.2. If you distribute a changed version, you must offer its source under the same licence.
 
@@ -41,7 +40,7 @@ The test notes and known issues are in [`builder/compat.json`](builder/compat.js
 
 ## What you need to supply
 
-3Dii U contains **no game data, no keys and no Nintendo files**. There's no game code, no assets and no generated C in
+3DS2U contains **no game data, no keys and no Nintendo files**. There's no game code, no assets and no generated C in
 this repository or in the app. Everything comes from your own consoles and your own games, which you dump yourself:
 
 | File | What it is | Where it comes from |
@@ -62,7 +61,7 @@ To play what you build, you need a Wii U running [Aroma](https://aroma.foryour.c
 
 ## Using it
 
-Most people want **3Dii U Builder**, the desktop app in [`builder/`](builder/README.md). You pick a dump, and it builds
+Most people want **3DS2U**, the desktop app in [`builder/`](builder/README.md). You pick a dump, and it builds
 the game and puts it on your SD card. Releases of the standalone app need no Python and no toolchain. Its About button,
 and `pipeline.py --credits`, list the projects it's built on. Its UI and art design are by syntcity, and sennecaelen and
 Clone-34242342 contributed code.
@@ -101,7 +100,7 @@ a custom Wii U Menu icon still takes precedence.
 | `port/wiiu/` | The Wii U side: threads, GX2 graphics, shaders, audio, saves, input, the in-game menu |
 | `port/pc/` | A headless Windows build of the same runtime. It finds code the recompiler missed and logs the shaders a game uses |
 | `tools/` | The build (`tools/win/build3ds.py`), the title and WUP steps, the shader tools and developer tools |
-| `builder/` | 3Dii U Builder: the window, the build pipeline, dump reading, decryption and mods |
+| `builder/` | 3DS2U: the window, the build pipeline, dump reading, decryption and mods |
 | `phase0/` | The first feasibility benchmark. The WUP packer and the title templates still live here |
 
 ## Licence
@@ -109,14 +108,14 @@ a custom Wii U Menu icon still takes precedence.
 Copyright © 2026 josiahg2502-glitch and the 3Dii U contributors.
 
 Licensed under the [EUPL-1.2](LICENSE). nathsou's 3dsrecomp, in `third_party/3dsrecomp`, is under the same licence, and
-its own copy is in [`third_party/3dsrecomp/LICENSE`](third_party/3dsrecomp/LICENSE). Everything else 3Dii U uses or ships,
+its own copy is in [`third_party/3dsrecomp/LICENSE`](third_party/3dsrecomp/LICENSE). Everything else 3DS2U uses or ships,
 and what each licence asks of a release, is in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Legal
 
-3Dii U is an independent project. It is **not affiliated with, endorsed by or sponsored by Nintendo**. Nintendo 3DS, Wii U
+3DS2U is an independent project. It is **not affiliated with, endorsed by or sponsored by Nintendo**. Nintendo 3DS, Wii U
 and the names of Nintendo's games are trademarks of Nintendo, used here only to say what the software works with.
 
-3Dii U is intended solely for games and system files you have dumped yourself from consoles and games you own, and for
+3DS2U is intended solely for games and system files you have dumped yourself from consoles and games you own, and for
 homebrew. Don't use it with copies you don't own. Games it builds contain code from your dumps, so they're for your own
 console only: don't share them. The software is provided as is, without warranty, as set out in the licence.

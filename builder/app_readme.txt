@@ -1,7 +1,7 @@
-3Dii U Builder {version}
+3DS2U {version}
 =========================
 
-3Dii U Builder turns your own 3DS game dumps into games you install on your Wii U. There's nothing else to install: this folder is the whole program.
+3DS2U turns your own 3DS game dumps into games you install on your Wii U. There's nothing else to install: this folder is the whole program.
 
 
 WHAT YOU NEED
@@ -29,9 +29,9 @@ WHAT YOU NEED
 
 GETTING STARTED
 
-1. Unzip the whole "3Dii U Builder" folder to a short path such as C:\Games. Keep the engine folder next to the exe, and don't run it from inside the zip.
+1. Unzip the whole "3DS2U" folder to a short path such as C:\Games. Keep the engine folder next to the exe, and don't run it from inside the zip.
    If Windows says a path is too long while unzipping, or the builder says files are missing, unzip it again into a shorter folder.
-2. Open "3Dii U Builder.exe". This build isn't signed, so Windows may say it "protected your PC": click "More info", then "Run anyway".
+2. Open "3DS2U.exe". This build isn't signed, so Windows may say it "protected your PC": click "More info", then "Run anyway".
 3. Click the big "+" tile (or press Ctrl+O) and choose your dump. The builder then asks about the game's update, DLC and mods.
 4. Under "Your Files", each light turns cyan once the builder has that file.
 5. Under "Put it on", choose your SD card or a folder, then press "Build It!".
@@ -70,10 +70,10 @@ UPDATES
 
 - When it starts, the builder asks GitHub for the list of its releases; it only downloads the one you choose. If there's an update, the
   Build page offers it; Help > Check for updates asks again at any time.
-- Press "Update" and the new version is downloaded into the builder's data folder, %LOCALAPPDATA%\3Dii U Builder\app. It opens from then
+- Press "Update" and the new version is downloaded into the builder's data folder, %LOCALAPPDATA%\3DS2U\app. It opens from then
   on: at once with "Restart now", or the next time you start the builder. The folder you unzipped is never changed.
 - If an update goes wrong: hold Shift while starting the builder to open the copy you unzipped, or delete the folder
-  %LOCALAPPDATA%\3Dii U Builder\app and the copy you unzipped runs again. A version that fails to start is set aside by itself, and
+  %LOCALAPPDATA%\3DS2U\app and the copy you unzipped runs again. A version that fails to start is set aside by itself, and
   Help > Check for updates offers it again.
 
 
@@ -86,7 +86,7 @@ REPORTING A PROBLEM
 
 WHAT STAYS ON YOUR PC
 
-- The builder works in %LOCALAPPDATA%\3Dii U Builder.
+- The builder works in %LOCALAPPDATA%\3DS2U.
   It keeps its compiled runtime there for the next game, plus up to 2 GB of each game's compiled code, so building a game again
   (with its update, or after a Builder update) only compiles what changed. It deletes each game's other work files when the build ends.
   Deleting that folder frees the space; the builder makes it again.

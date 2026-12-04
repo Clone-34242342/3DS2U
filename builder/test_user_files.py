@@ -33,6 +33,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'boot ROM' in uf.check_boot9(put(tmp, 'odd/boot9.bin', os.urandom(1234)))
     put(keys, 'seeddb.bin', struct.pack('<I', 2) + bytes(12) + os.urandom(0x40))
     assert uf.check_key_folder(keys) is None
+    put(keys, 'seeddb.bin', struct.pack('<I', 2) + bytes(12) + os.urandom(0x40) + bytes(0x1F0))  # padded past its last seed, as some tools write it
+    assert uf.check_key_folder(keys) is None, 'a padded seeddb.bin, which pyctr reads, was refused'
     put(keys, 'seeddb.bin', struct.pack('<I', 3) + bytes(12) + os.urandom(0x40))
     assert 'seed' in uf.check_key_folder(keys)
 

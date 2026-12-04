@@ -1,10 +1,10 @@
-"""Who 3Dii U Builder is built on: what pipeline.py --credits prints and the window's About shows. The full notices and
+"""Who 3DS2U is built on: what pipeline.py --credits prints and the window's About shows. The full notices and
 licence texts are THIRD_PARTY_LICENSES.md, which the app ships beside itself (make_app.py) and the repository keeps at
 its root; keep the two lists in step."""
 
-APP, VERSION = '3Dii U Builder', '2.0'
+APP, VERSION = '3DS2U', '2.0.2'
 LICENCE = 'EUPL-1.2'
-SOURCE = 'https://github.com/J-Glitch2502/3dii-u'
+SOURCE = 'https://github.com/Clone-34242342/3DS-to-Wii-U-Converter'
 DESIGN = 'syntcity'  # the Builder's UI and art design
 CONTRIBUTORS = 'sennecaelen, Clone-34242342, creeper88-boy, Mertoxx07, matte-oss and s58faster'
 

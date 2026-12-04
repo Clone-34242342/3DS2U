@@ -1,6 +1,6 @@
-"""3Dii U Builder: turns your own 3DS game dumps into games for your Wii U, installed with WUP Installer GX2.
+"""3DS2U: turns your own 3DS game dumps into games for your Wii U, installed with WUP Installer GX2.
 
-Double-click "3Dii U Builder.pyw", or run the standalone app make_app.py builds. The window is gui.py and ui/Main.qml; the build is pipeline.py.
+Double-click "3DS2U.pyw", or run the standalone app make_app.py builds. The window is gui.py and ui/Main.qml; the build is pipeline.py.
 The standalone app is one program for all of it: run with --pipeline it's the build, and given a .py file it runs that script, the way the build
 runs a few of the repository's tools with sys.executable."""
 import json
@@ -211,7 +211,7 @@ MISSING = ('Some of its files are missing.\n\nUnzip the whole zip again, into a 
            'folders and skips files there. If it happens again, check whether your antivirus removed any of them.')
 MIXED = ('This folder holds parts of two versions of the app.\n\nDelete the folder, then unzip the whole new zip into an empty one: don\'t unzip '
          'a new version over an old one. Your games and settings are kept elsewhere and stay.')
-DAMAGED = ('The downloaded update is damaged, so it was set aside.\n\nStart 3Dii U Builder again: the version you had opens, and can download '
+DAMAGED = ('The downloaded update is damaged, so it was set aside.\n\nStart 3DS2U again: the version you had opens, and can download '
            'the update afresh.')
 
 
@@ -225,8 +225,11 @@ def cannot_start(why=MISSING):
     except Exception:  # the damage may include updater.py itself
         pass
     import ctypes
-    ctypes.windll.user32.MessageBoxW(None, why, '3Dii U Builder can\'t start', 0x10)
+    ctypes.windll.user32.MessageBoxW(None, why, '3DS2U can\'t start', 0x10)
     sys.exit(1)
+
+
+SAFE_MODE = '(safe mode)'  # in the name of the copy of the app that starts without the graphics card (make_app.py)
 
 
 def main():
@@ -243,10 +246,19 @@ def main():
             import pipeline
             pipeline.main()
         headless(build)
+    elif len(sys.argv) > 1 and sys.argv[1] == '--service':  # the Builder for the C# window (service.py): no Qt window of its own
+        if not unpacked_whole():
+            cannot_start()
+        import service
+        sys.exit(service.serve())
     elif len(sys.argv) > 1 and sys.argv[1].endswith('.py'):
         argv = sys.argv[1:]
         headless(lambda: run_script(argv))
     else:
+        if FROZEN and SAFE_MODE in os.path.basename(sys.executable).lower():
+            # "3DS2U (safe mode).exe": drawn by Qt's software painter, which never asks the graphics card's driver (a white,
+            # "Not Responding" window on players' AMD cards, 2026-12-01). A variable set by hand still wins, and Settings can change it.
+            os.environ.setdefault('QT_QUICK_BACKEND', 'software')
         if not unpacked_whole():
             cannot_start()
         if not one_version():

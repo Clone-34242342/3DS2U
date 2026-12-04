@@ -341,13 +341,51 @@ try:
     finally:
         covers.asked, covers.fetch, covers.cover, covers.title_screen = real
     state.game = None
+    # ---- a GamePad bezel of the game's art: 854x480, made from the cover (its case band cut off), or the icon where there's no picture
+    from PySide6.QtGui import QImage, QColor
+    scan = os.path.join(pictures, 'AAAE.jpg')
+    pic = QImage(400, 360, QImage.Format_RGB32)
+    pic.fill(QColor(200, 30, 30))
+    for y in range(360):
+        for x in range(354, 400):
+            pic.setPixel(x, y, QColor(255, 255, 255).rgb())  # the white band a case scan has on its right
+    pic.save(scan, 'JPG')
+    made = os.path.join(base, 'bezel.png')
+    assert gui.art_bezel(scan, made, case_scan=True)
+    bez = QImage(made)
+    assert (bez.width(), bez.height()) == (854, 480)
+    right = bez.pixelColor(800, 240)
+    assert right.red() > right.green() + 60, 'the case band came into the bezel'
+    assert gui.art_bezel(None, made, icon=[[(0, 0, 255)] * 48] * 48) and QImage(made).pixelColor(427, 240).blue() > 100
+    assert not gui.art_bezel(None, made)
+    state.game = SimpleNamespace(title_id=0x00040000000AAAA0, path=os.path.join(base, 'g.3ds'), product='CTR-P-AAAE', icon=None, encrypted=lambda: False)
+    state.art = None
+    real_covers = gui.covers_folder
+    gui.covers_folder = lambda: pictures
+    try:
+        state.artBezel()
+        assert state.bezel and os.path.basename(state.bezel) == 'bezel_00040000000aaaa0.png' and state.bezelText == gui.ART_BEZEL
+        state.removeBezel()
+        state.setAutoBezel(True)
+        assert state.bezelText == gui.ART_BEZEL and not state.hasBezel and json.load(open(settings))['auto_bezel'] is True
+        state.setAutoBezel(False)
+        assert state.bezelText == gui.NO_BEZEL
+    finally:
+        gui.covers_folder = real_covers
+    state.game = None
+
     # ---- the window's own sounds: made once into a folder and read back from it; the mixer adds the loop and the clicks
     import sounds
     snd = os.path.join(base, 'sounds')
-    made = sounds.load(snd)
+    sounds.BUNDLED = os.path.join(base, 'no app sounds')  # as a run from the source: nothing ready-made
+    quick = sounds.load(os.path.join(base, 'quick'))
+    assert quick['ambient'] is None and quick['select'] is not None, "the slow loop was made in the window's own process"
+    made = sounds.load(snd, make_ambient=True)
     assert set(made) == {'move', 'select', 'back', 'page', 'done', 'error', 'ambient'} and len(made['ambient']) == int(sounds.LOOP * sounds.RATE)
     assert sorted(os.listdir(snd)) == sorted(f'{n}.v{sounds.VERSION}.wav' for n in made)
     assert sounds.load(snd)['select'] == made['select'], 'the kept sound reads back otherwise'
+    sounds.BUNDLED = snd  # the app's own, ready-made: read as they are, nothing made
+    assert sounds.load(os.path.join(base, 'elsewhere'))['ambient'] == made['ambient'] and not os.path.exists(os.path.join(base, 'elsewhere'))
     loop = made['ambient']
     assert abs(loop[0] - loop[-1]) < 3000, 'the loop jumps at its seam'
     player = sounds.Player(snd)

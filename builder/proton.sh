@@ -2,7 +2,7 @@
 # Launch the packaged Windows Builder with Steam Proton, in its own prefix.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-exe=${THREEDII_BUILDER_EXE:-"$here/3Dii U Builder.exe"}
+exe=${THREEDII_BUILDER_EXE:-"$here/3DS2U.exe"}
 proton=${THREEDII_PROTON:-}
 steam=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-"$HOME/.local/share/Steam"}
 if [[ -z "$proton" ]]; then
@@ -16,7 +16,7 @@ if [[ -z "$proton" ]]; then
     done
 fi
 if [[ ! -x "$proton" || ! -f "$exe" ]]; then
-    echo 'Install Steam Proton 11.0 and keep this launcher beside 3Dii U Builder.exe.' >&2
+    echo 'Install Steam Proton 11.0 and keep this launcher beside 3DS2U.exe.' >&2
     echo 'For another Steam library, set THREEDII_PROTON to its proton script.' >&2
     exit 1
 fi

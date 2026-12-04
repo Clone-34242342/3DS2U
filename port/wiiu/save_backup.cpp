@@ -257,23 +257,30 @@ bool list_ids(const Path &p, std::vector<std::string> &ids) {
     return !ec;
 }
 
+// Each way a backup can stop says what it was (the menu shows it, and the log keeps it): a player reported only "could not be completed"
+// (Dec 3), which said nothing of whether the game had no save yet, the card was locked, or a file was in the way.
+constexpr char no_save[] = "This game has no save yet. Save in the game first, then back up.";
+constexpr char card_locked[] = "The SD card can't be written to. Check its lock switch and free space.";
+constexpr char card_copy[] = "Copying the save to the SD card failed. Check its free space, then try again.";
+
 bool export_backup(const Context &c, time_t now, std::string &message) {
+    auto fail = [&](const char *why) { message = why; return false; };
     message = "The backup could not be completed; existing backups were kept.";
-    if (!directory(c.card)) {
-        message = "Insert an SD card; no backup was written.";
-        return false;
-    }
-    if (!directory(c.save / "savedata") || !flush() || !mkdirs(c.card / "3ds")) return false;
+    if (!directory(c.card)) return fail("Insert an SD card; no backup was written.");
+    if (!directory(c.save / "savedata")) return fail(no_save);
+    if (!flush()) return fail("The game was still saving. Wait a moment, then try again.");
+    if (!mkdirs(c.card / "3ds")) return fail(card_locked);
     std::vector<std::string> ids;
-    if (!list_ids(c.save / "extdata", ids)) return false;
-    if (ids.empty() && empty_directory(c.save / "savedata")) return false;
+    if (!list_ids(c.save / "extdata", ids)) return fail("The game's extra data holds an unexpected file; no backup was written.");
+    if (ids.empty() && empty_directory(c.save / "savedata")) return fail(no_save);
     const Path secure = c.save / secure_part;
-    if (!checked(secure)) return false;
+    if (!checked(secure)) return fail("The game's save storage could not be read; no backup was written.");
     char stamp[32];
     const auto *tm = localtime(&now);
-    if (!tm || !strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", tm)) return false;
+    if (!tm || !strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", tm)) return fail("The console's clock could not be read; no backup was written.");
     const Path saves = game(c, "saves"), extra = game(c, "extdata"), meta = game(c, ".3dii-u");
-    if (!mkdirs(saves) || !mkdirs(extra) || !mkdirs(meta)) return false;
+    if (!mkdirs(saves) || !mkdirs(extra) || !mkdirs(meta))
+        return fail("Checkpoint's folders on the SD card could not be made. Check the card, and that no file is named like them.");
     std::string name;
     Path temp;
     bool reserved = false;
@@ -282,14 +289,15 @@ bool export_backup(const Context &c, time_t now, std::string &message) {
         if (i) snprintf(suffix, sizeof suffix, "-%03u", i);
         name = std::string(stamp) + suffix;
         temp = meta / ("." + name + ".partial");
-        if (!checked(temp) || !checked(saves/name) || !checked(extra/name) || !checked(meta/name)) return false;
+        if (!checked(temp) || !checked(saves/name) || !checked(extra/name) || !checked(meta/name)) return fail(card_locked);
         if (present(saves/name) || present(extra/name) || present(meta/name) || present(temp)) continue;
         std::error_code ec;
         if (fs::create_directory(temp, ec)) { reserved = true; break; }
-        if (ec || i == 999) return false;
+        if (ec || i == 999) return fail(card_locked);
     }
-    if (!reserved) return false;
+    if (!reserved) return fail(card_locked);
     bool ok = copy_tree(c.save / "savedata", temp / "save") && mkdirs(temp / "extra") && mkdirs(temp / "meta");
+    if (!ok) message = card_copy;
     std::string pairing = record(c, name);
     for (const auto &id : ids) {
         pairing += id + "\n";
@@ -297,6 +305,7 @@ bool export_backup(const Context &c, time_t now, std::string &message) {
     }
     if (ok) ok = put(temp / "meta" / "pair.txt", pairing);
     if (ok && present(secure)) ok = copy_tree(secure, temp / "meta" / secure_part);
+    if (!ok) message = card_copy;
     // Save is published last: an incomplete pair cannot be selected by newest().
     if (ok) ok = move(ids.size() == 1 ? temp / "extra" / "data" : temp / "extra", extra / name);
     if (ok) ok = move(temp / "meta", meta / name);

@@ -1,4 +1,4 @@
-// The 3Dii U Builder's simple window: the same `app` as ui/Main.qml (gui.py's App), laid out as plain tabs of buttons and file paths, as the
+// The 3DS2U's simple window: the same `app` as ui/Main.qml (gui.py's App), laid out as plain tabs of buttons and file paths, as the
 // classic Wii U injectors are (testers asked for one, 2026-11-14). The Window choice on Main.qml's Help page, or the button at this one's top,
 // switches between the two. Questions come up as a plain dialog. Controls.Basic and Layouts alone: the packed app carries no other style.
 import QtQuick
@@ -14,7 +14,7 @@ ApplicationWindow {
     minimumWidth: 640
     minimumHeight: 480
     visible: false  // gui.run() places it and shows it, so a check can load it unseen
-    title: "3Dii U Builder " + app.version
+    title: "3DS2U " + app.version
     font.family: T.font
     font.pixelSize: 13
 
