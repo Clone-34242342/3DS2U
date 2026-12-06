@@ -229,10 +229,36 @@ def cannot_start(why=MISSING):
     sys.exit(1)
 
 
+# where Linux distributions keep their trusted certificates: Debian, Ubuntu, Arch and Manjaro; Fedora and RHEL; Arch, Manjaro and Alpine;
+# openSUSE; CentOS; OpenELEC
+CA_BUNDLES = ('/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/cert.pem', '/etc/ssl/ca-bundle.pem',
+              '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem', '/etc/pki/tls/cacert.pem')
+CA_DIRS = ('/etc/ssl/certs', '/etc/pki/tls/certs')
+
+
+def system_certificates(environ=None, exists=os.path.exists):
+    """The Linux app carries the OpenSSL of the PC it was built on (Fedora), which looks for the trusted certificates where Fedora keeps
+    them: on Manjaro every HTTPS download (the compatibility list, covers, SteamGridDB) failed its certificate check (a tester, 2026-12-05).
+    So the system's own certificates are named in SSL_CERT_FILE and SSL_CERT_DIR, which OpenSSL reads, unless the person set them. The app
+    and every process it starts inherit them. Windows' Python asks Windows itself, and a source checkout uses the system's own Python."""
+    environ = os.environ if environ is None else environ
+    if os.name == 'nt' or not FROZEN:
+        return
+    if 'SSL_CERT_FILE' not in environ:
+        found = next((p for p in CA_BUNDLES if exists(p)), None)
+        if found:
+            environ['SSL_CERT_FILE'] = found
+    if 'SSL_CERT_DIR' not in environ:
+        found = next((p for p in CA_DIRS if exists(p)), None)
+        if found:
+            environ['SSL_CERT_DIR'] = found
+
+
 SAFE_MODE = '(safe mode)'  # in the name of the copy of the app that starts without the graphics card (make_app.py)
 
 
 def main():
+    system_certificates()
     hand_over()
     use_engine(find_root())
     while len(sys.argv) > 1 and sys.argv[1] in PYTHON_FLAGS:
