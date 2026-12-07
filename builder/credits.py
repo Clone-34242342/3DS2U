@@ -4,7 +4,7 @@ its root; keep the two lists in step."""
 
 APP, VERSION = '3DS2U', '2.0.2'
 LICENCE = 'EUPL-1.2'
-SOURCE = 'https://github.com/Clone-34242342/3DS-to-Wii-U-Converter'
+SOURCE = 'https://github.com/Clone-34242342/3DS2U'
 DESIGN = 'syntcity'  # the Builder's UI and art design
 CONTRIBUTORS = 'sennecaelen, Clone-34242342, creeper88-boy, Mertoxx07, matte-oss and s58faster'
 

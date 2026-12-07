@@ -98,7 +98,7 @@ def serve(data):
 api = serve(json.dumps(LIST).encode())
 assert up.check('builder-1.0-beta-2026-11-12', api).tag == 'builder-1.0-beta-2026-11-14'
 request, timeout = asked[0]
-assert request.full_url == up.API == 'https://api.github.com/repos/Clone-34242342/3DS-to-Wii-U-Converter/releases?per_page=100' and timeout == 8
+assert request.full_url == up.API == 'https://api.github.com/repos/Clone-34242342/3DS2U/releases?per_page=100' and timeout == 8
 assert request.get_header('User-agent') == '3DS2U' and request.get_header('Accept') == 'application/vnd.github+json'
 assert request.data is None
 assert up.check('builder-1.0-beta-2026-11-14', api) is None, 'up to date'
