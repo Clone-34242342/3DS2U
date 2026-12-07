@@ -40,9 +40,10 @@ std::vector<network::Room> filtered(const network::View &v){
 void navigate(Page next){page=next;selected=0;list={};}
 void request(Edit e,const char *label,const std::string &text,unsigned max,bool secret=false,bool numeric=false){
     if(wiiu::keyboard_open()){network::report("Close the game keyboard before editing network settings.");return;}
-    edit=e;network_keyboard::request(label,text,max,secret,numeric);
+    if (network_keyboard::request(label, text, max, secret, numeric)) edit = e;
 }
 void completed(){
+    if (edit == Edit::None) return;
     std::string text;bool accepted=false;
     if(!network_keyboard::take(text,accepted))return;
     Edit which=edit;edit=Edit::None;if(!accepted)return;

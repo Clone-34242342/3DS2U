@@ -62,8 +62,8 @@ def clear_staging(ftp, path):
         ftp.rename(path, posixpath.join(parent, f'.{name.lstrip(".")}.stale-{uuid4().hex[:12]}'))
 
 
-def send(folder, host, progress=None, cancelled=None):
-    """the WUP in folder to install/<its name> on the console's SD card; its path there"""
+def send(folder, host, progress=None, cancelled=None, *, shader_inbox=False):
+    """Publish a WUP or its separately staged shader package on the console SD card."""
     files = []
     for top, _, names in os.walk(folder):
         for n in sorted(names):
@@ -74,12 +74,17 @@ def send(folder, host, progress=None, cancelled=None):
     total, done = sum(size for _, _, size in files) or 1, 0
     ftp, root = connect(host)
     name = os.path.basename(os.path.normpath(folder))
-    install = posixpath.join(root, 'install')
-    final, part = posixpath.join(install, name), posixpath.join(install, name + '.part')
+    parents = ('3DS2U', 'inbox') if shader_inbox else ('install',)
+    install = posixpath.join(root, *parents)
+    staging_name = '.' + name + '.part' if shader_inbox else name + '.part'
+    final, part = posixpath.join(install, name), posixpath.join(install, staging_name)
     previous = posixpath.join(install, '.' + name + '.previous')
     try:
-        if not directory_exists(ftp, install):
-            ftp.mkd(install)
+        parent = root
+        for segment in parents:
+            parent = posixpath.join(parent, segment)
+            if not directory_exists(ftp, parent):
+                ftp.mkd(parent)
         if directory_exists(ftp, previous):
             if directory_exists(ftp, final):
                 clear_staging(ftp, previous)

@@ -10,7 +10,10 @@ from urllib.parse import urlencode
 
 ISSUES = 'https://github.com/J-Glitch2502/3dii-u/issues/new'
 STAGES = {'vertex', 'vertex_open_bools', 'geometry_pipeline'}
-FEATURES = {'translation_rejected', 'triangle_count_limit'}
+FEATURES = {
+    'translation_rejected', 'vertex_translation_rejected', 'geometry_translation_rejected',
+    'geometry_input_layout_limit', 'gx2_vertex_attribute_limit', 'triangle_count_limit',
+}
 
 
 def write_report(folder, game_name):

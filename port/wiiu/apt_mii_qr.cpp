@@ -23,7 +23,7 @@ constexpr Block compatibility_key{0x59, 0xfc, 0x81, 0x7e, 0x64, 0x46, 0xea, 0x61
 
 Cipher load_cipher() {
     Cipher cipher(nullptr, av_free);
-    FILE *file = fopen("fs:/vol/external01/3dii-u/mii_qr.key", "rb");
+    FILE *file = fopen("fs:/vol/external01/3DS2U/mii_qr.key", "rb");
     if (!file) {
         cipher.reset(av_aes_alloc());
         if (cipher && av_aes_init(cipher.get(), compatibility_key.data(), 128, 0) >= 0)

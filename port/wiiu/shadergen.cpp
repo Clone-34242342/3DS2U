@@ -950,7 +950,11 @@ static std::string primitive_uniforms(const std::string &s, u32 lo, u32 hi) {
 // its first outputs going to the geometry shader's float uniforms from `begin` on (gp here), and the vertex's inputs are named by its place
 // in the primitive: v, w, x, y.
 std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8 (*viu)[4], const ShaderProgram *gs, u32 gs_entry, u32 gb,
-                         const u8 (*giu)[4], u32 vs_outmask, u32 gs_in, u64 gs_perm, const s8 *slot_src, bool turns, u32 *inputs, u32 *tris) {
+                         const u8 (*giu)[4], u32 vs_outmask, u32 gs_in, u64 gs_perm, const s8 *slot_src, bool turns, u32 *inputs, u32 *tris, const char **rejection) {
+    const auto reject = [rejection](const char *reason) -> std::string {
+        if (rejection) *rejection = reason;
+        return {};
+    };
     const bool prim = gs_in & kGsxPrim;
     const u32 run_vertices = prim ? gs_in & 0xff : 1, begin = prim ? gs_in >> 8 & 0xff : 0, outputs = prim ? gs_in >> 16 & 0xff : 0;
     u64 out_comps = 0;
@@ -967,9 +971,11 @@ std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8
         if ((vs_outmask >> r) & 1) out_reg[nout++] = r;
     u32 used = 0;
     std::string vbody = shader_glsl_spec(vs, vs_entry, vb, viu, &used);
+    if (vbody.empty()) return reject("vertex_translation_rejected");
     std::string gbody = shader_glsl_gs(gs, gs_entry, gb, giu, out_comps, in_regs, turns, tris, begin, begin + run_vertices * outputs);
     const bool fits = prim ? run_vertices && run_vertices <= 4 && outputs && outputs <= nout && begin + run_vertices * outputs <= 96 : gs_in <= nout;
-    if (vbody.empty() || gbody.empty() || !fits) return "";
+    if (gbody.empty()) return reject("geometry_translation_rejected");
+    if (!fits) return reject("geometry_input_layout_limit");
     for (size_t at = vbody.find("vs_output(); return;"); at != std::string::npos; at = vbody.find("vs_output(); return;", at))
         vbody.replace(at, 20, "return;");
     if (prim) {
@@ -996,7 +1002,7 @@ std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8
     int corner = 15;  // a location no input register takes
     if (!prim) {
         while (corner >= 0 && ((used >> corner) & 1)) corner--;
-        if (corner < 0) return "";
+        if (corner < 0) return reject("gx2_vertex_attribute_limit");
         for (u32 r = 0; r < 16; r++)
             if (used & (1u << r)) g.f("layout(location = %u) in vec4 v%u;\n", r, r);
     } else {
@@ -1005,7 +1011,7 @@ std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8
             for (u32 r = 0; r < 16; r++)
                 if (used & (1u << r)) g.f("layout(location = %d) in vec4 %c%u;\n", location++, "vwxy"[k], r);
         corner = location;
-        if (corner > 15) return "";
+        if (corner > 15) return reject("gx2_vertex_attribute_limit");
         for (u32 r = 0; r < 16; r++)
             if (used & (1u << r)) g.f("vec4 cv%u;\n", r);
         g.f("vec4 gp[%u];\n", run_vertices * outputs);

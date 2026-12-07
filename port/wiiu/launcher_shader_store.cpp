@@ -1,6 +1,7 @@
+#include <cerrno>
 #include "launcher_shader_store.h"
 
-#ifdef RECOMP_MODULES
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
 #include <coreinit/debug.h>
 #include <coreinit/dynload.h>
 #include <coreinit/filesystem_fsa.h>
@@ -15,6 +16,7 @@
 #include "../../third_party/3dsrecomp/runtime/s3.h"
 #include "../../third_party/nlohmann/json.hpp"
 #include "wiiu.h"
+#include "rt.h"
 
 namespace wiiu {
 namespace {
@@ -23,7 +25,12 @@ using Json = nlohmann::json;
 using File = std::unique_ptr<FILE, decltype(&fclose)>;
 constexpr const char *namespace_id = "edc83de4-6e36-4d27-961a-7a42dcaab123";
 const fs::path common = "fs:/vol/save/common";
-const fs::path sd = "fs:/vol/external01/3ds-converter";
+const fs::path sd = "fs:/vol/external01/3DS2U";
+const fs::path nand_configs = "fs:/vol/storage_mlc01/usr/3DS2U configs";
+const fs::path nand_shaders = "fs:/vol/storage_mlc01/usr/3DS2U shaders";
+const fs::path legacy_sd = "fs:/vol/external01/3ds-converter";
+std::string configured_device;
+fs::path usb_shader_root();
 const fs::path modules = common / "converter-modules";
 const fs::path module_selection = modules / "selection.json";
 const fs::path module_trial = modules / "trial.json";
@@ -96,11 +103,23 @@ const std::string &native_storage_device() {
 
 fs::path storage_root(const std::string &device) {
     if (device == "sd") return sd / "shared-shaders";
+    if (device == "nand") return nand_shaders;
+    if (device == "shared-usb") return usb_shader_root();
+    if (device == "legacy-sd") return legacy_sd / "shared-shaders";
     const auto &native = native_storage_device();
     // An unspecified preference follows the launcher save: internal storage
     // first, or USB when the launcher was installed there.
-    if (native.empty() || (!device.empty() && device != "save" && native != device)) return {};
+    if (device != "save" && (native.empty() || (!device.empty() && native != device))) return {};
     return common / "shared-shaders";
+}
+
+fs::path usb_shader_root() {
+    for (const char *volume : {"/vol/storage_usb01", "/vol/storage_usb02"}) {
+        const fs::path usr = std::string("fs:") + volume + "/usr";
+        std::error_code error;
+        if (fs::is_directory(usr, error)) return usr / "3DS2U shaders";
+    }
+    return {};
 }
 
 std::string program_id(const Json &inputs) {
@@ -167,13 +186,14 @@ bool publish_blob(const fs::path &source, const fs::path &dest, const std::strin
     return published;
 }
 
-std::array<std::string, 3> resolve(const Json &manifest, const std::string &title, const fs::path *incoming = nullptr) {
+std::array<std::string, 3> resolve(const Json &manifest, const std::string &title, const fs::path *incoming = nullptr,
+                                   bool read_inbox = false) {
     if (!valid_manifest(manifest, title)) return {};
-    const auto store = storage_root(field(manifest, "storage"));
+    const auto store = read_inbox ? *incoming : storage_root(field(manifest, "storage"));
     const auto files = manifest.find("files");
     if (store.empty() || files == manifest.end() || !files->is_object() || files->size() != names.size()) return {};
     std::error_code error;
-    if (incoming) fs::create_directories(store / "blobs", error);
+    if (incoming && !read_inbox) fs::create_directories(store / "blobs", error);
     if (error) return {};
     std::array<std::string, 3> paths;
     for (size_t i = 0; i < names.size(); ++i) {
@@ -184,8 +204,8 @@ std::array<std::string, 3> resolve(const Json &manifest, const std::string &titl
         if (length == item->end() || !length->is_number_unsigned() || !hex_string(hash, 64)) return {};
         const auto size = length->get<std::uint64_t>();
         if (!size || size > limits[i]) return {};
-        const auto blob = store / "blobs" / hash;
-        if (incoming) {
+        const auto blob = read_inbox ? store / names[i] : store / "blobs" / hash;
+        if (incoming && !read_inbox) {
             const auto source = *incoming / names[i];
             if (!publish_blob(source, blob, hash, size)) return {};
         } else if (fs::file_size(blob, error) != size || error || digest(blob, size) != hash) {
@@ -197,14 +217,22 @@ std::array<std::string, 3> resolve(const Json &manifest, const std::string &titl
 }
 
 fs::path selection(const std::string &title, const Json &hashes, const std::string &device) {
-    if (device != "sd") return common / "shader-generations" / (title + ".json");
+    if (device != "sd" && device != "nand" && device != "shared-usb" && device != "legacy-sd")
+        return common / "shader-generations" / (title + ".json");
     const auto code = field(hashes, "code.bin");
     const auto exheader = field(hashes, "exheader.bin");
     if (!hex_string(code, 64) || !hex_string(exheader, 64)) return {};
-    return storage_root(device) / "shader-generations" / title / code / (exheader + ".json");
+    const auto root = storage_root(device);
+    return root.empty() ? fs::path{} : root / "shader-generations" / title / code / (exheader + ".json");
 }
 
-bool publish_selection(const fs::path &path, const Json &state) {
+Json read_selection(const fs::path &path) {
+    auto state = read_json(path);
+    if (!state.is_object()) state = read_json(path.string() + ".previous");
+    return state;
+}
+
+bool publish_selection(const fs::path &path, const Json &state, bool keep_previous = false) {
     std::error_code error;
     fs::create_directories(path.parent_path(), error);
     if (error) return false;
@@ -214,9 +242,62 @@ bool publish_selection(const fs::path &path, const Json &state) {
     if (!file) return false;
     const bool written = fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
     const bool closed = fclose(file) == 0;
-    const bool published = written && closed && rename(temp.c_str(), path.c_str()) == 0;
-    if (!published) remove(temp.c_str());
-    return published;
+    if (written && closed) {
+        if (rename(temp.c_str(), path.c_str()) == 0) return true;
+        // Cafe save storage can refuse rename over an existing destination.
+        // Keep the last confirmed selection recoverable if publication stops midway.
+        if (keep_previous && read_json(path).is_object()) {
+            const auto backup = path.string() + ".previous";
+            if ((remove(backup.c_str()) == 0 || errno == ENOENT) &&
+                rename(path.c_str(), backup.c_str()) == 0) {
+                if (rename(temp.c_str(), path.c_str()) == 0) return true;
+                rename(backup.c_str(), path.c_str());
+            }
+        }
+    }
+    remove(temp.c_str());
+    return false;
+}
+
+bool valid_config(const Json &value) {
+    const auto device = field(value, "shader_storage");
+    return value.is_object() && value.value("format", Json{}) == 1 &&
+           (device == "nand" || device == "usb" || device == "sd") && utc_timestamp(field(value, "written_at"));
+}
+
+bool flush_volume(const char *volume = "/vol/storage_mlc01") {
+    const auto client = FSAAddClient(nullptr);
+    if (client < 0) return false;
+    const auto status = FSAFlushVolume(client, volume);
+    FSADelClient(client);
+    return status == FS_ERROR_OK;
+}
+
+bool load_console_config(const std::vector<fs::path> &packages) {
+    const auto destination = nand_configs / "config.json";
+    const auto saved = read_selection(destination);
+    Json selected;
+    const auto consider = [&](const fs::path &path) {
+        const auto candidate = read_json(path);
+        if (valid_config(candidate) && field(candidate, "written_at") > field(selected, "written_at"))
+            selected = candidate;
+    };
+    for (const auto &package : packages) consider(package / "config.json");
+    const auto explicit_config = read_json(sd / "config.json");
+    if (valid_config(explicit_config)) selected = explicit_config;
+    if (selected.is_null() && valid_config(saved)) selected = saved;
+    bool persisted = true;
+    if (selected != saved && !selected.is_null()) {
+        if (publish_selection(destination, selected, true) && flush_volume()) {
+            OSReport("[converter] persisted 3DS2U configs on NAND\n");
+        } else {
+            OSReport("[converter] could not persist 3DS2U configs on NAND\n");
+            persisted = false;
+        }
+    }
+    configured_device = field(selected, "shader_storage");
+    if (configured_device == "usb") configured_device = "shared-usb";
+    return persisted;
 }
 
 void prune_module_blobs(const Json &selection) {
@@ -248,21 +329,31 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
     if (!manifest.is_object()) return false;
     const auto inputs = manifest.find("inputs");
     const auto title = inputs == manifest.end() ? std::string{} : program_id(*inputs);
+    if (!configured_device.empty()) manifest["storage"] = configured_device;
     const auto device = field(manifest, "storage");
     if (!hex_string(title, 16) || !valid_manifest(manifest, title)) return false;
     const auto date = field(manifest, "built_at");
     if (manifest.contains("built_at") && !utc_timestamp(date)) return false;
-    if (device == "save") {
-        if (title != installed_program || !matches_program(manifest, "fs:/vol/content")) return false;
-    } else if (device != "sd" && !matches_program(manifest, common / "converter-games" / title / "content")) {
-        return false;
+    if (device != "sd" && device != "nand" && device != "shared-usb") {
+        const bool installed = title == installed_program && matches_program(manifest, "fs:/vol/content");
+        if (!installed && (device == "save" ||
+            !matches_program(manifest, common / "converter-games" / title / "content"))) return false;
     }
     const auto target = selection(title, manifest.value("program_sha256", Json{}), device);
     if (target.empty()) return false;
-    const auto state = read_json(target);
+    const auto state = read_selection(target);
     const auto current = state.find("current");
     const bool working = current != state.end() && !resolve(*current, title).front().empty();
-    if (working && *current == manifest) return true;
+    const auto flush_target = [&] {
+        if (device == "nand") return flush_volume();
+        if (device == "shared-usb") {
+            const auto volume = usb_shader_root().parent_path().parent_path().string();
+            return !volume.empty() && flush_volume(volume.c_str() + 3);
+        }
+        save_flush(true);
+        return true;
+    };
+    if (working && *current == manifest) return flush_target();
     if (working) {
         const auto current_date = field(*current, "built_at");
         if (utc_timestamp(current_date) &&
@@ -279,9 +370,8 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
     } else if (const auto prior = state.find("previous"); prior != state.end()) {
         previous = *prior;
     }
-    if (!publish_selection(target, {{"current", manifest}, {"previous", previous}})) return false;
-    save_flush(true);
-    return true;
+    if (!publish_selection(target, {{"current", manifest}, {"previous", previous}}, true)) return false;
+    return flush_target();
 }
 }  // namespace
 
@@ -418,7 +508,7 @@ std::array<std::string, 3> launcher_modules(std::uint64_t title, std::uint64_t p
             hex_string(field(file, "sha256"), 64);
     };
     std::array<std::string, 3> paths;
-    const auto state = read_json(module_selection);
+    const auto state = read_selection(module_selection);
     const auto trial = read_json(module_trial);
     const auto hashes = program_hashes(base);
     if (!hashes.is_object()) return paths;
@@ -507,7 +597,7 @@ void launcher_factory_bound() {
 void confirm_launcher_module() {
     if (!module_presented.load(std::memory_order_acquire)) return;
     if (factory_bound && has_retired_modules) {
-        if (publish_selection(module_selection, retired_selection)) {
+        if (publish_selection(module_selection, retired_selection, true)) {
             save_flush(true);
             prune_module_blobs(retired_selection);
             save_flush(true);
@@ -516,7 +606,7 @@ void confirm_launcher_module() {
     }
     if (pending_module.is_null()) return;
     const Json selection = {{"current", pending_module}, {"previous", prior_module}};
-    const bool published = publish_selection(module_selection, selection);
+    const bool published = publish_selection(module_selection, selection, true);
     if (published) {
         save_flush(true);
         remove(module_trial.c_str());
@@ -529,8 +619,29 @@ void confirm_launcher_module() {
         }
         save_flush(true);
     }
+    LOG("[converter] replacement activation %s\n", published ? "saved" : "could not be saved");
     OSReport("[converter] replacement activation %s\n", published ? "saved" : "could not be saved");
     pending_module = {};
+}
+
+std::string launcher_shader_cache_root() {
+    if (configured_device == "nand" || configured_device == "shared-usb") {
+        const auto root = storage_root(configured_device).string();
+        return root.empty() ? root : root.substr(3);
+    }
+    return "/vol/external01/3DS2U";
+}
+
+static std::vector<fs::path> shader_inbox_packages() {
+    std::vector<fs::path> packages;
+    std::error_code scan_error;
+    for (fs::directory_iterator it(sd / "inbox", scan_error), end;
+         !scan_error && it != end; it.increment(scan_error)) {
+        std::error_code type_error;
+        if (it->path().filename().string().starts_with("shaders-") && it->is_directory(type_error))
+            packages.push_back(it->path());
+    }
+    return packages;
 }
 
 void import_launcher_shaders(std::uint64_t installed_program) {
@@ -538,17 +649,13 @@ void import_launcher_shaders(std::uint64_t installed_program) {
     snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(installed_program));
     std::error_code error;
     const auto inbox = sd / "inbox";
-    std::vector<fs::path> packages;
-    for (fs::directory_iterator it(inbox, error), end; !error && it != end; it.increment(error)) {
-        if (it->path().filename().string().starts_with("shaders-") && it->is_directory(error))
-            packages.push_back(it->path());
-        error.clear();
-    }
+    auto packages = shader_inbox_packages();
     std::sort(packages.begin(), packages.end());
+    const bool config_saved = load_console_config(packages);
     for (const auto &path : packages) {
         const bool imported = import_package(path, title);
         OSReport("[converter] shader import %s: %s\n", imported ? "accepted" : "rejected", path.filename().c_str());
-        if (imported) {
+        if (imported && config_saved) {
             fs::rename(path, inbox / (".imported-" + path.filename().string()), error);
             if (error) break;
         }
@@ -561,18 +668,45 @@ std::array<std::string, 3> launcher_shader_files(std::uint64_t program_id, const
     snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id));
     const auto hashes = program_hashes(content);
     if (!hashes.is_object()) return {};
-    for (const char *device : {"", "sd"}) {
-        const auto state = read_json(selection(title, hashes, device));
+    std::vector<std::string> search;
+    if (!configured_device.empty()) search.push_back(configured_device);
+    for (const char *device : {"nand", "shared-usb", "", "sd", "legacy-sd"})
+        if (configured_device != device) search.emplace_back(device);
+    for (const auto &device : search) {
+        const auto state = read_selection(selection(title, hashes, device));
         for (const char *slot : {"current", "previous"}) {
             if (previous_only && std::string_view(slot) == "current") continue;
             const auto manifest = state.find(slot);
             if (manifest == state.end() || !manifest->is_object() ||
                 manifest->value("program_sha256", Json{}) != hashes) continue;
-            const auto paths = resolve(*manifest, title);
+            auto selected = *manifest;
+            if (device == "legacy-sd") selected["storage"] = device;
+            const auto paths = resolve(selected, title);
             if (!paths.front().empty()) {
                 OSReport("[converter] loading %s shared shaders for %s from %s\n", slot, title, field(*manifest, "storage").c_str());
                 return paths;
             }
+        }
+    }
+    if (!previous_only) {
+        // A write failure on the selected device must not block first launch.
+        // Read the newest intact, matching SD package without consuming it.
+        std::array<std::string, 3> fallback;
+        std::string newest;
+        for (const auto &package : shader_inbox_packages()) {
+            const auto manifest = read_json(package / "manifest.json");
+            if (!manifest.is_object() || manifest.value("program_sha256", Json{}) != hashes) continue;
+            const auto date = field(manifest, "built_at");
+            if (!utc_timestamp(date) || date <= newest) continue;
+            auto paths = resolve(manifest, title, &package, true);
+            if (!paths.front().empty()) {
+                fallback = std::move(paths);
+                newest = date;
+            }
+        }
+        if (!fallback.front().empty()) {
+            OSReport("[converter] reading matching shaders directly from the SD inbox for %s\n", title);
+            return fallback;
         }
     }
     return {};

@@ -15,6 +15,7 @@
 #include <cctype>
 #include <dirent.h>
 #include <cstdio>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -27,6 +28,7 @@
 #include "shadergen.h"
 #include "wiiu.h"
 #include "physical_file.h"
+#include "launcher_shader_store.h"
 #include "loader.h"
 
 
@@ -39,13 +41,14 @@ struct Job {
     u32 inputs;
     std::string glsl;
     bool demanded = false;
+    bool restore_cache = false;
     u32 tries = 0;  // compiles that came back hollow (compile_thread)
 };
 OSMutex mutex;
 std::atomic<bool> clear_cache_requested{false};
 std::deque<Job> jobs;
 std::vector<CompileDone> done;
-std::unordered_set<u64> known;  // asked for once: the cache and a live miss may name the same shader
+std::array<std::unordered_set<u64>, 2> known;  // asked for once: the cache and a live miss may name the same shader
 constexpr u32 STACK = 4 << 20;  // the compiler recurses
 OSThread *compiler;
 volatile OSTime busy_since;  // when the compile in progress began, 0 between compiles
@@ -75,7 +78,13 @@ const std::string &cache_path() {
     static std::string p;
     if (p.empty()) {
         char name[180];
-        snprintf(name, sizeof name, "/vol/external01/wiiu/3dii-u/cache/%016llx/shader_cache_%016llx.bin",
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+        const auto root = wiiu::launcher_shader_cache_root();
+#else
+        const std::string root = "/vol/external01/3DS2U";
+#endif
+        if (root.empty()) return p;
+        snprintf(name, sizeof name, "%s/cache/%016llx/shader_cache_%016llx.bin", root.c_str(),
                  (unsigned long long)g_game.program_id, (unsigned long long)gpu::shipped_set_id);
         p = name;
     }
@@ -97,7 +106,7 @@ void cache_append(const Job &j) {
             if ((!f.empty() || f.write(kCacheHead, sizeof kCacheHead)) && f.write(head, sizeof head))
                 f.write(j.glsl.data(), (unsigned)j.glsl.size());
         }
-        // A missing SD/cache disables persistence, never falls back to Aroma's
+        // A missing cache device disables persistence, never falls back to Aroma's
         // redirected fopen path. The compiled shader remains usable in memory.
     }
     cache_io_since_ms.store(0, std::memory_order_release);
@@ -106,16 +115,31 @@ void cache_append(const Job &j) {
 void cache_load(bool vertex_enabled) {
     wiiu::PhysicalFile f;
     if (!f.open(cache_path(), "r")) return;
+    if (f.empty()) return;  // an explicitly cleared cache
     u32 n = 0, head[5];
-    if (f.read(head, sizeof kCacheHead) != sizeof kCacheHead || memcmp(head, kCacheHead, sizeof kCacheHead)) {
-        f.close();
-        if (f.open(cache_path(), "w")) f.close();
-        return;
+    bool valid = f.read(head, sizeof kCacheHead) == sizeof kCacheHead &&
+                 !memcmp(head, kCacheHead, sizeof kCacheHead);
+    while (valid) {
+        const unsigned bytes = f.read(head, sizeof head);
+        if (!bytes) break;
+        valid = bytes == sizeof head && (head[0] == 0 || head[0] == (1u << 24)) &&
+                head[4] > 0 && head[4] < (1u << 20);
+        if (!valid) break;
+        Job j{head[0] != 0, true, (u64)head[2] << 32 | head[3], head[1], std::string(head[4], '\0')};
+        valid = f.read(j.glsl.data(), head[4]) == head[4];
+        if (valid && (!j.vs || vertex_enabled) && known[j.vs].insert(j.key).second) {
+            jobs.push_back(std::move(j));
+            n++;
+        }
     }
-    while (f.read(head, sizeof head) == sizeof head && head[4] < (1 << 20)) {
-        Job j{(head[0] >> 24) != 0, true, (u64)head[2] << 32 | head[3], head[1], std::string(head[4], '\0')};
-        if (f.read(j.glsl.data(), head[4]) != head[4]) break;
-        if ((!j.vs || vertex_enabled) && known.insert(j.key).second) { jobs.push_back(std::move(j)); n++; }
+    if (!valid) {
+        // A torn append would hide all later records. Rebuild only the generated
+        // cache, keeping the complete records already queued for this session.
+        f.close();
+        const bool reset = f.open(cache_path(), "w");
+        if (reset) for (auto &job : jobs) job.restore_cache = true;
+        LOG("[glsl-cache] Invalid cache header or record; %s\n",
+            reset ? "rebuilding generated cache" : "could not reset generated cache");
     }
     LOG("[glsl] %u shaders from physical SD cache; redirected cache I/O disabled\n", n);
 }
@@ -214,7 +238,7 @@ int compile_thread(int vertex_enabled, void *) {
             if (again) OSSleepTicks(OSMillisecondsToTicks(250));
             OSLockMutex(&mutex);
             if (again) compile_queue::enqueue(jobs,std::move(j));
-            else known.erase(j.key);
+            else known[j.vs].erase(j.key);
             OSUnlockMutex(&mutex);
             continue;
         }
@@ -231,7 +255,7 @@ int compile_thread(int vertex_enabled, void *) {
         }
         resources = (resources & ~0xFFu) | registers;
         LOG("[glsl] %s %016llx requires %u ordinary registers\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, registers);
-        if (!j.cached && persist) cache_append(j);
+        if (persist && (!j.cached || j.restore_cache)) cache_append(j);
         OSLockMutex(&mutex);
         done.push_back(d);
         OSUnlockMutex(&mutex);
@@ -307,7 +331,7 @@ void shader_compile_request(bool vs, u64 key, std::string glsl, u32 inputs) {
     const char *disposition = "already known (no queued job)";
     OSLockMutex(&mutex);
     const bool report = vs && reported_vs.insert(key).second;
-    if (known.insert(key).second) {
+    if (known[vs].insert(key).second) {
         Job j{vs,false,key,inputs,std::move(glsl)};j.demanded=true;
         compile_queue::enqueue(jobs,std::move(j));
         disposition = "queued";

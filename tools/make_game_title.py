@@ -301,7 +301,7 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
     Virtual Console's picture in its screens in place of art."""
     # Reject a title's content directory passed as system archives. Copying it
     # after the game files would silently replace this game's code and header.
-    reserved = {'exheader.bin', 'code.bin', 'romfs.bin', 'exefs_icon.bin', 'shaders.gsh', 'shaders.idx', 'live.txt'}
+    reserved = {'exheader.bin', 'code.bin', 'romfs.bin', 'exefs_icon.bin', 'exefs_banner.bin', 'exefs_logo.bin', 'shaders.gsh', 'shaders.idx', 'live.txt'}
     collisions = reserved.intersection(os.listdir(archives))
     if collisions:
         raise ValueError('system archives folder contains game content: ' + ', '.join(sorted(collisions)))
@@ -376,7 +376,11 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
     meta = meta.replace('<common_save_size type="hexBinary" length="8">0000000000000000<', '<common_save_size type="hexBinary" length="8">0000000001000000<')
     # Mario Maker creates 221 course files of up to 256 KiB each. Leave room
     # for filesystem overhead and rewrites during save quota flushes.
-    account_save_size = 0x04000000 if title_id.upper() in ('000500003D001A04', '000500001D1A0400') else 0x00800000
+    # Mario Maker initializes 200 course files. Leave room for allocation
+    # overhead and journal writes while those files are committed.
+    account_save_size = 0x05000000 if title_id.upper() in ('000500003D001A04', '000500001D1A0400') else 0x00800000
+    if title_id.upper() == '000500003D008F02':
+        account_save_size = 0x01C00000  # 3DS HOME Menu filesystem and extdata
     account_save = f'<account_save_size type="hexBinary" length="8">{account_save_size:016X}<'
     meta = meta.replace('<account_save_size type="hexBinary" length="8">0000000000000000<', account_save)
     assert '<common_save_size type="hexBinary" length="8">0000000001000000<' in meta and account_save in meta
@@ -387,6 +391,10 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
         link(os.path.join(game, f), os.path.join(content, f))
     if has_icon:
         link(icon_bin, os.path.join(content, 'exefs_icon.bin'))
+    for asset in ('banner', 'logo'):
+        source = os.path.join(game, 'exefs', asset + '.bin')
+        if os.path.isfile(source):
+            link(source, os.path.join(content, 'exefs_' + asset + '.bin'))
     if embed_system_archives:
         for f in os.listdir(archives):
             link(os.path.join(archives, f), os.path.join(content, f))

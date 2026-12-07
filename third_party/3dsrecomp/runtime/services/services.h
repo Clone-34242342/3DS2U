@@ -46,7 +46,14 @@ bool ro_has_modules();  // whether ldr:ro maps a static or dynamic module where 
 std::shared_ptr<SharedMem> load_shared_font();
 // a file of a system archive (system_archives/<title id>.romfs), empty if missing
 std::string system_archive_path(u64 tid);
+std::string home_theme_catalog();
+inline constexpr u64 usa_home_theme_dlc = 0x0004008c00008f00ull;
 std::string converter_title_icon(u64 tid);
+#ifdef __WIIU__
+std::string converter_homebrew_bundle(u64 tid);
+void preload_converter_wup_titles();
+u64 converter_wup_title(u64 guest);
+#endif
 std::vector<u64> converter_library_titles();
 std::vector<u8> system_archive_file(u64 tid, const std::string &path);
 // a file of the game's RomFS by path ("/LayoutData/x.szs"), empty if missing

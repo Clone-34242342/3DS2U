@@ -51,6 +51,7 @@ def native_base_id(title_id, program_id=None):
 SHADER_FILES = ('shaders.gsh', 'shaders.idx', 'fallback-shaders.bin')
 OPTIONS = ('language.txt', 'menu_enabled.txt', 'menu_shortcut.txt', 'no_menu')
 BASE_MARKER = '3dii-base-id.txt'
+EMBEDDED_BASE_MANIFEST = '3ds2u-base.json'
 BASE_BUILD_TIME = '3dii-base-built-at.txt'
 UPDATE_MARKER = '3dii-update-base-id.txt'
 MANIFEST_VERSION = 2
@@ -70,7 +71,7 @@ def _content(title):
         if file.is_symlink(): raise ValueError('Title content must not contain symbolic links')
         if file.is_file():
             name = file.relative_to(content).as_posix()
-            if name not in (*OPTIONS, BASE_MARKER, BASE_BUILD_TIME, UPDATE_MARKER, '3dii-update.json'):
+            if name not in (*OPTIONS, BASE_MARKER, BASE_BUILD_TIME, EMBEDDED_BASE_MANIFEST, UPDATE_MARKER, '3dii-update.json'):
                 result[name] = _digest(file)
     return result
 
@@ -120,9 +121,14 @@ def set_base_version(title, version):
 
 def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None, now=None):
     """Register the actual assets and base shaders; call before packing the base."""
-    native_base_id(base_id)
+    from dumps import HOME_MENU_ID, HOME_MENU_WIIU_ID
+    if base_id != HOME_MENU_WIIU_ID or (inputs or {}).get('program_id') != f'{HOME_MENU_ID:016X}':
+        native_base_id(base_id)
     content = _content(title)
-    if not all(name in content for name in ('code.bin','exheader.bin','romfs.bin',*SHADER_FILES[:2])):
+    required = ('code.bin', 'exheader.bin', 'romfs.bin')
+    if 'converter-factory.rpl' not in content:
+        required += SHADER_FILES[:2]
+    if not all(name in content for name in required):
         raise ValueError('The full base game assets and shaders are required for an update manifest')
     record = dict(format=MANIFEST_VERSION, base_title_id=f'{base_id:016X}', content=content,
                   inputs=inputs or {}, shader_contract=contract or shader_contract(root))
@@ -131,6 +137,7 @@ def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None
     record['built_at'] = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec='microseconds')
     (Path(title)/'content'/BASE_MARKER).write_bytes((record['identity']+'\n').encode('ascii'))
     (Path(title)/'content'/BASE_BUILD_TIME).write_bytes((record['built_at']+'\n').encode('ascii'))
+    write_manifest(Path(title) / "content" / EMBEDDED_BASE_MANIFEST, record)
     write_manifest(path, record)
     return record
 
@@ -151,10 +158,14 @@ def read_manifest(path, base_id):
         for name, info in content.items():
             if (not isinstance(name,str) or not name or name.startswith('/') or '\\' in name or ':' in name
                     or any(part in ('','.','..') for part in name.split('/'))
-                    or name in (*OPTIONS,BASE_MARKER,BASE_BUILD_TIME,UPDATE_MARKER,'3dii-update.json')
+                    or name in (*OPTIONS,BASE_MARKER,BASE_BUILD_TIME,EMBEDDED_BASE_MANIFEST,UPDATE_MARKER,'3dii-update.json')
                     or type(info['size']) is not int or not 0 <= info['size'] <= 0xffffffff
                     or len(info['sha256'])!=64 or any(c not in '0123456789abcdef' for c in info['sha256'])): raise ValueError()
-        if not all(n in content for n in ('code.bin','exheader.bin','romfs.bin',*SHADER_FILES[:2])): raise ValueError()
+        required = ('code.bin', 'exheader.bin', 'romfs.bin')
+        if 'converter-factory.rpl' not in content:
+            required += SHADER_FILES[:2]
+        if not all(name in content for name in required):
+            raise ValueError()
         if not isinstance(record['inputs'],dict) or record['identity'] != _identity(record): raise ValueError()
         return record
     except (OSError,ValueError,KeyError,TypeError) as error:

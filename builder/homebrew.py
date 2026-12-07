@@ -72,7 +72,42 @@ def tga_png(source, destination):
     Path(destination).write_bytes(png+chunk(b'IDAT',zlib.compress(b''.join(rows)))+chunk(b'IEND',b''))
 
 
-def bundle(rpx, title, output, name, tool, manifest, guide):
+def publish_home_assets(bundle, icon, program_id, exefs=None):
+    """Publish original 3DS HOME graphics beside the converted Wii U bundle."""
+    bundle, icon = Path(bundle), Path(icon)
+    if not re.fullmatch(r'00040000[0-9a-f]{8}', program_id) or not icon.is_file():
+        return
+    publish_home_catalog_assets(bundle.parent, f'{bundle.name}.{program_id}', icon, exefs)
+
+
+def publish_home_catalog_assets(directory, stem, icon, exefs):
+    """Publish a HOME icon and the original assets used for preview and launch."""
+    directory, icon = Path(directory), Path(icon)
+    if not icon.is_file():
+        return
+    data = icon.read_bytes()
+    if len(data) != 0x36c0 or not data.startswith(b'SMDH'):
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    assets = []
+    if exefs is not None:
+        for name, limit in (('banner.bin', 8 << 20), ('logo.bin', 64 << 10)):
+            source = Path(exefs) / name
+            if source.is_file() and 0 < source.stat().st_size <= limit:
+                assets.append(('.' + name, source.read_bytes()))
+    # HOME uses the icon to advertise the bundle, so publish it after the optional art.
+    assets.append(('.smdh', data))
+    for extension, payload in assets:
+        destination = directory / (stem + extension)
+        temporary = destination.with_name(destination.name + '.' + os.urandom(8).hex() + '.new')
+        try:
+            temporary.write_bytes(payload)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def bundle(rpx, title, output, name, tool, manifest, guide, *, exefs=None):
     """Write the WUHB atomically, leaving the original selected until packing succeeds."""
     rpx,title,output,tool=map(Path,(rpx,title,output,tool))
     if not tool.is_file():raise ValueError('wuhbtool is missing from the bundled devkitPro tools')
@@ -97,6 +132,7 @@ def bundle(rpx, title, output, name, tool, manifest, guide):
         except BaseException:
             if moved:os.replace(disabled,marker)
             raise
+        publish_home_assets(output, title / 'content' / 'exefs_icon.bin', manifest['program_id'], exefs)
         output.with_suffix('.wuhb.build.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
         shutil.copyfile(guide,output.parent/'Homebrew import guide.txt')
         return output

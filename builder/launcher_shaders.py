@@ -8,8 +8,9 @@ from shared_archives import digest_file, publish_file
 from wup_update import write_manifest
 
 NAMESPACE = 'edc83de4-6e36-4d27-961a-7a42dcaab123'
-DEVICES = ('usb', 'sd', 'save')
-DEFAULT_DEVICE = 'sd'
+DEVICES = ('nand', 'usb', 'sd')
+LEGACY_DEVICES = ('save',)
+DEFAULT_DEVICE = 'nand'
 FILES = ('shaders.gsh', 'shaders.idx', 'fallback-shaders.bin')
 
 
@@ -24,7 +25,7 @@ def _encode(record):
 def _validate_manifest(manifest, installed, shader_contract):
     if (not isinstance(manifest, dict) or manifest.get('format') != 1 or manifest.get('kind') != 'shaders'
             or manifest.get('library_namespace') != NAMESPACE or installed.get('library_namespace') != NAMESPACE
-            or manifest.get('storage', 'usb') not in DEVICES
+            or manifest.get('storage', 'usb') not in DEVICES + LEGACY_DEVICES
             or not _hex(shader_contract, 64) or manifest.get('shader_contract') != shader_contract):
         raise ValueError('Incompatible launcher shader package')
     inputs = manifest.get('inputs')

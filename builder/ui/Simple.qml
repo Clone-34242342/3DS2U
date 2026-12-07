@@ -107,8 +107,8 @@ ApplicationWindow {
             ComboBox {
                 Layout.preferredWidth: 220
                 Accessible.name: "Output package type"
-                readonly property var formats: ["wup", "wup-update", "homebrew"]
-                model: ["WUP install", "WUP update", "Homebrew (.wuhb)"]
+                readonly property var formats: ["wup", "wup-update", "homebrew", "launcher-module", "launcher-shaders", "launcher-both"]
+                model: ["WUP install", "WUP update", "Homebrew (.wuhb)", "SD update · Binary", "SD update · Shaders", "SD update · Both"]
                 currentIndex: formats.indexOf(app.outputFormat)
                 enabled: !win.busy
                 onActivated: function(index) { app.setOutputFormat(formats[index]) }
@@ -165,12 +165,12 @@ ApplicationWindow {
             }
         }
         PathRow {
-            visible: app.outputFormat === "wup-update"
+            visible: app.outputFormat === "wup-update" || app.outputFormat.startsWith("launcher-")
             label: "Matching base manifest..."
             text: app.wupBaseText
             onChoose: app.chooseWupBase()
         }
-        Button { visible: app.outputFormat === "wup-update" && app.hasWupBase; text: "Clear selection"; onClicked: app.clearWupBase() }
+        Button { visible: (app.outputFormat === "wup-update" || app.outputFormat.startsWith("launcher-")) && app.hasWupBase; text: "Clear selection"; onClicked: app.clearWupBase() }
         Label {
             visible: app.outputFormat === "wup-update"
             Layout.fillWidth: true

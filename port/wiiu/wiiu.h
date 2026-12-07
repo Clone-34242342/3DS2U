@@ -79,6 +79,7 @@ bool gfx_ready();
 // (GPU thread) present the screens if a new VBlank arrived, service in-game overlay
 void gfx_pump(bool quiet);  // quiet: the GPU thread had nothing to do for its whole wait
 void gfx_shutdown();
+void gfx_set_menu_title(const char *title);
 void gfx_report_final();  // GPU thread completion, after the final drain; logging only
 void gfx_reacquire();  // (GPU thread) back from the HOME Menu
 void gfx_note_busy(u32 us);
@@ -121,7 +122,7 @@ bool menu_wants_reset();  // the DS Virtual Console menu's reset, or a restore p
 void menu_pad(u32 held, float lx, float ly, float rx, float ry, bool touch, u16 x, u16 y);
 void menu_quit_now();  // as choosing Quit there: a test route's "KEY quit", so a run in Cemu ends the way a player ends one
 // the game's software keyboard and Mii selector (GamePad pixels)
-void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y);
+void keyboard_poll();
 bool keyboard_open();
 void mii_selector_input(u32 pressed, bool touch_began, u16 x, u16 y);
 bool mii_selector_open();

@@ -433,6 +433,7 @@ void block_current(Lock &lk) {
 #ifdef __WIIU__
     const bool timed = (cur->id == 1 || detailed_diagnostics(cur)) && wiiu::av_timing_enabled();
     const u64 began = timed ? real_ns() : 0;
+    const OSTime trace_began = timed ? OSGetSystemTime() : 0;
     const u32 caller = cur->cpu.r[14];
     const int svc = cur->in_svc;
     char object[48] = "sleep";
@@ -450,6 +451,11 @@ void block_current(Lock &lk) {
         static u32 dropped;
         static u64 report_at = began;
         const u64 now = real_ns(), elapsed = now - began;
+        if (elapsed >= 20000000)
+            LOG("[frame-trace] wait start=%llu end=%llu thread=%u lr=%08x svc=%02x waker=%u object=%s\n",
+                (unsigned long long)OSTicksToMicroseconds(trace_began),
+                (unsigned long long)OSTicksToMicroseconds(OSGetSystemTime()),
+                cur->id, caller, svc, cur->diag_waker, object);
         bool recorded = false;
         for (auto &s : samples) {
             if (s.count && (s.thread != cur->id || s.caller != caller || s.svc != svc || strcmp(s.object, object) || s.waker != cur->diag_waker || s.waker_lr != cur->diag_waker_lr)) continue;

@@ -221,6 +221,34 @@ size_t Source::fetch(Sample *out, size_t max) {
     max = std::min<size_t>(max, cur_remaining());
     if (max == 0) return 0;
     if (st.cur_format == Format::ADPCM) {
+#if defined(__WIIU__) && !defined(RECOMP_RESUMABLE)
+        // Keep the predictor at the start of the current codec frame.
+        // Interpolation may ask for samples it doesn't consume, so decode any
+        // look-ahead with a copy of that predictor.
+        constexpr u32 frame_samples = 14, frame_bytes = 8;
+        const u32 start = st.pos / frame_samples * frame_samples;
+        const u32 end = st.pos + static_cast<u32>(max);
+        const u8 *data = phys_range(st.cur_paddr & ~3u,
+                                     (static_cast<u64>(end) + frame_samples - 1) / frame_samples * frame_bytes);
+        if (!data) return 0;
+        Sample frame[frame_samples];
+        while (st.adpcm_decoded < start) {
+            decode_adpcm(data + st.adpcm_decoded / frame_samples * frame_bytes,
+                         frame_samples, st.adpcm_coeffs.data(), st.adpcm, frame);
+            st.adpcm_decoded += frame_samples;
+        }
+        auto predictor = st.adpcm;
+        const u32 offset = st.pos - start;
+        const u32 first_end = std::min(end, start + frame_samples);
+        decode_adpcm(data + start / frame_samples * frame_bytes, first_end - start,
+                     st.adpcm_coeffs.data(), predictor, frame);
+        std::copy_n(frame + offset, first_end - st.pos, out);
+        if (first_end < end)
+            decode_adpcm(data + first_end / frame_samples * frame_bytes, end - first_end,
+                         st.adpcm_coeffs.data(), predictor, out + first_end - st.pos);
+        // Processing the final sample commits this predictor in generate().
+        st.decoded_end = predictor;
+#else
         const u32 want = st.pos + (u32)max;
         if (st.adpcm_decoded < want) {
             const u32 upto = (u32)std::min<u64>(st.cur_length, (want + 13ull) / 14 * 14);
@@ -232,6 +260,7 @@ size_t Source::fetch(Sample *out, size_t max) {
             st.adpcm_decoded = upto;
         }
         std::copy_n(st.decoded.begin() + st.pos, max, out);
+#endif
         return max;
     }
     const u32 bps = (st.cur_format == Format::PCM16 ? 2 : 1) * st.cur_channels;
@@ -291,7 +320,12 @@ void Source::generate() {
         const size_t used = interpolate(st.interp_state, st.interp, st.rate, scratch.data(), take,
                                         frame.data(), outi, frame.size());
         st.pos += (u32)used;
-        if (st.pos >= st.cur_length) st.have_buffer = false;
+        if (st.pos >= st.cur_length) {
+#if defined(__WIIU__) && !defined(RECOMP_RESUMABLE)
+            if (st.cur_format == Format::ADPCM) st.adpcm = st.decoded_end;
+#endif
+            st.have_buffer = false;
+        }
     }
 
     timing.short_frames += outi < frame.size();

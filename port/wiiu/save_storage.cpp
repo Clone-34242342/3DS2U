@@ -68,10 +68,10 @@ int flush_save_quota(const char *path, u8 slot) {
     return flush_quota ? flush_quota(&client, &block, slot, FS_ERROR_FLAG_ALL) : -1;
 }
 int flush_save_quotas(bool now) {
-    std::lock_guard<std::mutex> lock(quota_mutex);
     if (!flush_quota) return 0;
     const bool mine = !account_dir.empty() && !g_save_base.compare(0, account_dir.size(), account_dir);
     wiiu::fs_begin(0xC007);
+    std::lock_guard<std::mutex> lock(quota_mutex);
     int result = 0;
     if (!account_dir.empty() && (mine || now) && !wiiu::fsa_direct_flush_quota(account_dir.c_str(), result))
         result = flush_quota(&client, &block, account_slot, FS_ERROR_FLAG_ALL);
@@ -87,15 +87,30 @@ int flush_save_quotas(bool now) {
 
 // Until it's flushed the journal holds what was written, and refuses more once it's full. wut says so with -1, or with a short count if it got partway.
 long write_retrying(int fd, const void *data, size_t len, u64 at) {
-    const long n = pwrite(fd, data, len, (off_t)at);
-    if (n == (long)len) return n;
-    LOG("[save] wrote %ld of %x bytes at %llx: error %d, flushing\n", n, (u32)len, (unsigned long long)at, errno);
-    // A retry can run inside write_out_all. Flush the journal without
-    // reentering the cache writeback loop while this file is being written.
-    if (flush_save_quotas(true) < 0) wiiu::save_dirty();
-    const long done = std::max(n, 0L), more = pwrite(fd, (const u8 *)data + done, len - done, (off_t)(at + done));
-    if (more < 0) LOG("[save] still failing: error %d\n", errno);
-    return more < 0 ? n : done + more;
+    size_t done = 0;
+    bool retried_without_progress = false;
+    while (done < len) {
+        const size_t remaining = len - done;
+        const long n = pwrite(fd, static_cast<const u8 *>(data) + done, remaining, (off_t)(at + done));
+        if (n == static_cast<long>(remaining)) return static_cast<long>(len);
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            retried_without_progress = false;
+            LOG("[save] partial write: %zu of %zu bytes, flushing journal\n", done, len);
+        } else {
+            if (retried_without_progress) return done ? static_cast<long>(done) : n;
+            retried_without_progress = true;
+            LOG("[save] write made no progress at %llx: error %d, flushing journal\n",
+                (unsigned long long)(at + done), n < 0 ? errno : 0);
+        }
+        // This can run inside write_out_all. Flush the journal without
+        // reentering the cache writeback loop.
+        if (flush_save_quotas(true) < 0) {
+            wiiu::save_dirty();
+            return done ? static_cast<long>(done) : n;
+        }
+    }
+    return static_cast<long>(done);
 }
 
 // A file only gets longer by being written: the console refuses to seek past the end of one, and pwrite and ftruncate both seek first
@@ -267,9 +282,9 @@ int flush_checkpoint_storage() {
     // directory or ask nn_save to flush an SD directory as a title quota.
     // fflush/fclose still check the actual file writes on every backend.
     if (!checkpoint_quota_required) return 0;
-    std::lock_guard<std::mutex> lock(quota_mutex);
     if (!flush_quota) return -1;
     fs_begin(0xC007);
+    std::lock_guard<std::mutex> lock(quota_mutex);
     int result;
     if (!fsa_direct_flush_quota("/vol/save/common", result))
         result = flush_quota(&client, &block, COMMON, FS_ERROR_FLAG_ALL);

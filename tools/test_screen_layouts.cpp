@@ -121,8 +121,8 @@ int main() {
                 const wiiu::overlay::Rows modern(cap, states, true, reload);
                 const wiiu::overlay::Rows classic(cap, states, false, reload);
                 CHECK(classic.count() == 10 + cap + 2 * states, "classic menu rows shifted");
-                CHECK(classic.keyboard == -1 && modern.keyboard == modern.smooth + 1 && modern.states == modern.keyboard + 1,
-                      "the keyboard row is not between the screen filter and the actions");
+                CHECK(classic.smooth == -1 && modern.states == modern.smooth + 1,
+                      "the actions do not follow the screen filter");
                 CHECK(modern.restore == modern.backup + 1 && modern.quit == modern.restore + 1 + reload,
                       "backup, restore and quit rows overlap");
                 CHECK(modern.restart == (reload ? modern.quit - 1 : -1), "restart visibility is wrong");

@@ -6,6 +6,10 @@ UI and art design by syntcity.
 
 No game data and no keys come with the builder. Everything it builds from is yours: your dumps, your 3DS's keys if the dumps are encrypted, and your Wii U's `otp.bin` for WUP output only.
 
+## Building from source on Linux
+
+Run `python builder/app.py` with PySide6, Pillow, pyctr, pycryptodome and cryptography installed. Install native devkitPPC with WUT and Wii U tools, a C++20 host compiler, native makerom for CIA input, and the native CafeGLSL v0.2 compiler used by the Builder’s shader generator. The runtime also needs the Wii U CafeGLSL static library. Set `DEVKITPRO` or `THREEDII_DEVKITPRO` if the SDK is outside `/opt/devkitpro`. Use `THREEDII_GLSLC` for the native shader compiler executable and `THREEDII_CAFEGLSL_PPC` for the CafeGLSL directory containing `include` and `lib`. Run `tools/setup_fallback_compiler.py` for the separate CafeGLSL 1.0.0-rc1 fallback compiler, or set `THREEDII_FALLBACK_GLSLC` to an existing copy.
+
 ## Using it
 
 1. Open **`3DS2U.exe`** in `dist/3DS2U`. That folder is the whole app: copy it anywhere, as it needs no Python and no toolchain. To run the builder from the source instead, double-click `3DS2U.pyw`.
@@ -29,6 +33,23 @@ No game data and no keys come with the builder. Everything it builds from is you
 **Game language** defaults to the computer's display language, with English as the fallback. Choose a language to override it for the selected title. The game must already include that language.
 
 WUP saves use the installed title's NAND/USB save storage and appear in Data Management. Aroma Homebrew saves use the loader's SD-backed save mapping. Small executable/shader imports preserve the original WUHB's save identity.
+
+Project files on the SD card use `3DS2U/`. This includes the shader and module
+inbox, HOME themes and guest SD files, network settings, diagnostics, and
+update exports. WUP installers and Aroma launchers still use `install/` and
+`wiiu/apps/`. External tools retain their standard paths, including Checkpoint.
+
+Full game builds stage the shader storage preference with their shader pack.
+The runtime imports the newest valid setting into the console's `3DS2U configs`
+directory on internal storage. The NAND option keeps imported shader packs
+and generated shader caches on internal storage. The USB option uses the Wii U's
+attached storage. The SD option keeps the
+shader files on the card, so those files are available while the card is
+inserted. Use an installed WUP when testing launch without the card. An SD shader
+override can be written with `python builder/launcher_storage.py /path/to/sd --shaders nand`
+(or `usb` or `sd`). The console also imports a valid SD multiplayer config
+into its internal settings and uses the saved copy when no SD override is present.
+
 
 ### In-game overlay
 
@@ -62,7 +83,11 @@ folder and keeps a copy in the Builder work folder. In **WUP update → Matching
 base**, choose the .base.json saved beside the exact full WUP installed on your Wii U.
 Both update modes require this manifest. Old size-only inventories are rejected;
 make a full base with this Builder once to register its assets. Keep the manifest
-when moving a base build to another PC.
+when moving a base build to another PC. New full WUPs also embed the
+manifest as recovery data. Launching the installed title with a writable SD card
+copies a missing file to `SD:/3DS2U/base-manifests/`. Its filename contains the
+Wii U title ID and UTC build time, so a new build leaves earlier recovery copies
+available. An unavailable or read-only card leaves launch behavior unchanged.
 
 The PC checks the selected 3DS update/DLC versions and the resulting game assets,
 including applied mods, against that base. Changes require a full base rebuild.
@@ -140,7 +165,29 @@ The original bundle supplies other assets and keeps the same save identity.
 Nothing in this workflow writes to the installed USB title or to save folders.
 The original installed-title FTP updater above remains a separate alternative.
 
+### Use captured shader states in a build
+
+Export sampled material keys from a runtime log with
+`python tools/extract_material_keys.py runtime.log runtime-material-priority.bin`.
+Pass `--runtime-material-priority runtime-material-priority.bin` to the Builder
+command-line pipeline for the same game. The optimized fallback pack gives
+states with higher measured GPU cost priority, followed by frequently sampled
+states. Cold and binary-only
+builds skip this input.
+
+The runtime also accepts an optional `shader-warmup.bin` next to bundled
+shader files. Its fields are big-endian: the 64-bit FNV-1a of the selected
+`shaders.idx`, a 32-bit count, then that many 32-bit program indices.
+Bit 31 selects pixel programs. A clear bit selects vertex programs. Use
+indices from a captured scene. Startup allows up to eight programs and
+512 KiB of shader source blocks, and skips warm-up for streamed packs.
+
 ## Which games work
+
+Real Wii U hardware is the release target. Use Cemu for quick boot and
+diagnostic checks, and record emulator-only differences in the playtest
+notes. Prioritize failures reproduced on Wii U hardware when deciding
+which issues to fix.
 
 Open **Games → Compatibility List** for Wii U and Cemu playtests. The records in [`compat.json`](compat.json) are keyed by 3DS program ID so different editions can have separate results. Read the notes for the tested settings and known issues. The top-level profiles also preserve the Wii U title IDs of existing builds.
 
@@ -308,6 +355,19 @@ diagnostic and leave the existing fallback available.
 Both window layouts have an **Output** choice: **WUP install** or **Homebrew (.wuhb)**.
 Homebrew does not require `otp.bin`. Its **Build** choice selects a complete playable
 WUHB, just the executable, just the two shader files, or executable and shaders.
+
+A full WUHB export from a 3DS game dump writes the original HOME icon
+and any available banner and logo beside the bundle. Keep these files
+with the WUHB in `sd:/wiiu/apps/` so 3DS HOME can display the game. If
+the same 3DS title already has a playable converted module in HOME's
+library, HOME displays one entry and opens that module. Installing a
+standalone WUP and importing a title into HOME are separate operations.
+To open the WUHB from 3DS HOME, run Aroma with RPXLoadingModule loaded.
+HOME opens the original SD bundle through Aroma, which selects the same
+save location as a launch from the Wii U Menu. Testing this handoff in
+Cemu requires Aroma module linking and the WUHB-aware launch handoff in
+the 3DS2U development build of Cemu. Standalone Nintendo 3DS
+homebrew executables (`.3dsx`) require a separate Builder input path.
 Binary-only exports skip shader compilation; shader-only exports skip game-code
 compilation. Partial exports contain no ROM assets and require an existing WUHB.
 The included **Homebrew import guide** explains the companion release layout,
@@ -317,7 +377,7 @@ The loader and its corresponding GPL source are in **Aroma support** in the ZIP.
 The pipeline exposes the same choices through `--output-format homebrew` and
 `--homebrew-parts full|binary|shaders|both`. WUP remains the default. A complete
 Homebrew build written to an SD card goes under `wiiu/apps`; small exports go
-under `wiiu/3dii-u/updates` for explicit import. Game saves are not replaced.
+under `3DS2U/updates` for explicit import. Game saves are not replaced.
 
 To package the Windows app with the custom loader, set `THREEDII_AROMA_MODULE`
 to its built `RPXLoadingModule.wms` and `THREEDII_AROMA_SOURCE` to its matching

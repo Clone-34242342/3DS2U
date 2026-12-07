@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -118,6 +119,31 @@ inline OSTime prof_now() { return cpu_timing_enabled() ? OSGetSystemTime() : 0; 
 inline void prof_add(int k, OSTime since) {
     if (since) prof[k] += (u32)(OSGetSystemTime() - since);
 }
+
+struct ShaderLoadTiming {
+    u32 count{};
+    u64 total{};
+    u64 peak{};
+
+    void record(OSTime start) {
+        if (!start) return;
+        const u64 elapsed = OSGetSystemTime() - start;
+        ++count;
+        total += elapsed;
+        peak = std::max(peak, elapsed);
+    }
+
+    void report(const char *kind) {
+        if (!count) return;
+        LOG("[shader-load] %s: %u loads, %llu us total, %llu us peak\n",
+            kind, count, (unsigned long long)OSTicksToMicroseconds(total),
+            (unsigned long long)OSTicksToMicroseconds(peak));
+        *this = {};
+    }
+};
+
+ShaderLoadTiming shipped_vs_load, shipped_ps_load, fallback_ps_load;
+
 // ---- the GPU's own time, per pass: where the console's GPU spends a frame (the "[prof] GPU" line)
 // A pass is the draws into one target, a clear, a copy, or the present. Each starts with two stamps from the GPU's clock: the cycle its command processor
 // reached it (top of the pipe) and the cycle everything before it had finished (bottom). A pass took from the later of its own two to the next pass's
@@ -390,7 +416,9 @@ GX2PixelShader *uber_for(const DrawState &ds) {
                 if (it == material_fallbacks.end()) continue;
                 auto &entry = it->second;
                 if (!entry.shader) {
+                    const OSTime start = prof_now();
                     entry.shader = WHBGfxLoadGFDPixelShader(entry.index, bounded_ps_gsh);
+                    fallback_ps_load.record(start);
                     if (!entry.shader) FATAL("cannot load material fallback %u\n", entry.index);
                     generic_pixel_shaders.insert(entry.shader);
                     material_pixel_shaders.insert(entry.shader);
@@ -404,7 +432,9 @@ GX2PixelShader *uber_for(const DrawState &ds) {
         const u32 index = ps_uber_bounded_index[ds.lighting != 0][mask][ds.tev_count][bucket];
         if (bounded_ps_gsh && index != MISSED) {
             if (!p) {
+                const OSTime start = prof_now();
                 p = WHBGfxLoadGFDPixelShader(index, bounded_ps_gsh);
+                fallback_ps_load.record(start);
                 generic_pixel_shaders.insert(p);
             }
             if (!p) FATAL("cannot load bounded fallback %u\n", index);
@@ -443,6 +473,7 @@ volatile u32 gpu_busy_us;  // time the GPU thread spent working, not waiting
 u32 vs_ubo_loc, ps_ubo_loc;
 u64 st_immediate_draws;
 u64 st_draws, st_cpu_draws, st_ps_misses, st_uploads, st_upload_bytes, st_flips;
+u64 st_vs_misses, st_gsx_misses;
 double st_upload_ms;
 
 std::vector<u8> read_whole(const char *path, u32 align_to) {
@@ -559,8 +590,10 @@ GX2VertexShader *load_vs(u32 index) {
         if (kMeasure) st_shipped_vs_reuses++;
         return s;
     }
+    const OSTime start = prof_now();
     const auto &one = gfd_one(gfd_vs[index]);
     s = WHBGfxLoadGFDVertexShader(0, one.data());
+    shipped_vs_load.record(start);
     if (!s) FATAL("cannot load vertex shader %u\n", index);
     return s;
 }
@@ -578,8 +611,10 @@ GX2PixelShader *load_ps(u32 index) {
         if (kMeasure) st_shipped_ps_reuses++;
         return s;
     }
+    const OSTime start = prof_now();
     const auto &one = gfd_one(gfd_ps[index]);
     s = WHBGfxLoadGFDPixelShader(0, one.data());
+    shipped_ps_load.record(start);
     if (!s) FATAL("cannot load pixel shader %u\n", index);
     return s;
 }
@@ -672,6 +707,44 @@ void load_extra_pixel_shaders() {
     OSReport("[3dii-u shader] added %u precompiled pixel shaders\n", added);
 }
 
+// An optional startup list matched to the selected index. Limit the number
+// and source size of programs, and avoid warming packs that stream from disk.
+static void warm_shader_programs(const std::string &folder) {
+    if (gfd_resident.empty()) return;
+    FILE *file = fopen((folder + "/shader-warmup.bin").c_str(), "rb");
+    if (!file) return;
+    u64 index_id = 0;
+    u32 count = 0;
+    std::array<u32, 8> programs{};
+    const bool valid = fread(&index_id, sizeof index_id, 1, file) == 1 &&
+                       index_id == shipped_set_id && fread(&count, sizeof count, 1, file) == 1 &&
+                       count <= programs.size() &&
+                       fread(programs.data(), sizeof(u32), count, file) == count &&
+                       fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!valid) {
+        OSReport("[shader-warmup] ignoring invalid or incompatible startup list\n");
+        return;
+    }
+    u64 bytes = 0;
+    for (u32 entry : std::span(programs).first(count)) {
+        const auto &shaders = entry & 0x80000000u ? gfd_ps : gfd_vs;
+        const u32 index = entry & 0x7fffffffu;
+        if (index >= shaders.size()) return;
+        bytes += u64(shaders[index].head_len) + shaders[index].prog_len;
+    }
+    if (bytes > (512u << 10)) return;
+    const OSTime start = OSGetSystemTime();
+    for (u32 entry : std::span(programs).first(count)) {
+        const u32 index = entry & 0x7fffffffu;
+        if (entry & 0x80000000u) load_ps(index);
+        else load_vs(index);
+    }
+    const auto elapsed = (unsigned long long)OSTicksToMicroseconds(OSGetSystemTime() - start);
+    OSReport("[shader-warmup] loaded %u programs (%u source bytes) in %llu us\n", count, (u32)bytes, elapsed);
+    LOG("[shader-warmup] loaded %u programs (%u source bytes) in %llu us\n", count, (u32)bytes, elapsed);
+}
+
 void load_shader_tables() {
     static std::vector<u8> idx;
     std::string folder = "fs:/vol/content";
@@ -680,7 +753,7 @@ void load_shader_tables() {
 #endif
     const std::array<std::string, 3> bundled{folder + "/shaders.gsh", folder + "/shaders.idx", folder + "/fallback-shaders.bin"};
     auto paths = bundled;
-#ifdef RECOMP_MODULES
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     auto shared = wiiu::launcher_shader_files(g_game.program_id, folder);
     if (!shared.front().empty()) paths = std::move(shared);
 #endif
@@ -695,7 +768,7 @@ void load_shader_tables() {
         return nullptr;
     };
     const char *pack_error = load_pack();
-#ifdef RECOMP_MODULES
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     if (pack_error && paths != bundled) {
         auto previous = wiiu::launcher_shader_files(g_game.program_id, folder, true);
         if (!previous.front().empty() && previous != paths) {
@@ -712,6 +785,7 @@ void load_shader_tables() {
     }
     if (pack_error) FATAL("shaders.gsh: %s\n", pack_error);
     const auto &gsh = paths[0];
+    OSReport("[3dii-u shader] loaded pack: %s\n", gsh.c_str());
     if (gfd_resident.empty()) {
         gfd_file = fopen(gsh.c_str(), "rb");
         if (!gfd_file) FATAL("shaders.gsh is missing\n");
@@ -743,6 +817,7 @@ void load_shader_tables() {
     if (h->pad >= gfd_ps.size() || gfd_ps.size() - h->pad < 2) FATAL("shaders.idx fallback indices are out of range\n");
     ps_fallback = load_ps(h->pad);
     ps_fallback_tex = load_ps(h->pad + 1);
+    warm_shader_programs(folder);
     const auto uber = ps_table.find(fnv64(kUberKey, strlen(kUberKey)));
     if (uber != ps_table.end()) ps_uber = load_ps(uber->second.index);
     const auto uber_lit = ps_table.find(fnv64(kUberLitKey, strlen(kUberLitKey)));
@@ -3098,8 +3173,8 @@ static u64 gsx_key(const Gx2Draw &d) {
     return gsx_variant_key(d.prog, d.entry, g.vs.b, d.gs, d.gs_entry, g.gs.b, g.gs.i, d.vs_outmask, d.gs_in, d.gs_perm, d.slot_src, d.topology == 3);
 }
 
-bool gx2_gsx_ready(const Gx2Draw &d) {
-    const u64 key = gsx_key(d);
+bool gx2_gsx_ready(const Gx2Draw &d, u64 &key) {
+    key = gsx_key(d);
     if (const auto it = vs_table.find(key); it != vs_table.end()) return it->second.index != MISSED;
     vs_table[key].index = MISSED;  // in the miss list once, for the next build (tools/shadergen_main.cpp reads it): little-endian
     std::vector<u32> rec = {le32(d.entry), le32(g.vs.code_size), le32(g.vs.swizzle_size), le32(d.gs_entry), le32(g.gs.code_size), le32(g.gs.swizzle_size),
@@ -3109,6 +3184,7 @@ bool gx2_gsx_ready(const Gx2Draw &d) {
         for (u32 i = 0; i < s->swizzle_size; i++) rec.push_back(le32(s->swizzle[i]));
     }
     const u32 size = le32((u32)rec.size() * 4 + 88);  // after the tag: what a log reader steps over
+    ++st_gsx_misses;
     miss_put("GSX ", 4);
     miss_put(&size, 4);
     miss_put(rec.data(), rec.size() * 4);
@@ -3161,6 +3237,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         vs_table[key];  // log it once
         vs_table.find(key)->second.index = ~0u;
         // the shader generator on the PC reads these: little-endian
+        ++st_vs_misses;
         miss_put("VS  ", 4);
         const u32 hdr[3] = {le32(d.entry), le32(g.vs.code_size), le32(g.vs.swizzle_size)};
         miss_put(hdr, sizeof hdr);
@@ -4133,7 +4210,13 @@ static void report_frame_pacing(OSTime began) {
     if (gap > 50000) {
         LOG("[pace-gap] gap %u us; before present %u us; present %u us\n", gap,
             (u32)OSTicksToMicroseconds(began - previous), (u32)OSTicksToMicroseconds(now - began));
-        if (wiiu::av_timing_enabled()) kernel::gsp_report_frame_gap();
+        if (wiiu::av_timing_enabled()) {
+            LOG("[frame-trace] present-gap start=%llu end=%llu present-start=%llu\n",
+                (unsigned long long)OSTicksToMicroseconds(previous),
+                (unsigned long long)OSTicksToMicroseconds(now),
+                (unsigned long long)OSTicksToMicroseconds(began));
+            kernel::gsp_report_frame_gap();
+        }
     }
     previous = now;
     longest = std::max(longest, gap);
@@ -5415,6 +5498,9 @@ bool gx2_checkpoint(checkpoint::Image &im) {
 }  // namespace gpu
 
 namespace wiiu {
+
+static std::atomic<const char *> menu_title{"3Dii U Menu"};
+void gfx_set_menu_title(const char *title) { menu_title.store(title, std::memory_order_relaxed); }
 using namespace gpu;
 
 static std::atomic<bool> gfx_is_ready;
@@ -5835,10 +5921,6 @@ void menu_input(u32 pressed, bool toggle) {
         screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
         wiiu::settings_due = true;
     }
-    if (menu_item == rows.keyboard && (dir || (pressed & VPAD_BUTTON_A))) {  // the keyboard a game asks for, from its next request
-        g_settings.keyboard = (std::clamp(g_settings.keyboard, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
-        wiiu::settings_due = true;
-    }
 #endif
 #ifdef RECOMP_RESUMABLE
     if (pressed & VPAD_BUTTON_A) {
@@ -6026,9 +6108,6 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
 #endif
     labels[rows.smooth] = "Screen Filter";
     values[rows.smooth] = screen_smooth.load(std::memory_order_relaxed) ? "Smooth" : "Sharp";
-    static const char *const k_keyboards[3] = {"3DS2U", "Wii U", "Off (Game's Text)"};
-    labels[rows.keyboard] = "Keyboard";
-    values[rows.keyboard] = k_keyboards[std::clamp(g_settings.keyboard, 0, 2)];
     labels[rows.network] = "Network Settings";
     labels[rows.backup] = "Back Up Save to SD Card";
     labels[rows.restore] = confirm == rows.restore ? "Confirm Restore Next Start" : "Restore Newest Backup Next Start";
@@ -6058,7 +6137,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     }
     paint(0.64f, 0.73f, 0.93f);
     fill(0, at(56), W, at(58));
-    const char *title = "3Dii U Menu";
+    const char *title = menu_title.load(std::memory_order_relaxed);
     const float title_x = std::floor((W - text_w(title, 30)) / 2);
     text(title, title_x + at(2), at(11) + at(2), 30, 0.04f, 0.07f, 0.16f);
     text(title, title_x, at(11), 30, 1, 1, 1);
@@ -6572,164 +6651,25 @@ static void draw_menu() {
     state_lost = true;
 }
 
-// ---- the software keyboard the game asks for (names, mostly), on the GamePad: touch, or the D-pad and A
-static const char *const k_kb_rows[2][4] = {
-    {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.-"},
-    {"!?()&+_:/%", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM,.-"},
-};
-static constexpr int KB_COLS = 10, KB_ROWS = 5;  // row 4: shift, space, delete, cancel, OK
-static constexpr float KB_X = 107, KB_Y = 150, KB_W = 64, KB_H = 62;
-static constexpr float KB_NUMPAD_OFFSET = 90;
-static std::mutex kb_m;
-static std::atomic<bool> kb_active;
-static bool kb_network;
-// the game's request went to the Wii U's own keyboard (network_keyboard.cpp; the menu's KEYBOARD: WII U), which keeps it until taken
+// The native applet supplies text for the pending 3DS keyboard request.
 static std::atomic<bool> kb_native;
-static int kb_row = 1, kb_col = 0;
-static bool kb_shift;
-static std::string kb_text;
-static swkbd::Request kb_req;
-static constexpr int kb_columns[] = {0, 2, 6, 7, 8, KB_COLS};
-static constexpr int kb_numeric_columns[] = {0, 3, 6, KB_COLS};
 
-// row 4's keys, by column
-static int kb_special(int col) { return col < 2 ? 0 : col < 6 ? 1 : col < 7 ? 2 : col < 8 ? 3 : 4; }
+bool keyboard_open() { return kb_native; }
 
-static int kb_units(const std::string &text) {
-    int units = 0;
-    for (unsigned char c : text)
-        if ((c & 0xc0) != 0x80) units += c >= 0xf0 ? 2 : 1;
-    return units;
-}
-
-static bool kb_confirmable(const swkbd::Request &request, const std::string &text) {
-    switch (request.valid) {
-    case 1: return !text.empty();
-    case 2:
-    case 3: return text.find_first_not_of(' ') != std::string::npos;
-    case 4: return kb_units(text) == request.max_len;
-    default: return true;
-    }
-}
-
-static bool kb_accepts(const swkbd::Request &request, const std::string &text, char c) {
-    if (text.size() >= (kb_network ? network_keyboard::limit() : 63) || (request.max_len > 0 && kb_units(text) >= request.max_len)) return false;
-    if (c >= '0' && c <= '9') {
-        const auto digits = std::count_if(text.begin(), text.end(), [](char d) { return d >= '0' && d <= '9'; });
-        return !request.digits_limited || digits < request.max_digits;
-    }
-    return !request.numpad && !(c == '%' && request.no_percent);
-}
-
-static int kb_press(int row, int col) {
-    if (row < 4) {
-        const char c = k_kb_rows[kb_shift][row][col];
-        if (kb_accepts(kb_req, kb_text, c)) {
-            kb_text += c;
-            if (row > 0) kb_shift = false;
-        }
-        return 0;
-    }
-    switch (kb_special(col)) {
-    case 0: if (!kb_req.numpad) kb_shift = !kb_shift; break;
-    case 1: if (kb_accepts(kb_req, kb_text, ' ')) kb_text += ' '; break;
-    case 2:
-        if (!kb_text.empty()) {
-            size_t end = kb_text.size() - 1;
-            while (end && ((unsigned char)kb_text[end] & 0xc0) == 0x80) --end;
-            kb_text.resize(end);
-        }
-        break;
-    case 3: return kb_req.can_cancel ? -1 : 0;
-    default: return kb_confirmable(kb_req, kb_text) ? 1 : 0;
-    }
-    return 0;
-}
-
-bool keyboard_open() { return kb_active || kb_native; }
-
-void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
-    int choice = 0;
-    std::string result;
-    if (kb_native) {  // the Wii U's keyboard (or the overlay standing in for it, below) has the game's text
-        bool ok = false;
-        if (network_keyboard::take(result, ok)) {
+void keyboard_poll() {
+    if (kb_native) {
+        std::string text;
+        bool accepted;
+        if (network_keyboard::take(text, accepted)) {
             kb_native = false;
-            swkbd::finish(result, ok);
-            return;
+            swkbd::finish(text, accepted);
         }
+        return;
     }
-    bool skip = false;  // KEYBOARD: OFF: the game's own text, at once
-    {
-        std::lock_guard<std::mutex> lock(kb_m);
-        if (!kb_active) {
-            if (network_keyboard::fallback_pending()) {
-                kb_req={};kb_req.hint=network_keyboard::label();kb_req.initial=network_keyboard::initial();
-                kb_req.max_len=network_keyboard::limit();kb_req.password=network_keyboard::secret();kb_req.numpad=network_keyboard::numeric();kb_req.can_cancel=true;
-                kb_text=kb_req.initial;kb_network=true;kb_active=true;kb_row=kb_req.numpad?0:1;kb_col=0;kb_shift=false;
-            } else if (!kb_native && swkbd::pending(&kb_req)) {
-                kb_network=false;
-                const int mode = g_settings.keyboard;
-                if (mode == 2 && kb_confirmable(kb_req, kb_req.initial)) {
-                    result = kb_req.initial;  // (finished below, out of the lock)
-                    skip = true;
-                } else if (mode == 1) {
-                    network_keyboard::request(kb_req.hint, kb_req.initial, kb_req.max_len > 0 ? kb_req.max_len : 63, kb_req.password,
-                                              kb_req.numpad, true);
-                    kb_native = true;
-                } else {
-                    size_t n = std::min<size_t>(kb_req.initial.size(), 63);
-                    while (n && ((unsigned char)kb_req.initial[n] & 0xc0) == 0x80) --n;
-                    kb_text.assign(kb_req.initial, 0, n);
-                    kb_row = kb_req.numpad ? 0 : 1;
-                    kb_col = 0;
-                    kb_shift = !kb_req.numpad;
-                    kb_active = true;
-                }
-            }
-            if (!skip) return;
-            choice = 1;  // confirmed as it came
-        }
-        if (skip) {
-        } else if (touch_began) {
-            const float top = KB_Y + (kb_req.numpad ? KB_NUMPAD_OFFSET : 0);
-            if (x >= KB_X && x < KB_X + KB_COLS * KB_W && y >= top) {
-                const int c = (int)((x - KB_X) / KB_W), r = (int)((y - top) / KB_H);
-                if (kb_req.numpad && r == 1) {
-                    kb_row = 4;
-                    kb_col = kb_columns[2 + std::min(c / 3, 2)];
-                    choice = kb_press(kb_row, kb_col);
-                } else if (r < (kb_req.numpad ? 1 : KB_ROWS)) {
-                    kb_row = r;
-                    kb_col = c;
-                    choice = kb_press(r, c);
-                }
-            }
-        } else {
-            const int dy = !!(pressed & VPAD_BUTTON_DOWN) - !!(pressed & VPAD_BUTTON_UP);
-            const int dx = !!(pressed & VPAD_BUTTON_RIGHT) - !!(pressed & VPAD_BUTTON_LEFT);
-            if (dy) {
-                kb_row = kb_req.numpad ? (kb_row == 0 ? 4 : 0) : (kb_row + KB_ROWS + dy) % KB_ROWS;
-                if (kb_req.numpad && kb_row == 4) kb_col = std::max(kb_col, kb_columns[2]);
-            }
-            if (dx) {
-                if (kb_row != 4) kb_col = (kb_col + KB_COLS + dx) % KB_COLS;
-                else if (kb_req.numpad) kb_col = kb_columns[2 + (kb_special(kb_col) + 1 + dx) % 3];
-                else kb_col = kb_columns[(kb_special(kb_col) + 5 + dx) % 5];
-            }
-            if (pressed & VPAD_BUTTON_A) choice = kb_press(kb_row, kb_col);
-            else if (pressed & VPAD_BUTTON_B) choice = kb_network ? -1 : kb_press(4, 6);    // delete
-            else if (pressed & VPAD_BUTTON_Y) choice = kb_press(4, 0);    // shift
-            else if (pressed & VPAD_BUTTON_X) choice = kb_press(4, 2);    // space
-            else if (pressed & VPAD_BUTTON_PLUS) choice = kb_press(4, 8); // OK
-        }
-        if (choice && !skip) {
-            if (choice > 0) result = std::move(kb_text);
-            else kb_text.clear();
-            kb_active = false;
-        }
-    }
-    if (choice) {if(kb_network){kb_network=false;network_keyboard::fallback_finish(result,choice>0);}else swkbd::finish(result,choice>0);}
+    swkbd::Request request;
+    if (swkbd::pending(&request))
+        kb_native = network_keyboard::request(request.hint, request.initial,
+            request.max_len > 0 ? request.max_len : 63, request.password, request.numpad, &request);
 }
 
 // the TV's or the GamePad's buffer, cleared to the keyboard's blue, for the Wii U's keyboard to draw on
@@ -6740,120 +6680,6 @@ static void native_keyboard_target(bool tv) {
     GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
     GX2SetViewport(0, 0, (float)cb->surface.width, (float)cb->surface.height, 0, 1);
     GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
-}
-
-static bool draw_keyboard() {
-    if (!kb_active) return false;
-    swkbd::Request request;
-    std::string value;
-    int row, col;
-    bool shifted, confirm;
-    {
-        std::lock_guard<std::mutex> lock(kb_m);
-        if (!kb_active) return false;
-        request = kb_req;
-        value = request.password ? std::string(kb_units(kb_text), '*') : kb_text;
-        row = kb_row;
-        col = kb_col;
-        shifted = kb_shift;
-        confirm = kb_confirmable(request, kb_text);
-    }
-    const u32 w = drc_cb->surface.width, h = drc_cb->surface.height;
-    GX2SetColorBuffer(drc_cb, GX2_RENDER_TARGET_0);
-    cur_color = nullptr;
-    begin_blit();
-    GX2SetViewport(0, 0, (float)w, (float)h, 0, 1);
-    GX2SetScissor(0, 0, w, h);
-    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
-    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE,
-                       GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
-
-    GX2SetPixelTexture(&disk_tex, 0);
-    GX2SetPixelSampler(&blit_sampler, 0);
-    const float right = KB_X + KB_COLS * KB_W;
-    const float offset = request.numpad ? KB_NUMPAD_OFFSET : 0;
-    const float bottom = request.numpad ? 289 + offset : 476;
-    const auto paint = [&](float r, float g, float b) { set_blit_colors(r, g, b, 0, 0, 0); };
-    const auto fill = [&](float x0, float y0, float x1, float y1) {
-        draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f);
-    };
-    for (int band = 0; band < 16; ++band) {
-        const float f = band / 15.0f;
-        paint(0.45f - 0.18f * f, 0.59f - 0.20f * f, 0.86f - 0.16f * f);
-        fill(0, 30.0f * band, (float)w, 30.0f * (band + 1));
-    }
-    paint(0.47f, 0.58f, 0.84f);
-    draw_round_rect(w, h, KB_X - 16, 20 + offset, right + 16, bottom, 16);
-    paint(0.11f, 0.17f, 0.35f);
-    draw_round_rect(w, h, KB_X - 13, 23 + offset, right + 13, bottom - 3, 13);
-    paint(0.96f, 0.97f, 1.0f);
-    draw_round_rect(w, h, KB_X + 6, 64 + offset, right - 6, 134 + offset, 10);
-
-    const auto key = [&](float x0, float y0, float x1, bool selected, bool enabled) {
-        if (selected) {
-            paint(0.18f, 0.76f, 1.0f);
-            draw_round_rect(w, h, x0 + 2, y0 + 3, x1 - 2, y0 + KB_H - 3, 9);
-        }
-        if (enabled) paint(0.93f, 0.94f, 0.97f);
-        else paint(0.26f, 0.32f, 0.48f);
-        fill(x0 + 6, y0 + 7, x1 - 6, y0 + KB_H - 7);
-    };
-    const int rows = request.numpad ? 1 : 4;
-    for (int r = 0; r < rows; ++r)
-        for (int c = 0; c < KB_COLS; ++c)
-            key(KB_X + c * KB_W, KB_Y + offset + r * KB_H, KB_X + (c + 1) * KB_W, r == row && c == col, true);
-    const float y4 = KB_Y + offset + (request.numpad ? 1 : 4) * KB_H;
-    const auto action_x = [&](int i) { return KB_X + (request.numpad ? kb_numeric_columns[i - 2] : kb_columns[i]) * KB_W; };
-    const int first_action = request.numpad ? 2 : 0;
-    const bool enabled[5] = {!request.numpad, !request.numpad, !value.empty(), request.can_cancel, confirm};
-    for (int i = first_action; i < 5; ++i)
-        key(action_x(i), y4, action_x(i + 1), row == 4 && kb_special(col) == i, enabled[i]);
-
-    const bool font = ui_font::load();
-    GX2SetPixelTexture(font ? &ui_font::texture() : &font_tex, 0);
-    GX2SetPixelSampler(font ? &blit_sampler : &lut_sampler, 0);
-    const auto pixel_scale = [](float size) { return std::max(1.0f, std::floor(size / 8)); };
-    const auto width = [&](const char *s, float size) { return font ? ui_font::width(s, size) : strlen(s) * 6 * pixel_scale(size); };
-    const auto text = [&](const char *s, float x, float y, float size) {
-        if (!font) {
-            draw_text(w, h, s, x, y + (size - 7 * pixel_scale(size)) / 2, pixel_scale(size));
-            return;
-        }
-        ui_font::Quad glyphs[64];
-        const int count = ui_font::quads(s, size, x, y, glyphs, 64);
-        for (int i = 0; i < count; ++i) {
-            const auto &q = glyphs[i];
-            draw_rect(w, h, q.x0, q.y0, q.x1, q.y1, q.u0, q.v0, q.u1, q.v1);
-        }
-    };
-    paint(1, 1, 1);
-    GX2SetScissor((u32)(KB_X + 10), (u32)(30 + offset), (u32)(right - KB_X - 20), 30);
-    const char *hint = request.hint.empty() ? (request.numpad ? "Enter a number" : "Enter text") : request.hint.c_str();
-    text(hint, KB_X + 10, 35 + offset, 23);
-    GX2SetScissor((u32)(KB_X + 18), (u32)(69 + offset), (u32)(right - KB_X - 36), 60);
-    paint(0.08f, 0.12f, 0.25f);
-    text(value.c_str(), std::min(KB_X + 18, right - 22 - width(value.c_str(), 32)), 83 + offset, 32);
-    GX2SetScissor(0, 0, w, h);
-    for (int r = 0; r < rows; ++r)
-        for (int c = 0; c < KB_COLS; ++c) {
-            const char label[2] = {k_kb_rows[shifted][r][c], 0};
-            text(label, KB_X + (c + 0.5f) * KB_W - width(label, 29) / 2, KB_Y + offset + r * KB_H + 16, 29);
-        }
-    const char *actions[5] = {shifted ? "ABC" : "abc", "Space", "Delete", request.cancel.empty() ? "Cancel" : request.cancel.c_str(),
-                              request.ok.empty() ? "OK" : request.ok.c_str()};
-    for (int i = first_action; i < 5; ++i) {
-        const float x0 = action_x(i), x1 = action_x(i + 1);
-        const float size = !request.numpad && (i == 2 || i == 3) ? 16.0f : 21.0f;
-        const float label_width = width(actions[i], size);
-        if (enabled[i]) paint(0.08f, 0.12f, 0.25f);
-        else paint(0.78f, 0.83f, 0.94f);
-        GX2SetScissor((u32)(x0 + 7), (u32)y4, (u32)(x1 - x0 - 14), (u32)KB_H);
-        text(actions[i], std::max(x0 + 7, (x0 + x1 - label_width) / 2), y4 + (KB_H - size) / 2, size);
-    }
-    GX2SetScissor(0, 0, w, h);
-    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, drc_cb->surface.image, drc_cb->surface.imageSize);
-    state_lost = true;
-    return true;
 }
 
 // ---- the Mii selector the game asks for (mii_select.h), on the GamePad
@@ -7318,7 +7144,7 @@ void gfx_pump(bool quiet) {
     }
     if (!vblank_pending) {
         // the menu, the keyboard and the Mii list are drawn at a VBlank's look only, so while one is up nothing is shown in between
-        if (!menu_is_open && !kb_active && !kb_native && !mii_selector_open() && present_rule.between(quiet)) {
+        if (!menu_is_open && !kb_native && !mii_selector_open() && present_rule.between(quiet)) {
             screen_fresh = false;
             present();
         }
@@ -7344,7 +7170,7 @@ void gfx_pump(bool quiet) {
     if (menu_is_open) {
         draw_menu();
         if(network_menu::active() && network_keyboard::active()) {
-            if(!network_keyboard::draw()) draw_keyboard();
+            network_keyboard::draw(native_keyboard_target);
             restore_context();
         }
         screen_fresh = true;
@@ -7352,7 +7178,7 @@ void gfx_pump(bool quiet) {
         restore_context();  // the Wii U's keyboard for the game's text, on both screens
         tv_layout_shown = -1;  // the game's next picture clears the TV first
         screen_fresh = true;
-    } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
+    } else if (draw_mii_selector(mii_layout)) {
         screen_fresh = true;
     }
 #ifdef RECOMP_RESUMABLE
@@ -7368,7 +7194,7 @@ void gfx_pump(bool quiet) {
         if (swaps != swaps_seen[s]) swapped |= 1u << s;
         swaps_seen[s] = swaps;
     }
-    if (present_rule.vblank(screen_fresh, swapped, menu_is_open || kb_active || mii_selector_open())) {
+    if (present_rule.vblank(screen_fresh, swapped, menu_is_open || kb_native || mii_selector_open())) {
         screen_fresh = false;
         present();
         if (mii_layout) mii_selector_scanout(mii_layout);
@@ -7517,6 +7343,7 @@ float gfx_report() {
 static void write_report() {
     static OSTime last_t;
     static u64 last_flips, last_draws, last_cpu_draws;
+    static u64 last_ps_misses, last_vs_misses, last_gsx_misses;
     static u32 last_busy;
     static u32 last_lcd_swaps[2];
     const OSTime now = OSGetSystemTime();
@@ -7530,6 +7357,17 @@ static void write_report() {
     if (st_shipped_vs_reuses || st_shipped_ps_reuses)
         LOG("[prof] duplicate shipped shader loads avoided: %u vertex, %u pixel\n", st_shipped_vs_reuses, st_shipped_ps_reuses);
     st_shipped_vs_reuses = st_shipped_ps_reuses = 0;
+    if (cpu_timing_enabled())
+        LOG("[shader-miss] new keys this interval: vertex %llu, pixel %llu, vertex+geometry %llu\n",
+            (unsigned long long)(st_vs_misses - last_vs_misses),
+            (unsigned long long)(st_ps_misses - last_ps_misses),
+            (unsigned long long)(st_gsx_misses - last_gsx_misses));
+    last_vs_misses = st_vs_misses;
+    last_ps_misses = st_ps_misses;
+    last_gsx_misses = st_gsx_misses;
+    shipped_vs_load.report("shipped vertex");
+    shipped_ps_load.report("shipped pixel");
+    fallback_ps_load.report("lazy fallback pixel");
     const float draws = std::max<float>((float)(st_draws - last_draws), 1.0f);
     auto us = [&](int k) { return (float)OSTicksToMicroseconds((u64)prof[k]) / draws; };
     const float flips = std::max<float>((float)(st_flips - last_flips), 1.0f);
@@ -7659,7 +7497,7 @@ void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty) {
     (void)tx;
     (void)ty;
     static bool held_back;
-    if (menu_is_open || kb_active || kb_native || mii_selector_open()) held_back = true;
+    if (menu_is_open || kb_native || mii_selector_open()) held_back = true;
     else if (!buttons && !touch) held_back = false;
     if (held_back) {
         buttons = 0;

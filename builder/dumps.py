@@ -13,12 +13,16 @@ import os
 import shutil
 import struct
 import tempfile
+from pathlib import Path
 
 import decrypt
 
 MU = 0x200
 CODE_ROOM = 0x08000000 - 0x00100000  # mem::HEAP_BASE - mem::CODE_BASE (runtime/rt.h)
 DEVICE_NAMES = {'con', 'prn', 'aux', 'nul', 'conin$', 'conout$'} | {f'{p}{n}' for p in ('com', 'lpt') for n in range(1, 10)}
+HOME_MENU_ID = 0x0004003000008F02
+HOME_MENU_WIIU_ID = 0x000500003D008F02
+BUILDABLE_KINDS = ('game', 'demo', 'home')
 KINDS = {0x00040000: 'game', 0x00040002: 'demo', 0x0004000E: 'update', 0x0004008C: 'dlc'}
 OWNED, DOWNLOADED = 2, 1  # a DLC content's ownership bits, as am:app reports them
 SIG_SIZES = {0x10000: 0x240, 0x10001: 0x140, 0x10002: 0x80, 0x10003: 0x240, 0x10004: 0x140, 0x10005: 0x80}  # signature type -> bytes, type included
@@ -163,7 +167,7 @@ class Dump:
             self.title_id = struct.unpack_from('<Q', head, 0x118)[0]
         else:
             raise DumpError('Not a 3DS dump this can read (.3ds, .cci, .cxi, .app or .cia).')
-        self.kind = KINDS.get(self.title_id >> 32, 'other')
+        self.kind = 'home' if self.title_id == HOME_MENU_ID else KINDS.get(self.title_id >> 32, 'other')
         self.name, self.publisher, self.product, self.icon = None, None, None, None
 
     @property
@@ -361,6 +365,19 @@ def copy_optional_romfs(dump, index, label, out_dir, filename):
     return copy_romfs(p, p.pread(0, MU), output)
 
 
+def ncch_logo(p, header):
+    """Read the optional launch logo stored outside the ExeFS."""
+    offset, size = (u32(header, at) * MU for at in (0x198, 0x19C))
+    if not size:
+        return None
+    if offset < MU or offset + size > min(p.size, u32(header, 0x104) * MU):
+        raise DumpError('The launch logo lies outside its NCCH.')
+    logo = p.pread(offset, size)
+    if len(logo) != size or hashlib.sha256(logo).digest() != header[0x130:0x150]:
+        raise DumpError('The NCCH launch logo fails its hash.')
+    return logo
+
+
 def extract_program(dump, out_dir, progress=None, romfs_name='romfs.bin', *, preserve_program=None):
     """A game's or an update's program, from a plain dump, into out_dir. Returns the info written to info.json."""
     p = dump.program()
@@ -375,7 +392,10 @@ def extract_program(dump, out_dir, progress=None, romfs_name='romfs.bin', *, pre
     text, rodata, data = (struct.unpack_from('<III', ex, o) for o in (0x10, 0x20, 0x30))
     if len(code) < (text[1] + rodata[1]) * 0x1000 + data[2]:
         raise DumpError('The code is shorter than its own layout says.')
+    logo = ncch_logo(p, nh) if not any(name.lstrip('.').lower() == 'logo' for name in files) else None
     os.makedirs(os.path.join(out_dir, 'exefs'), exist_ok=True)
+    if logo is not None:
+        Path(out_dir, 'exefs', 'logo.bin').write_bytes(logo)
     for name, d in files.items():
         if name != '.code':
             with open(os.path.join(out_dir, 'exefs', name.lstrip('.') + '.bin'), 'wb') as o:
@@ -520,6 +540,39 @@ def nand_titles(folder):
         if any(os.path.isdir(os.path.join(p, k)) for k in kinds):
             return p
     return None
+
+
+def installed_programs(folder, *, unreadable_home=None):
+    """Find executable NCCHs in an extracted NAND or emulator SD title tree."""
+    root = Path(folder)
+    title_roots = (root, root / 'title', root / NAND_ID / 'title',
+                   root / 'nand' / NAND_ID / 'title', root / 'sdmc' / 'title')
+    for nand in (root, root / 'nand'):
+        title_roots += tuple(path for path in nand.glob('*/title')
+                             if len(path.parent.name) == 32 and all(c in '0123456789abcdefABCDEF' for c in path.parent.name))
+    for sd in (root, root / 'sdmc'):
+        title_roots += tuple((sd / 'Nintendo 3DS').glob('*/*/title'))
+    for titles in dict.fromkeys(title_roots):
+        for category, low in (('00040000', '*'), ('00040002', '*'), ('00040030', f'{HOME_MENU_ID & 0xffffffff:08x}')):
+            for content in sorted((titles / category).glob(low + '/content')):
+                try:
+                    expected = int(category + content.parent.name, 16)
+                except ValueError:
+                    continue
+                for app in sorted((*content.glob('*.app'), *content.glob('*.cxi'))):
+                    try:
+                        with app.open('rb') as source:
+                            header = source.read(MU)
+                        if (len(header) == MU and header[0x100:0x104] == b'NCCH' and
+                                struct.unpack_from('<Q', header, 0x118)[0] == expected and u32(header, 0x180)):
+                            yield str(app)
+                            break
+                    except OSError:
+                        continue
+                else:
+                    if expected == HOME_MENU_ID and unreadable_home is not None:
+                        unreadable_home.append(str(content))
+
 
 
 def is_romfs(path):

@@ -80,3 +80,28 @@ with tempfile.TemporaryDirectory() as tmp:
     elsewhere = put(tmp,'engine/private/0004009b00010402.romfs',public.read_bytes())
     assert uf.bundled(tmp) == [os.path.normpath(elsewhere)]
 print('user files: ok')
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    import dumps
+
+    def ncch_header(title_id, executable=True):
+        header = bytearray(dumps.MU)
+        header[0x100:0x104] = b'NCCH'
+        struct.pack_into('<Q', header, 0x118, title_id)
+        struct.pack_into('<I', header, 0x180, 0x400 if executable else 0)
+        return header
+
+    nand = f'nand/{dumps.NAND_ID}/title'
+    sd = f'sdmc/Nintendo 3DS/{dumps.NAND_ID}/{dumps.NAND_ID}/title'
+    home_dir = f'{nand}/00040030/00008f02/content'
+    game_dir = f'{sd}/00040000/00054500/content'
+    put(tmp, f'{game_dir}/00000000.app', ncch_header(0x0004000000054500, executable=False))
+    game = put(tmp, f'{game_dir}/00000001.app', ncch_header(0x0004000000054500))
+    put(tmp, f'{home_dir}/00000000.app', b'not an NCCH')
+    unreadable = []
+    assert list(dumps.installed_programs(tmp, unreadable_home=unreadable)) == [game]
+    assert unreadable == [os.path.join(tmp, home_dir)]
+    home = put(tmp, f'{home_dir}/home.cxi', ncch_header(dumps.HOME_MENU_ID))
+    assert set(dumps.installed_programs(tmp)) == {home, game}
+    assert pipeline.profile_for(dumps.Dump(home))['title_id'] == f'{dumps.HOME_MENU_WIIU_ID:016X}'

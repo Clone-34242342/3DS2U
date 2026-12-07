@@ -188,7 +188,8 @@ static void scan(const std::vector<u8>& v, const std::vector<u8>& idx = index_fi
     gfd_ps.clear();
     auto complete = v;
     block(complete, 1, {});  // Synthetic fixtures include the END block required by the production loader.
-    gfd_scan(complete.data(), (u32)complete.size(), idx.data(), (u32)idx.size());
+    if (const char *error = gfd_scan(complete.data(), (u32)complete.size(), idx.data(), (u32)idx.size()))
+        throw std::runtime_error(error);
 }
 static std::vector<u8> current_file;
 static std::vector<u8> read_file(const std::string&) {

@@ -38,6 +38,21 @@ struct GspState {
     int busy = 0;
 };
 GspState gsp;
+#ifdef __WIIU__
+// Entries cover a suffix of the GX queue. Checkpoint-restored commands
+// have no timestamp and are skipped until the newly submitted suffix.
+std::deque<OSTime> gx_submitted_at;
+#endif
+
+void enqueue_gx(const std::array<u32, 8> &command, u64 submitted = 0) {
+    gsp.queue.push_back(command);
+#ifdef __WIIU__
+    if (submitted || !gx_submitted_at.empty()) gx_submitted_at.push_back(submitted);
+#else
+    (void)submitted;
+#endif
+    gsp.busy++;
+}
 std::mutex fb_mutex;
 }  // namespace
 
@@ -129,8 +144,7 @@ void gsp_cpu_wrote(u32 vaddr, u32 size) {
     if (!paddr || !size) return;
     std::array<u32, 8> c{CPU_WRITE, paddr, size};
     std::lock_guard<std::mutex> lk(gsp.qm);
-    gsp.queue.push_back(c);
-    gsp.busy++;
+    enqueue_gx(c);
 }
 
 // Queued so the GPU thread sees it in order with the GX commands. A real GPU doesn't see what's still in the CPU's cache, and the renderer only
@@ -140,8 +154,7 @@ void gsp_cache_op(u32 vaddr, u32 size, bool cpu_will_read) {
     if (!size) return;
     std::array<u32, 8> c{cpu_will_read ? CPU_INVALIDATE : CPU_FLUSH, vaddr, size};
     std::lock_guard<std::mutex> lk(gsp.qm);
-    gsp.queue.push_back(c);
-    gsp.busy++;
+    enqueue_gx(c);
 }
 
 FramebufferInfo gsp_framebuffer(int screen) {
@@ -207,7 +220,7 @@ static OSTime last_submission, last_pickup, max_submission_gap, max_list_work;
 
 void gsp_report_frame_gap() {
     const OSTime now = OSGetSystemTime();
-    OSTime submitted, picked, submission_gap;
+    OSTime submitted, picked, submission_gap, list_work;
     size_t queued;
     {
         std::lock_guard<std::mutex> lock(gsp.qm);
@@ -216,6 +229,8 @@ void gsp_report_frame_gap() {
         submission_gap = max_submission_gap;
         max_submission_gap = 0;
         queued = gsp.queue.size();
+        list_work = max_list_work;
+        max_list_work = 0;
     }
     const auto age = [now](OSTime at) {
         return at && at <= now ? (unsigned long long)OSTicksToMicroseconds(now - at) : 0ULL;
@@ -223,8 +238,7 @@ void gsp_report_frame_gap() {
     LOG("[pace-gx] queued=%zu submit-age-us=%llu pickup-age-us=%llu max-submit-gap-us=%llu max-list-work-us=%llu\n",
         queued, age(submitted), age(picked),
         (unsigned long long)OSTicksToMicroseconds(submission_gap),
-        (unsigned long long)OSTicksToMicroseconds(max_list_work));
-    max_list_work = 0;
+        (unsigned long long)OSTicksToMicroseconds(list_work));
 }
 #endif
 
@@ -278,15 +292,23 @@ volatile bool gx_hold;
 void gsp_process_gx() {
     for (;;) {
         std::array<u32, 8> c;
+#ifdef __WIIU__
+        OSTime submitted = 0, picked = 0;
+#endif
         {
             std::lock_guard<std::mutex> lk(gsp.qm);
             // a busy game keeps this queue from ever emptying, and the system won't wait long for the GPU thread to let go of GX2
             if (gsp.queue.empty() || gx_hold) return;
             c = gsp.queue.front();
-            gsp.queue.pop_front();
 #ifdef __WIIU__
-            if ((c[0] & 0xff) == 1 && wiiu::av_timing_enabled()) last_pickup = OSGetSystemTime();
+            if (!gx_submitted_at.empty() && gx_submitted_at.size() == gsp.queue.size()) {
+                submitted = gx_submitted_at.front();
+                gx_submitted_at.pop_front();
+            }
+            if ((c[0] & 0xff) == 1 && wiiu::av_timing_enabled())
+                last_pickup = picked = OSGetSystemTime();
 #endif
+            gsp.queue.pop_front();
         }
         std::vector<Irq> irqs;
         if (dump_state == 1) dump_begin();
@@ -312,8 +334,19 @@ void gsp_process_gx() {
             gpu::process_command_list(va2pa(c[1]), c[2]);
 #ifdef __WIIU__
             gpu::gx2_finish_list();
-            if (wiiu::av_timing_enabled() && last_pickup)
-                max_list_work = std::max(max_list_work, OSGetSystemTime() - last_pickup);
+            if (picked) {
+                const OSTime finished = OSGetSystemTime();
+                {
+                    std::lock_guard<std::mutex> lk(gsp.qm);
+                    max_list_work = std::max(max_list_work, finished - picked);
+                }
+                if (submitted && finished - submitted >= OSMillisecondsToTicks(8)) {
+                    LOG("[frame-trace] gx-list start=%llu end=%llu pickup=%llu bytes=%u\n",
+                        (unsigned long long)OSTicksToMicroseconds(submitted),
+                        (unsigned long long)OSTicksToMicroseconds(finished),
+                        (unsigned long long)OSTicksToMicroseconds(picked), c[2]);
+                }
+            }
 #endif
             gx_stats.cmdlists++;
             if (kMeasure) gx_stats.gpu_ns += real_ns() - t0;
@@ -550,18 +583,37 @@ struct GspGpu : Service {
             index = (index + 1) % 0xF;
             w32(cb, (hdr & 0xFFFF0000) | (n << 8) | index);
             if ((c[0] & 0xFF) >= CPU_WRITE) continue;  // Internal notifications do not come from guest command memory.
+            u64 submitted = 0;
+#ifdef __WIIU__
+            OSTime gap_start = 0, gap_end = 0;
+            size_t queued_before = 0;
+#endif
             {
                 std::lock_guard<std::mutex> lk(gsp.qm);
 #ifdef __WIIU__
                 if ((c[0] & 0xff) == 1 && wiiu::av_timing_enabled()) {
                     const OSTime now = OSGetSystemTime();
-                    if (last_submission) max_submission_gap = std::max(max_submission_gap, now - last_submission);
+                    if (last_submission) {
+                        const auto gap = now - last_submission;
+                        max_submission_gap = std::max(max_submission_gap, gap);
+                        if (gap >= OSMillisecondsToTicks(20)) {
+                            gap_start = last_submission;
+                            gap_end = now;
+                            queued_before = gsp.queue.size();
+                        }
+                    }
                     last_submission = now;
+                    submitted = now;
                 }
 #endif
-                gsp.queue.push_back(c);
-                gsp.busy++;
+                enqueue_gx(c, submitted);
             }
+#ifdef __WIIU__
+            if (gap_start)
+                LOG("[frame-trace] submit-gap start=%llu end=%llu queued=%zu\n",
+                    (unsigned long long)OSTicksToMicroseconds(gap_start),
+                    (unsigned long long)OSTicksToMicroseconds(gap_end), queued_before);
+#endif
             if (g_verbose >= 2) LOG("[gsp] GX %08x %08x %08x %08x\n", c[0], c[1], c[2], c[3]);
         }
         frontend_wake();
@@ -581,6 +633,12 @@ void checkpoint_gsp(checkpoint::Image &im) {
     im.memory(gsp.registered, sizeof gsp.registered);
     im.memory(gsp.fb, sizeof gsp.fb); im.memory(gsp.lcd, sizeof gsp.lcd);
     im.take(gsp.queue); im.take(gsp.busy);
+#ifdef __WIIU__
+    im.restore.push_back([] {
+        gx_submitted_at.clear();
+        last_submission = last_pickup = max_submission_gap = max_list_work = 0;
+    });
+#endif
     im.memory(swap_count, sizeof swap_count); im.memory(swap_requests, sizeof swap_requests);
     im.take(vblank_count); im.take(swapped);
     if (!im.archive) capture_object(im, gsp.shm);

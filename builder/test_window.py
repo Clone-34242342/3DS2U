@@ -121,8 +121,10 @@ try:
         settle(f'page {page}')
         assert named_pills(f'page {page}'), page
     game_page = next(p for p in items(QQuickWindow.contentItem(win)) if p.property('tab') is not None)
+    assert not game_page.property("optionsOpen"), "build options should start collapsed"
+    game_page.setProperty("optionsOpen", True)
     win.setProperty('page', 'game')
-    for tab in ('extras', 'saves', 'look', 'dest', 'adv'):
+    for tab in ('extras', 'saves', 'look', 'output', 'adv'):
         game_page.setProperty('tab', tab)
         settle(f'game tab {tab}')
         assert named_pills(f'game tab {tab}')
@@ -187,7 +189,7 @@ try:
     finally:
         gui.otp_ok, state.game = real_otp_ok, None
     assert state.dialog['title'] == 'Where should it go?', state.dialog
-    assert win.property('page') == 'game' and game_page.property('tab') == 'dest', (win.property('page'), game_page.property('tab'))
+    assert win.property('page') == 'game' and game_page.property('destinationOpen'), 'missing destination should open the inline picker'
     assert not win.findChild(QObject, 'pages').property('enabled'), 'Tab reaches the pages behind the message'
     state.answer(True)
     settle('the message closed')

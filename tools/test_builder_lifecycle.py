@@ -156,6 +156,7 @@ def fake_build(root, product='CTR-P-TEST', name='Synthetic Game', args=(), code=
 import os, threading
 from types import SimpleNamespace
 BIN = os.path.dirname(__file__) + os.sep
+EXE = '.exe'
 MEASURE = {measure!r}
 MEASURE_CONSOLE = False
 CRO_BASE = '08000000'
@@ -560,13 +561,18 @@ class BuilderLifecycle(unittest.TestCase):
             Path(path, 'stamp.txt').write_text('synthetic')
             return 0
 
+        def make_test_icon(path):
+            Path(path).write_bytes(b'synthetic icon')
+
         package = ModuleType('PyInstaller')
         package.__main__ = SimpleNamespace(run=lambda args: None)
         with mock.patch.dict(sys.modules, {'PyInstaller': package, 'PyInstaller.__main__': package.__main__,
                                            'gui': SimpleNamespace(VERSION=version)}), \
              mock.patch.multiple(make_app, HERE=str(here), ROOT=str(self.root), OUT=str(out), WORK=str(self.root / 'work'),
-                                 bundle_engine=install_engine, make_icon=mock.Mock(), version_resource=mock.Mock(), prune=lambda _: 0), \
-             mock.patch.dict(os.environ, THREEDII_AROMA_MODULE=str(module), THREEDII_AROMA_SOURCE=str(loader)), \
+                                 bundle_engine=install_engine, make_icon=make_test_icon, version_resource=mock.Mock(),
+                                 compile_window=mock.Mock(return_value='skipped in fixture'), prune=lambda _: 0), \
+             mock.patch.dict(os.environ, THREEDII_AROMA_MODULE=str(module), THREEDII_AROMA_SOURCE=str(loader),
+                             WINDIR=os.environ.get('WINDIR', str(self.root))), \
              mock.patch.object(sys, 'argv', ['make_app.py']):
             with mock.patch.object(make_app.shutil, 'make_archive', side_effect=OSError('no space')):
                 with self.assertRaisesRegex(OSError, 'no space'):

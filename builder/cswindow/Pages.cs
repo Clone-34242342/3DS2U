@@ -96,6 +96,7 @@ namespace BuilderWindow
             search.Height = 44;
             var actions = Section(() => Line(
                 P(tr("Scan a folder"), "secondary", () => app.Call("scanFolder"), !IsBusy(), false),
+                P(tr("Scan emulator games"), "secondary", () => app.Call("scanEmulatorGames"), !IsBusy(), false),
                 P("+ " + tr("Add game"), "primary", () => app.CallThen("chooseGame", r => { if (app.B("hasGame")) Go("game"); }), !IsBusy(), false),
                 P("▦", "chip", () => app.Call("setLibraryList", false), true, false, !app.B("libraryList")),
                 P("☰", "chip", () => app.Call("setLibraryList", true), true, false, app.B("libraryList"))), With(Busy, "libraryList"));
@@ -611,15 +612,18 @@ namespace BuilderWindow
         void DestTab(StackPanel p)
         {
             var fmt = app.S("outputFormat");
-            var keys = new[] { "wup", "wup-update", "homebrew" };
-            Ui.Row(p, tr("Output format"), null, null, false, Ui.Combo(new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew") }, Array.IndexOf(keys, fmt), i => app.Call("setOutputFormat", keys[i])));
+            var keys = new[] { "wup", "wup-update", "homebrew", "launcher-module", "launcher-shaders", "launcher-both" };
+            var labels = new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew"), tr("SD update · Binary"),
+                                 tr("SD update · Shaders"), tr("SD update · Both") };
+            Ui.Row(p, tr("Output format"), null, null, false, Ui.Combo(labels, Array.IndexOf(keys, fmt), i => app.Call("setOutputFormat", keys[i])));
+            if (fmt == "wup-update" || fmt.StartsWith("launcher-", StringComparison.Ordinal))
+                Ui.Row(p, tr("Installed base manifest"), app.S("wupBaseText"), null, true, P(tr("Choose"), "secondary", () => app.Call("chooseWupBase")));
             if (fmt == "wup-update")
             {
-                Ui.Row(p, tr("Installed base manifest"), app.S("wupBaseText"), null, true, P(tr("Choose"), "secondary", () => app.Call("chooseWupBase")));
                 Ui.Row(p, tr("WUP update contents"), null, null, true,
                     Ui.Combo(new[] { tr("Binary only"), tr("Binary + shaders") }, app.S("wupUpdateParts") == "binary" ? 0 : 1, i => app.Call("setWupUpdateParts", i == 0 ? "binary" : "both")));
             }
-            if (fmt != "homebrew")
+            if (fmt == "wup" || fmt == "wup-update")
             {
                 bool upd = fmt == "wup-update";
                 var box = Ui.Field(((int)app.D(upd ? "wupUpdateVersion" : "wupBaseVersion")).ToString(), tr(upd ? "Update version" : "Base version"), 110);
@@ -634,7 +638,7 @@ namespace BuilderWindow
                 box.KeyDown += (s, e) => { if (e.Key == Key.Enter) commit(); };
                 Ui.Row(p, upd ? tr("Update version") : tr("Base version"), null, null, true, box);
             }
-            else
+            else if (fmt == "homebrew")
             {
                 var hk = new[] { "full", "binary", "shaders", "both" };
                 Ui.Row(p, tr("Homebrew contents"), null, null, true,

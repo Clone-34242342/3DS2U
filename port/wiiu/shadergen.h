@@ -20,7 +20,7 @@ std::string gen_vs_glsl(const ShaderProgram *p, u32 entry, u32 b, const u8 (*iu)
 // a vertex shader and the geometry shader after it, a corner a vertex (shadergen.cpp says how); *tris: the triangles a run makes, from a game
 // vertex, or from a primitive's vertices in fixed-primitive mode (gs_in with kGsxPrim)
 std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8 (*viu)[4], const ShaderProgram *gs, u32 gs_entry, u32 gb,
-                         const u8 (*giu)[4], u32 vs_outmask, u32 gs_in, u64 gs_perm, const s8 *slot_src, bool turns, u32 *inputs, u32 *tris);
+                         const u8 (*giu)[4], u32 vs_outmask, u32 gs_in, u64 gs_perm, const s8 *slot_src, bool turns, u32 *inputs, u32 *tris, const char **rejection = nullptr);
 std::string gen_passthrough_vs();
 std::string gen_blit_vs();
 std::string gen_blit_fs();

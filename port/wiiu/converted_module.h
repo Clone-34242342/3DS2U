@@ -5,6 +5,8 @@
 #include "cpu.h"
 
 #define CONVERTER_MODULE_ABI 1u
+#define CONVERTER_MENU_3DS2U 1u
+#define CONVERTER_MENU_CHATGPT 2u
 
 struct ConverterHost {
     u32 size, abi;
@@ -31,6 +33,8 @@ struct ConverterModule {
     u32 class_count;
     const struct gs_native *geometry;
     u32 geometry_count;
+    // Explicit alignment puts this field beyond the ABI 1 descriptor’s tail padding.
+    u32 menu_brand __attribute__((aligned(8)));
 };
 
 typedef const struct ConverterModule *(*ConverterBind)(const struct ConverterHost *);

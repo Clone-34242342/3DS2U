@@ -60,7 +60,7 @@ class OutputTests(unittest.TestCase):
         inputs = {'program_id': '0004000000033500', 'game_version': 0, 'update': None, 'dlc': None}
         with self.assertRaises(FileNotFoundError):
             pipeline.export_launcher_shaders(self.root, shaders, game, inputs)
-        inbox = self.root / '3ds-converter' / 'inbox'
+        inbox = self.root / '3DS2U' / 'inbox'
         self.assertEqual(list(inbox.iterdir()), [])
 
         (shaders / 'fallback-shaders.bin').write_bytes(b'GX2 fallback')
@@ -68,7 +68,10 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(list(inbox.iterdir()), [package])
         manifest = json.loads((package / 'manifest.json').read_text())
         self.assertEqual(manifest['kind'], 'shaders')
-        self.assertEqual(manifest['storage'], 'sd')
+        self.assertEqual(manifest['storage'], 'nand')
+        self.assertEqual(json.loads((package / 'config.json').read_text()), {
+            'format': 1, 'shader_storage': 'nand', 'written_at': manifest['built_at'],
+        })
         self.assertEqual(manifest['inputs'], inputs)
         self.assertEqual(set(manifest['files']), {'shaders.gsh', 'shaders.idx', 'fallback-shaders.bin'})
         for name, record in manifest['files'].items():
@@ -100,6 +103,38 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(json.loads(active.read_text()), {'current': first, 'previous': second})
 
 
+
+    def test_combined_sd_update_leaves_inbox_empty_when_module_mismatches(self):
+        title = self.root / 'base'
+        game = title / 'content'
+        game.mkdir(parents=True)
+        (title / 'code').mkdir()
+        (title / 'code' / 'app.xml').write_text('<app><title_version>0000</title_version></app>')
+        for name in ('code.bin', 'exheader.bin', 'romfs.bin', 'converter-factory.rpl'):
+            (game / name).write_bytes(name.encode())
+        inputs = {'program_id': '0004000000054500'}
+        native_title = 0x000500001D054500
+        path = self.root / 'game.base.json'
+        base = pipeline.wup_update.remember_base(path, title, native_title, inputs=inputs)
+        self.assertEqual(pipeline.wup_update.read_manifest(path, native_title), base)
+        shaders = self.root / 'shaders'
+        shaders.mkdir()
+        for name in pipeline.launcher_shaders.FILES:
+            (shaders / name).write_bytes(name.encode())
+        module = self.root / 'module.rpl'
+        module.write_bytes(bytes.fromhex('7f454c46010201cafe') + bytes(7) + bytes.fromhex('fe010014'))
+
+        (game / 'code.bin').write_bytes(b'wrong binary')
+        with self.assertRaisesRegex(ValueError, 'differs from the installed base'):
+            pipeline.export_launcher_update(self.root, game, inputs, 'save', module=module, shaders=shaders, base=base)
+        inbox = self.root / '3DS2U' / 'inbox'
+        self.assertEqual(list(inbox.iterdir()), [])
+
+        (game / 'code.bin').write_bytes(b'code.bin')
+        exported = pipeline.export_launcher_update(self.root, game, inputs, 'save', module=module, shaders=shaders, base=base)
+        manifests = [json.loads((package / 'manifest.json').read_text()) for package in exported]
+        self.assertEqual({m['kind'] for m in manifests}, {'module', 'shaders'})
+        self.assertEqual({p for p in inbox.iterdir()}, set(exported))
 
     def test_preserved_programs_and_effective_content_have_distinct_hashes(self):
         from types import SimpleNamespace
@@ -253,6 +288,7 @@ pipeline.copy_to(sys.argv[1], sys.argv[2])
 import os, threading
 from types import SimpleNamespace
 BIN = os.path.dirname(__file__) + os.sep
+EXE = '.exe'
 MEASURE = MEASURE_CONSOLE = False
 CRO_BASE = '08000000'
 context = threading.local()
@@ -328,6 +364,7 @@ def build_shaders(*args): pass
         fake_builder.write_text('''
 import os, threading
 BIN = os.path.dirname(__file__) + os.sep
+EXE = '.exe'
 MEASURE = MEASURE_CONSOLE = False
 CRO_BASE = '08000000'
 context = threading.local()

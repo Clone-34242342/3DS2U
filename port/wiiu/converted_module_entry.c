@@ -45,6 +45,11 @@ const struct ConverterModule *converter_bind(const struct ConverterHost *service
         guest_cros, &guest_cro_count ? guest_cro_count : 0,
         guest_classes, &guest_class_count ? guest_class_count : 0,
         (const struct gs_native *)gs_native_table, &gs_native_count ? gs_native_count : 0,
+#ifdef CONVERTER_TEMP_CHATGPT_MENU
+        CONVERTER_MENU_CHATGPT,
+#else
+        CONVERTER_MENU_3DS2U,
+#endif
     };
     return &module;
 }

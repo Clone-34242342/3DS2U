@@ -581,7 +581,7 @@ struct Gx2Draw {
     const V4 *points = nullptr;
 };
 bool gx2_draw(const Gx2Draw &d);  // false: no compiled shader, shade it on the CPU
-bool gx2_gsx_ready(const Gx2Draw &d);  // a geometry shader's draw (d.points not needed yet): whether the build made its shader, the miss logged if not
+bool gx2_gsx_ready(const Gx2Draw &d, u64 &key);  // a geometry shader's draw (d.points not needed yet): whether the build made its shader, the miss logged if not
 bool gxt();                       // a debug trace is on: a file named "gxtrace" in the data folder holds a frame number and a count of lines
 void *gx2_light_lut();            // the tables as they are now, as a texture
 void *gx2_fog_lut();

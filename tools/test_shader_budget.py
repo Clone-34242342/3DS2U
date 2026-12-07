@@ -109,15 +109,22 @@ def gsx_caller_fixture(builder, out):
     glsl = folder / 'glsl'
     glsl.mkdir(parents=True, exist_ok=True)
     (glsl / 'list.txt').write_text('fixture.vert\nfixture.frag\n')
+    for name in ('fixture.vert', 'fixture.frag'):
+        (glsl / name).write_text('')
+    compiler = folder / 'fixture-compiler'
+    compiler.write_text('fixture')
     recorded = []
-    saved = builder.run_jobs, builder.merge_gfd, builder.check_registers
+    saved = (builder.GLSLC, builder.obj_cache, builder.cached_shader_valid,
+             builder.merge_gfd, builder.check_registers)
 
     def merged(order, path):
         Path(path).write_bytes(gfd(49))
         return {builder.VS_HEAD: 1, builder.PS_HEAD: 1}
 
     try:
-        builder.run_jobs = lambda *args: []
+        builder.GLSLC = str(compiler)
+        builder.obj_cache = lambda: str(folder / 'objcache')
+        builder.cached_shader_valid = lambda *_: True
         builder.merge_gfd = merged
         builder.check_registers = lambda path, droppable=frozenset(): recorded.append(set(droppable))
         (glsl / 'gsx.txt').write_text('0\n')
@@ -127,7 +134,8 @@ def gsx_caller_fixture(builder, out):
         with contextlib.redirect_stdout(io.StringIO()):
             builder.compile_shaders(str(folder), 1)
     finally:
-        builder.run_jobs, builder.merge_gfd, builder.check_registers = saved
+        (builder.GLSLC, builder.obj_cache, builder.cached_shader_valid,
+         builder.merge_gfd, builder.check_registers) = saved
     return [] if recorded == [{0}, set()] else [('GSX caller forwarding', recorded)]
 
 
@@ -150,7 +158,7 @@ def main():
             backend = source('port/wiiu/gx2_backend.cpp').read_text()
             modes = function(backend, 'void shader_mode()') + '\n' + function(backend, 'void require_vs_registers(')
             (out / 'shader_budget_gpu.inc').write_text(modes)
-            (out / 'shader_budget_scan.inc').write_text(function(backend, 'static void gfd_scan('))
+            (out / 'shader_budget_scan.inc').write_text(function(backend, 'static const char *gfd_scan('))
             install = function(backend, 'void install_compiled()')
             (out / 'shader_budget_install.inc').write_text(install)
             assert install.index('require_vs_registers(') < install.index('v.shader = d.vs_shader')

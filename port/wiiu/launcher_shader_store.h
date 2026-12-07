@@ -1,11 +1,12 @@
 #pragma once
 
-#ifdef RECOMP_MODULES
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
 #include <array>
 #include <cstdint>
 #include <string>
 
 namespace wiiu {
+std::string launcher_shader_cache_root();
 void import_launcher_shaders(std::uint64_t installed_program);
 void stage_remote_launcher_modules(std::uint64_t running_title);
 std::array<std::string, 3> launcher_modules(std::uint64_t title, std::uint64_t program, const std::string &content);

@@ -1,6 +1,8 @@
 // fs:USER: RomFS from romfs.bin, save data / extdata / sdmc in host folders.
 #ifdef __WIIU__
 #include "converter_pair.h"
+#include <coreinit/mcp.h>
+#include <coreinit/debug.h>
 #endif
 #include <dirent.h>
 #include <fcntl.h>
@@ -244,7 +246,7 @@ struct Archive {
 
 #ifdef __WIIU__
 static std::string shared_system_archive_path(const char *name) {
-    constexpr char root[] = "fs:/vol/external01/3ds-converter/system-archives";
+    constexpr char root[] = "fs:/vol/external01/3DS2U/system-archives";
     const std::string index = std::string(root) + "/active.txt";
     const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(index.c_str(), "rb"), fclose);
     if (!file) return {};
@@ -283,20 +285,122 @@ void configure_manual_archive(const std::string &path) {
     std::from_chars(id.data(), id.data() + id.size(), manual_archive_title, 16);
 }
 
+static bool converter_file_magic(const fsys::path &path, const char *expected) {
+    FILE *file = fopen(path.c_str(), "rb");
+    if (!file) return false;
+    char magic[4];
+    const bool valid = fread(magic, 1, sizeof magic, file) == sizeof magic &&
+                       memcmp(magic, expected, sizeof magic) == 0;
+    fclose(file);
+    return valid;
+}
+
+static bool converter_valid_icon(const fsys::path &path) {
+    std::error_code error;
+    return fsys::file_size(path, error) == 0x36c0 && !error && converter_file_magic(path, "SMDH");
+}
+
+#ifdef __WIIU__
+struct ConverterWup {
+    u64 title;
+    fsys::path icon;
+};
+
+static const std::map<u64, ConverterWup> &converter_wup_titles() {
+    static const auto titles = [] {
+        std::map<u64, ConverterWup> result;
+        if ((g_game.program_id >> 32) != 0x00040030) return result;
+        const int mcp = MCP_Open();
+        if (mcp < 0) return result;
+        const fsys::path roots[] = {
+            "fs:/vol/external01/3DS2U/wup-icons",
+            "fs:/vol/storage_mlc01/usr/title/00050000",
+            "fs:/vol/storage_usb01/usr/title/00050000",
+            "fs:/vol/storage_usb02/usr/title/00050000"
+        };
+        for (const auto &root : roots) {
+            const bool sd = root.filename() == "wup-icons";
+            std::error_code error;
+            for (fsys::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+                const auto name = it->path().filename().string();
+                if (sd ? name.size() != 13 || !name.ends_with(".smdh") : name.size() != 8) continue;
+                u32 low = 0;
+                const auto parsed = std::from_chars(name.data(), name.data() + 8, low, 16);
+                const auto prefix = low >> 24;
+                if (parsed.ec != std::errc{} || parsed.ptr != name.data() + 8 ||
+                    (low & 0xff) || (prefix != 0x1d && prefix != 0x1e)) continue;
+                const u64 guest = 0x0004000000000000ull | (low & 0xffff00) |
+                                  (prefix == 0x1e ? 0xf000000u : 0);
+                if (result.contains(guest)) continue;
+                const u64 title = 0x0005000000000000ull | low;
+                struct alignas(64) TitleBuffer { MCPTitleListType info; } buffer{};
+                if (MCP_GetTitleInfo(mcp, title, &buffer.info) != 0 ||
+                    buffer.info.titleId != title) continue;
+                const auto icon = sd ? it->path() : it->path() / "content/exefs_icon.bin";
+                if (!converter_valid_icon(icon)) continue;
+                result.emplace(guest, ConverterWup{title, icon});
+            }
+        }
+        MCP_Close(mcp);
+        OSReport("[3DS2U] HOME found %u installed WUP games\n", static_cast<unsigned>(result.size()));
+        return result;
+    }();
+    return titles;
+}
+
+void preload_converter_wup_titles() {
+    converter_wup_titles();
+}
+
+u64 converter_wup_title(u64 guest) {
+    const auto &titles = converter_wup_titles();
+    const auto it = titles.find(guest);
+    return it != titles.end() ? it->second.title : 0;
+}
+
+static std::map<u64, fsys::path> converter_homebrew_icons() {
+    std::map<u64, fsys::path> icons;
+    if ((g_game.program_id >> 32) != 0x00040030) return icons;
+    const fsys::path apps = "fs:/vol/external01/wiiu/apps";
+    std::error_code error;
+    for (fsys::directory_iterator it(apps, error), end; !error && it != end; it.increment(error)) {
+        const auto icon = it->path();
+        const auto name = icon.filename().string();
+        if (name.size() <= 27 || !name.ends_with(".smdh")) continue;
+        const auto at = name.size() - 21;
+        if (name.compare(at - 6, 6, ".wuhb.") != 0) continue;
+        u64 title = 0;
+        const auto id = std::from_chars(name.data() + at, name.data() + at + 16, title, 16);
+        if (id.ec != std::errc{} || id.ptr != name.data() + at + 16 || (title >> 32) != 0x00040000) continue;
+        if (!converter_valid_icon(icon) || !converter_file_magic(apps / name.substr(0, at - 1), "WUHB")) continue;
+        const auto existing = icons.find(title);
+        if (existing == icons.end() || icon < existing->second) icons[title] = icon;
+    }
+    return icons;
+}
+
+std::string converter_homebrew_bundle(u64 title) {
+    const auto icons = converter_homebrew_icons();
+    const auto found = icons.find(title);
+    if (found == icons.end()) return {};
+    const auto name = found->second.filename().string();
+    return "wiiu/apps/" + name.substr(0, name.size() - 22);
+}
+#endif
+
 std::string converter_title_icon(u64 tid) {
     if ((tid >> 32) != 0x00040000) return {};
     char name[32];
     snprintf(name, sizeof name, "/%016llx.smdh", (unsigned long long)tid);
-    std::string path = converter_library_root() + name;
-    std::error_code ec;
-    if (fsys::file_size(path, ec) != 0x36c0 || ec) return {};
-    FILE *file = fopen(path.c_str(), "rb");
-    if (!file) return {};
-    char magic[4];
-    const bool valid = fread(magic, 1, sizeof magic, file) == sizeof magic &&
-                       memcmp(magic, "SMDH", sizeof magic) == 0;
-    fclose(file);
-    return valid ? path : std::string{};
+    const auto path = converter_library_root() + name;
+    if (converter_valid_icon(path)) return path;
+#ifdef __WIIU__
+    const auto &wups = converter_wup_titles();
+    if (const auto found = wups.find(tid); found != wups.end()) return found->second.icon.string();
+    const auto icons = converter_homebrew_icons();
+    if (const auto found = icons.find(tid); found != icons.end()) return found->second.string();
+#endif
+    return {};
 }
 
 std::vector<u64> converter_library_titles() {
@@ -307,12 +411,34 @@ std::vector<u64> converter_library_titles() {
         if (name.size() != 21 || name.compare(16, 5, ".smdh") != 0) continue;
         u64 tid = 0;
         const auto parsed = std::from_chars(name.data(), name.data() + 16, tid, 16);
-        if (parsed.ptr == name.data() + 16 && parsed.ec == std::errc{} && !converter_title_icon(tid).empty())
+        if (parsed.ptr == name.data() + 16 && parsed.ec == std::errc{} &&
+            (tid >> 32) == 0x00040000 && converter_valid_icon(it->path()))
             titles.push_back(tid);
     }
+#ifdef __WIIU__
+    for (const auto &entry : converter_wup_titles()) titles.push_back(entry.first);
+    for (const auto &[title, icon] : converter_homebrew_icons())
+        titles.push_back(title);
+#endif
     std::sort(titles.begin(), titles.end());
     titles.erase(std::unique(titles.begin(), titles.end()), titles.end());
     return titles;
+}
+
+std::string home_theme_catalog() {
+#ifdef __WIIU__
+    if (g_game.program_id == 0x0004003000008f02ull) {
+        for (const std::string root : {"fs:/vol/external01/3DS2U/SD3DSCARD/Themes/catalog",
+                                       "fs:/vol/external01/SD3DSCARD/Themes/catalog"}) {
+            const std::array<const char *, 4> files{"dlc_title.bin", "dlc_ticket.bin", "dlc_contents.bin", "dlc_00000000.romfs"};
+            if (std::all_of(files.begin(), files.end(), [&](const char *file) {
+                std::error_code error;
+                return fsys::is_regular_file(root + "/" + file, error);
+            })) return root;
+        }
+    }
+#endif
+    return {};
 }
 
 std::string system_archive_path(u64 tid) {
@@ -825,7 +951,6 @@ static bool read_ahead_lookup(void* dst, u64 offset, u32 size) {
 }
 
 static void preload_romfs_warm_ranges() {
-    if ((g_game.program_id & ~0xffULL) != 0x0004000000030800ULL) return;
     auto* hints = fopen((g_game.dir + "/romfs-warm-ranges.txt").c_str(), "r");
     if (!hints) return;
     constexpr u64 budget = 24 << 20;
@@ -1008,7 +1133,7 @@ static void report_read_timing(u32 bytes, u64 io_ns, u64 spent_ns, u64 wait_ns) 
 
 static std::string guest_sd_root() {
 #if defined(__WIIU__) && defined(RECOMP_MODULES)
-    return "fs:/vol/external01/SD3DSCARD";
+    return "fs:/vol/external01/3DS2U/SD3DSCARD";
 #else
     return g_save_base + "/sdmc";
 #endif
@@ -1085,7 +1210,9 @@ struct FileSession : Service {
             if (!romfs) {
                 const auto normalized = fsys::path(path).lexically_normal().generic_string();
                 auto inside = [&](const std::string &root) { return !root.empty() && normalized.rfind(root + "/", 0) == 0; };
-                if (path.find('\0') != std::string::npos || normalized != path || (!inside(g_game.dir) && !inside(g_save_base) && !inside(guest_sd_root()))) {
+                const bool theme_read = gamedata && open_flags == O_RDONLY && inside(home_theme_catalog());
+                if (path.find('\0') != std::string::npos || normalized != path ||
+                    (!inside(g_game.dir) && !inside(g_save_base) && !inside(guest_sd_root()) && !theme_read)) {
                     a.fail("saved file path is outside title storage"); return false;
                 }
                 fd = open(path.c_str(), open_flags); // never create/truncate a permanent save
@@ -1169,6 +1296,9 @@ struct FileSession : Service {
             // Storage can take a long time to answer: the game's other threads run meanwhile, as they do on a 3DS (run_blocked)
             const auto began = std::chrono::steady_clock::now();
             u64 io_ns = 0, romfs_lock_ns = 0;
+#ifdef __WIIU__
+            const OSTime trace_began = romfs && wiiu::av_timing_enabled() ? OSGetSystemTime() : 0;
+#endif
             bool cached = false;
             run_blocked(*ipc.lk, [&] {
             auto io_began = std::chrono::steady_clock::now();
@@ -1219,6 +1349,9 @@ struct FileSession : Service {
             }
             io_ns = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - io_began).count();
             });
+#ifdef __WIIU__
+            const OSTime trace_returned = trace_began ? OSGetSystemTime() : 0;
+#endif
             const u64 spent_ns = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count();
             if (n < 0) n = 0;
             if (n) gsp_cpu_wrote(dst, (u32)n);
@@ -1231,6 +1364,13 @@ struct FileSession : Service {
                 const u64 wait_ns = romfs_read_delay(ipc, len, spent_ns, cached);
 #ifdef __WIIU__
                 report_read_timing(len, io_ns, spent_ns, wait_ns);
+                if (trace_began && spent_ns >= 16000000)
+                    LOG("[frame-trace] romfs start=%llu end=%llu offset=%llx length=%u io-us=%llu lock-us=%llu delay-us=%llu\n",
+                        (unsigned long long)OSTicksToMicroseconds(trace_began),
+                        (unsigned long long)OSTicksToMicroseconds(trace_returned),
+                        (unsigned long long)(base + off), len,
+                        (unsigned long long)(io_ns / 1000), (unsigned long long)(romfs_lock_ns / 1000),
+                        (unsigned long long)(wait_ns / 1000));
                 if (io_ns + romfs_lock_ns >= 16000000 && wiiu::av_timing_enabled())
                     LOG("[fs-slow] RomFS offset %llx length %u returned %lld native %llu us cached %u lock %llu us\n",
                         (unsigned long long)(base + off), len, (long long)n,
@@ -1673,7 +1813,13 @@ struct FsUser : Service {
         } else if (id == 0x2345678A) {
             u64 tid = (u64)p.word(0) | ((u64)p.word(1) << 32);
             a.dlc = (tid >> 32) == 0x0004008C;
-            a.host = !a.dlc ? system_archive_path(tid) : fsys::exists(g_game.dir + "/dlc_contents.bin") ? g_game.dir + "/dlc_" : "";
+            if (a.dlc) {
+                std::string root = tid == usa_home_theme_dlc ? home_theme_catalog() : std::string{};
+                if (root.empty()) root = g_game.dir;
+                if (fsys::exists(root + "/dlc_contents.bin")) a.host = root + "/dlc_";
+            } else {
+                a.host = system_archive_path(tid);
+            }
             if (tid == manual_archive_title && !manual_archive_path.empty()) a.host = manual_archive_path;
             if (a.host.empty() && !a.dlc) a.host = converter_title_icon(tid);
             if (a.host.empty()) {
@@ -1741,7 +1887,12 @@ struct FsUser : Service {
                     if (asset != "icon")
                         host = fsys::path(host).replace_extension(asset + ".bin").string();
                 } else {
-                    host = fsys::path(host).replace_extension("exefs_" + asset + ".bin").string();
+                    auto path = fsys::path(host);
+                    if (path.filename() == "exefs_icon.bin")
+                        path.replace_filename("exefs_" + asset + ".bin");
+                    else
+                        path.replace_extension("exefs_" + asset + ".bin");
+                    host = path.string();
                 }
             }
             if (fsys::path(host).extension() == ".smdh" &&
@@ -1853,6 +2004,43 @@ struct FsUser : Service {
             ipc.handles(2, {file}, true);
             return;
         }
+        // Take the storage lock inside native work. Holding it while
+        // run_blocked rejoins the guest can deadlock against the kernel lock.
+        if (ipc.cmd() == 0x0808) {  // CreateFile(transaction, archive, path type, size, attrs, filesize u64, desc, ptr)
+            Archive *a = arch(ipc[2], ipc[3]);
+            if (!a) { ipc.result(ERR_ARCHIVE); return; }
+            std::string path = a->host + sanitize(read_path(ipc[4], ipc[5], ipc[10]).str());
+            u64 size = (u64)ipc[7] | ((u64)ipc[8] << 32);
+            if (size > static_cast<u64>(std::numeric_limits<off_t>::max())) { ipc.result(ERR_IO); return; }
+            u32 result = ERR_IO;
+            run_blocked(*ipc.lk, [&] {
+                FsIo io(0x0808);
+                if (fsys::exists(path)) {
+                    result = ERR_FILE_EXISTS;
+                    return;
+                }
+                if (!fsys::exists(fsys::path(path).parent_path())) {
+                    result = ERR_PATH_NOT_FOUND;
+                    return;
+                }
+                if (!SAVE_CAPACITY(path, size)) return;
+                const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
+                if (fd < 0) {
+                    result = errno == EEXIST ? ERR_FILE_EXISTS : ERR_PATH_NOT_FOUND;
+                    return;
+                }
+                save_resize(fd, size);
+                struct stat actual{};
+                const bool sized = fstat(fd, &actual) == 0 && static_cast<u64>(actual.st_size) == size;
+                const bool closed = close(fd) == 0;
+                if (sized && closed) result = 0;
+                else unlink(path.c_str());
+            });
+            VLOG("[fs] CreateFile %s size %llx\n", path.c_str(), (unsigned long long)size);
+            if (!result) save_changed(path);
+            ipc.result(result);
+            return;
+        }
         FsIo io(0x3000 | ipc.cmd());
         switch (ipc.cmd()) {
         case 0x0801:  // Initialize
@@ -1931,35 +2119,6 @@ struct FsUser : Service {
             else fsys::remove(path, ec);
             ipc.result(ec ? ERR_PATH_NOT_FOUND : 0);
             save_changed(path);
-            break;
-        }
-        case 0x0808: {  // CreateFile(transaction, archive, path type, size, attrs, filesize u64, desc, ptr)
-            Archive *a = arch(ipc[2], ipc[3]);
-            if (!a) { ipc.result(ERR_ARCHIVE); break; }
-            std::string path = a->host + sanitize(read_path(ipc[4], ipc[5], ipc[10]).str());
-            u64 size = (u64)ipc[7] | ((u64)ipc[8] << 32);
-            if (fsys::exists(path)) { ipc.result(ERR_FILE_EXISTS); break; }
-            if (!fsys::exists(fsys::path(path).parent_path())) { ipc.result(ERR_PATH_NOT_FOUND); break; }
-            if (size > static_cast<u64>(std::numeric_limits<off_t>::max())) { ipc.result(ERR_IO); break; }
-            u32 result = ERR_IO;
-            run_blocked(*ipc.lk, [&] {
-                FsIo io(0x0808);
-                if (!SAVE_CAPACITY(path, size)) return;
-                const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
-                if (fd < 0) {
-                    result = errno == EEXIST ? ERR_FILE_EXISTS : ERR_PATH_NOT_FOUND;
-                    return;
-                }
-                save_resize(fd, size);
-                struct stat actual{};
-                const bool sized = fstat(fd, &actual) == 0 && static_cast<u64>(actual.st_size) == size;
-                const bool closed = close(fd) == 0;
-                if (sized && closed) result = 0;
-                else unlink(path.c_str());
-            });
-            VLOG("[fs] CreateFile %s size %llx\n", path.c_str(), (unsigned long long)size);
-            if (!result) save_changed(path);
-            ipc.result(result);
             break;
         }
         case 0x0809: {  // CreateDirectory(transaction, archive, type, size, attrs, desc, ptr)

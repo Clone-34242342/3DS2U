@@ -587,22 +587,41 @@ static void immediate_cpu_vertex(const V4 *inputs) {
 }
 
 namespace {
-struct FallbackHotspot {u64 key=0,vertices=0,tasks=0;u32 entry=0;GpuFallbackWhy why=GPUF_MISSING_VS;double task_ms=0,max_task_ms=0;};
+struct FallbackHotspot {u64 key=0,vertices=0,tasks=0,draws=0;u32 entry=0;GpuFallbackWhy why=GPUF_MISSING_VS;double task_ms=0,max_task_ms=0;};
 std::array<FallbackHotspot,64> fallback_hotspots{};
 u32 fallback_hotspot_count=0,fallback_hotspot_dropped=0;
-void note_fallback_hotspot(u64 key,u32 entry,GpuFallbackWhy why,u32 vertices,double ms) {
+void note_fallback_hotspot(u64 key,u32 entry,GpuFallbackWhy why,u32 vertices,double ms, bool geometry_draw = false) {
     u32 i=0;
     for(;i<fallback_hotspot_count;++i)if(fallback_hotspots[i].key==key&&fallback_hotspots[i].entry==entry&&fallback_hotspots[i].why==why)break;
     if(i==fallback_hotspot_count){
         if(i==fallback_hotspots.size()){++fallback_hotspot_dropped;return;}
         ++fallback_hotspot_count;fallback_hotspots[i]={};fallback_hotspots[i].key=key;fallback_hotspots[i].entry=entry;fallback_hotspots[i].why=why;
     }
-    auto &h=fallback_hotspots[i];h.vertices+=vertices;++h.tasks;h.task_ms+=ms;h.max_task_ms=std::max(h.max_task_ms,ms);
+    auto &h=fallback_hotspots[i];h.vertices+=vertices;h.draws += geometry_draw;h.tasks += !geometry_draw;h.task_ms+=ms;h.max_task_ms=std::max(h.max_task_ms,ms);
 }
+#ifdef __WIIU__
+struct GeometryFallbackTimer {
+    u64 key;
+    u32 entry, vertices;
+    GpuFallbackWhy why;
+    double start;
+
+    ~GeometryFallbackTimer() {
+        if (start != 0)
+            note_fallback_hotspot(key, entry, why, vertices, now_ms() - start, true);
+    }
+};
+#endif
 }
 void vtx_report_hotspots() {
     std::sort(fallback_hotspots.begin(),fallback_hotspots.begin()+fallback_hotspot_count,[](const auto &a,const auto &b){return a.task_ms>b.task_ms;});
     for(u32 i=0;i<std::min<u32>(fallback_hotspot_count,6);++i){const auto &h=fallback_hotspots[i];
+        if (h.draws) {
+            LOG("[geometry-hot] key %016llx entry %u reason %u vertices %llu draws %llu elapsed-ms %.3f max-draw-ms %.3f\n",
+                (unsigned long long)h.key, h.entry, (u32)h.why, (unsigned long long)h.vertices,
+                (unsigned long long)h.draws, h.task_ms, h.max_task_ms);
+            continue;
+        }
         LOG("[fallback-hot] key %016llx entry %u reason %u vertices %llu tasks %llu summed-task-ms %.2f max-task-ms %.2f\n",(unsigned long long)h.key,h.entry,(u32)h.why,(unsigned long long)h.vertices,(unsigned long long)h.tasks,h.task_ms,h.max_task_ms);
     }
     if(fallback_hotspot_dropped)LOG("[fallback-hot] bounded report omitted %u task samples\n",fallback_hotspot_dropped);
@@ -1132,6 +1151,8 @@ void vtx_draw(bool indexed) {
         // corner a vertex (gen_gsx_glsl), the CPU only reading the vertices' inputs. So does one that takes a primitive's vertices in its
         // float uniforms (fixed-primitive mode: Luigi's Mansion 2's rain), for draws of whole primitives. One whose runs read bool 15 (set
         // after the first) stays here, as does a draw whose pair no build made yet (in the miss list for the next one).
+        u64 geometry_key = 0;
+        GpuFallbackWhy geometry_reason = GPUF_LIMIT;
         const bool point = gsp.mode == 0 && gsp.end <= gsp.vs_out_num && gsp.end <= (u32)__builtin_popcount(outmask);
         const u32 run_vertices = gsp.mode >= 2 ? (gsp.end - gsp.begin) / gsp.vs_out_num : 0;
         const bool fixed = run_vertices >= 1 && run_vertices <= 4 && gsp.end <= 96 && n % run_vertices == 0 && gsp.vs_out_num <= (u32)__builtin_popcount(outmask);
@@ -1156,7 +1177,10 @@ void vtx_draw(bool indexed) {
             d.vs_outmask = outmask;
             d.gs_in = point ? gsp.end : kGsxPrim | run_vertices | gsp.begin << 8 | gsp.vs_out_num << 16;
             d.gs_perm = (u64)regs[R::GS + R::SH_PERM_LO] | ((u64)regs[R::GS + R::SH_PERM_HI] << 32);
-            if (!((bools >> 15) & 1) && gx2_gsx_ready(d)) {
+            if (!((bools >> 15) & 1)) {
+                geometry_reason = GPUF_MISSING_GS;
+            }
+            if (geometry_reason == GPUF_MISSING_GS && gx2_gsx_ready(d, geometry_key)) {
                 static std::vector<V4> points;
                 const u32 maxi = regs[R::VS + R::SH_INPUT_CFG] & 0xf;
                 points.resize((size_t)(maxi + 1) * n);
@@ -1170,6 +1194,7 @@ void vtx_draw(bool indexed) {
                     g.gs.b[15] = true;  // as its runs here would have left it
                     return;
                 }
+                geometry_reason = gpu_fallback_why;
             }
         }
 #endif
@@ -1180,6 +1205,10 @@ void vtx_draw(bool indexed) {
 #endif
         vtx_finish_jobs();
         VtxCpuTimer timed{VCPU_GEOMETRY};
+#ifdef __WIIU__
+        GeometryFallbackTimer geometry_timing{geometry_key, regs[R::GS + R::SH_ENTRY] & 0xffff, n,
+            geometry_reason, cpu_timing_enabled() ? now_ms() : 0};
+#endif
         gs_mapped_ok = 0;  // the output map may be another draw's
         vtx_cpu.draws[VCPU_GEOMETRY]++;
         vtx_cpu.verts[VCPU_GEOMETRY] += n;

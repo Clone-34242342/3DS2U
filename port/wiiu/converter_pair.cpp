@@ -21,7 +21,7 @@ constexpr std::uint64_t urban_wiiu = 0x000500001d054500ull;
 constexpr std::uint64_t home_3ds = 0x0004003000008f02ull;
 constexpr std::uint64_t urban_3ds = 0x0004000000054500ull;
 const fs::path bundled = "fs:/vol/content/converter-system";
-const fs::path shared = "fs:/vol/external01/3ds-converter/paired-system";
+const fs::path shared = "fs:/vol/external01/3DS2U/paired-system";
 bool urban_active, home_active;
 fs::path native_shared;
 std::atomic<bool> launch_urban, launching_urban;

@@ -1,4 +1,4 @@
-// Rebuildable caches and emergency reports on the physical SD, without libc's
+// Rebuildable caches and emergency reports on physical storage, without libc's
 // redirected FS hooks. Never use this for the title's virtual content or saves.
 #pragma once
 #include <coreinit/cache.h>
@@ -45,13 +45,21 @@ public:
     ~PhysicalFile() { close(); }
     bool open(const std::string& path, const char* mode) {
         close();
-        const std::string root = "/vol/external01/wiiu/3dii-u/";
-        if (path.rfind(root, 0) || path.find("/../") != std::string::npos || path.size() > FS_MAX_PATH) return false;
+        constexpr std::string_view sd_root = "/vol/external01/3DS2U/";
+        constexpr std::string_view nand_cache = "/vol/storage_mlc01/usr/3DS2U shaders/cache/";
+        constexpr std::string_view usb1_cache = "/vol/storage_usb01/usr/3DS2U shaders/cache/";
+        constexpr std::string_view usb2_cache = "/vol/storage_usb02/usr/3DS2U shaders/cache/";
+        const bool on_sd = path.starts_with(sd_root);
+        if ((!on_sd && !path.starts_with(nand_cache) &&
+             !path.starts_with(usb1_cache) && !path.starts_with(usb2_cache)) ||
+            path.find("/../") != std::string::npos || path.ends_with("/..") || path.size() > FS_MAX_PATH) return false;
+        const auto volume_parent = on_sd ? sizeof("/vol/external01") - 1
+                                         : path.find("/usr/") + sizeof("/usr") - 1;
         client_ = FSAAddClient(nullptr);
         if ((int)client_ < 0) return false;
         if (mode[0] != 'r') {
             for (size_t pos = path.find('/', 1); pos != std::string::npos; pos = path.find('/', pos + 1)) {
-                if (pos < strlen("/vol/external01/")) continue;
+                if (pos <= volume_parent) continue;
                 memset(&shim_, 0, sizeof shim_);
                 memcpy(shim_.request.makeDir.path, path.data(), pos);
                 shim_.request.makeDir.permission = (FSMode)0x660;

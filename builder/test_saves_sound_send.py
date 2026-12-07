@@ -1,3 +1,4 @@
+from pathlib import Path
 """Self-check for the window's save editor (saveedit.py), a game's own start-up jingle (jingle.py), sending a game to the Wii U over FTP
 (wiiu_ftp.py, against a fake server) and the start-up art to choose from (covers.banner_choices, with the network faked). Nothing reaches the
 network, and the user's settings and saves are never touched. python builder/test_saves_sound_send.py"""
@@ -303,6 +304,21 @@ try:
     assert wiiu_ftp.send(wup, '10.0.0.2') == final
     assert part not in FakeFTP.tree and previous not in FakeFTP.tree
     assert {v for name, v in FakeFTP.tree.items() if '.stale-' in name and v} == {b'partial', b'prior'}
+
+    shaders = Path(base) / 'out' / 'shaders-test'
+    shaders.mkdir()
+    (shaders / 'manifest.json').write_bytes(b'{}')
+    inbox = '/fs/vol/external01/3DS2U/inbox'
+    FakeFTP.fail_transfer = True
+    try:
+        wiiu_ftp.send(shaders, '10.0.0.2', shader_inbox=True)
+        raise AssertionError('a failed shader upload reported success')
+    except wiiu_ftp.SendError:
+        assert inbox + '/shaders-test' not in FakeFTP.tree
+        assert inbox + '/.shaders-test.part/manifest.json' in FakeFTP.tree
+    FakeFTP.fail_transfer = False
+    assert wiiu_ftp.send(shaders, '10.0.0.2', shader_inbox=True) == inbox + '/shaders-test'
+    assert FakeFTP.tree[inbox + '/shaders-test/manifest.json'] == b'{}'
 
     assert wiiu_ftp.check('10.0.0.2').startswith('The Wii U answers')
     try:

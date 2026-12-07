@@ -6,9 +6,9 @@ instruction. Luigi's Mansion: Dark Moon's rain (90 instructions for each of 1600
 console (2026-11-13). A program logged in a .gsl file ("GS  " records: entry, code and swizzle word counts, the GS unit's whole code and swizzle
 memory, as port/wiiu/gx2_backend.cpp writes them) whose stretch uses supported arithmetic and bounded control flow is written here as plain C: the same
 arithmetic as the interpreter's (pmul1, a dot product summed in the same order), on the same register file. A JMPC or JMPU to an END
-returns; a LOOP (not nested) is a loop, and a uniform addressed by its counter is found as the interpreter finds it. Anything else (calls,
-nonempty else blocks, conditionals mixed with loops, jumps elsewhere, addressing by a0) leaves that program to the interpreter.
-Bounded IFU/IFC regions without an else use ordinary C conditionals, with the same condition tests as the interpreter.
+returns; a LOOP (not nested) is a loop, and a uniform addressed by its counter is found as the interpreter finds it.
+Two-way IF regions and branches inside a matched program can use a bounded switch with the interpreter's IF stack.
+Calls, hardware loops in switch programs, and addressing by a0 stay on the interpreter.
 
 The output is the game's own code translated, so it goes only into the build made from the user's own logs (build3ds.py), never into this
 repository. The runtime finds a function by its entry and a hash of the words it was made from (vertex.cpp: gs_native_find); check one
@@ -56,9 +56,37 @@ class Unsupported(Exception):
     pass
 
 
+def compare_condition(word):
+    op, refy, refx = (word >> 22) & 3, word >> 24 & 1, word >> 25 & 1
+    x, y = f'cond[0] == {refx}', f'cond[1] == {refy}'
+    return [f'({x}) || ({y})', f'({x}) && ({y})', x, y][op]
+
+
 def translate(entry, code, swz, fname):
     """(C source, end, swizzle entries used) for the program from entry, or Unsupported"""
+    try:
+        return translate_body(entry, code, swz, fname)
+    except Unsupported as structured:
+        try:
+            return translate_body(entry, code, swz, fname, dispatch=True)
+        except Unsupported:
+            raise structured from None
+
+
+def translate_body(entry, code, swz, fname, dispatch=False):
     out, used, end, loop_end = [], set(), None, None
+    if dispatch:
+        last = next((pc for pc in range(entry, len(code)) if code[pc] >> 26 == 0x22), None)
+        if last is None:
+            raise Unsupported('missing END in branch program')
+        out += [
+            f'    unsigned pc = {entry};',
+            '    struct { unsigned otherwise, end; } ifs[8];',
+            '    unsigned head = 0, depth = 0;',
+            '    for (unsigned budget = 1u << 20; budget; --budget) {',
+            '        const unsigned next = pc + 1;',
+            '        switch (pc) {',
+        ]
     if_ends = []
     early_ends = set()
     pc = entry
@@ -121,37 +149,49 @@ def translate(entry, code, swz, fname):
             for i, cop in ((0, (w >> 24) & 7), (1, (w >> 21) & 7)):
                 if cop < 6:
                     o.append(f'cond[{i}] = {operand("A", d, 0, i)} {["==", "!=", "<", "<=", ">", ">="][cop]} {operand("B", d, 1, i)};')
-        elif op in (0x2c, 0x2d):  # JMPC, JMPU: only to the END
+        elif op in (0x2c, 0x2d):
             dest = (w >> 10) & 0xfff
-            if dest >= len(code) or code[dest] >> 26 != 0x22:
-                raise Unsupported('a jump elsewhere than an END')
-            early_ends.add(dest)
-            if op == 0x2d:  # jumps on its bool being set, or with the low bit of num on its being clear
-                o.append(f'if (b[{(w >> 22) & 0xf}] == {int(not (w & 1))}) return 1;')
+            if op == 0x2d:
+                condition = f'b[{(w >> 22) & 0xf}] == {int(not (w & 1))}'
             else:
-                fop, refy, refx = (w >> 22) & 3, w >> 24 & 1, w >> 25 & 1
-                x, y = f'cond[0] == {refx}', f'cond[1] == {refy}'
-                o.append(f'if ({[f"({x}) || ({y})", f"({x}) && ({y})", x, y][fop]}) return 1;')
-        elif op in (0x27, 0x28):  # IFU / IFC, a bounded then-region with no else
+                condition = compare_condition(w)
+            if dispatch:
+                if not entry <= dest <= last:
+                    raise Unsupported('jump outside the matched program')
+                o.append(f'if ({condition}) pc = {dest};')
+            else:
+                if dest >= len(code) or code[dest] >> 26 != 0x22:
+                    raise Unsupported('a jump elsewhere than an END')
+                early_ends.add(dest)
+                o.append(f'if ({condition}) return 1;')
+        elif op in (0x27, 0x28):
             dest, count = (w >> 10) & 0xfff, w & 0xff
-            if count or loop_end is not None:
-                raise Unsupported('an else block or a conditional inside a loop')
-            if dest <= pc or dest >= len(code) or (if_ends and dest > if_ends[-1]) or len(if_ends) >= 8:
-                raise Unsupported('an unstructured conditional region')
-            if op == 0x27:
-                condition = f'b[{(w >> 22) & 0xf}]'
+            condition = f'b[{(w >> 22) & 0xf}]' if op == 0x27 else compare_condition(w)
+            if dispatch:
+                if not pc < dest <= dest + count <= last:
+                    raise Unsupported('conditional outside the matched program')
+                o += [
+                    f'if ({condition}) {{',
+                    '    if (depth == 8) head = (head + 1) & 7;',
+                    '    else ++depth;',
+                    '    const unsigned top = (head + depth - 1) & 7;',
+                    f'    ifs[top].otherwise = {dest};',
+                    f'    ifs[top].end = {dest + count};',
+                    f'}} else pc = {dest};',
+                ]
             else:
-                fop, refy, refx = (w >> 22) & 3, w >> 24 & 1, w >> 25 & 1
-                x, y = f'cond[0] == {refx}', f'cond[1] == {refy}'
-                condition = [f'({x}) || ({y})', f'({x}) && ({y})', x, y][fop]
-            out.append(f'    if ({condition}) {{  /* {pc:03x} */')
-            if_ends.append(dest)
+                if count or loop_end is not None:
+                    raise Unsupported('an else block or a conditional inside a loop')
+                if dest <= pc or dest >= len(code) or (if_ends and dest > if_ends[-1]) or len(if_ends) >= 8:
+                    raise Unsupported('an unstructured conditional region')
+                out.append(f'    if ({condition}) {{  /* {pc:03x} */')
+                if_ends.append(dest)
         elif op == 0x2b:  # SETEMIT
             o.append(f'vid = {(w >> 24) & 3}; prim = {w >> 23 & 1}; wind = {w >> 22 & 1};')
         elif op == 0x2a:  # EMIT: the runtime copies the outputs, assembles, and turns the bank over
             o.append('emit(ctx, vid, prim, wind);')
         elif op == 0x29:  # LOOP: the body, to its last word, runs the int uniform's count + 1 times, the counter going up by its step
-            if loop_end is not None or if_ends:
+            if dispatch or loop_end is not None or if_ends:
                 raise Unsupported('a nested loop or a loop inside a conditional')
             loop_end = (w >> 10) & 0xfff
             n = (w >> 22) & 3
@@ -162,9 +202,17 @@ def translate(entry, code, swz, fname):
             if loop_end is not None or if_ends:
                 raise Unsupported('an END inside a loop or conditional')
             end = pc + 1
+            if dispatch:
+                o.append('return 1;')
         elif op != 0x21:  # NOP
             raise Unsupported(f'opcode {op:02x}')
-        if o:
+        if dispatch:
+            out.append(f'        case {pc}: {{')
+            if end is None:
+                o = ['pc = next;'] + o + ['break;']
+            out.extend('            ' + line for line in o)
+            out.append('        }')
+        elif o:
             out.append(f'    {{  /* {pc:03x} */\n        ' + '\n        '.join(o) + '\n    }')
         if pc == loop_end:
             out.append('    if (!left) break;\n    }')
@@ -175,6 +223,13 @@ def translate(entry, code, swz, fname):
         pc += 1
         if end is not None:
             break
+    if dispatch:
+        out += ['        default: return 1;', '        }',
+                '        if (depth) {',
+                '            const unsigned top = (head + depth - 1) & 7;',
+                '            if (ifs[top].otherwise == next) { pc = ifs[top].end; --depth; }',
+                '        }',
+                '    }']
     # The runtime hashes the contiguous translated range, including its END.
     if early_ends - {end - 1}:
         raise Unsupported('a jump to an END outside the matched program')

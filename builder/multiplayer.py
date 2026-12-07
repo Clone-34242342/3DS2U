@@ -22,7 +22,7 @@ def room_text(host, port):
 
 def room_path(sd_root, *, allow_missing_root=False):
     root = Path(sd_root).resolve(strict=not allow_missing_root)
-    directory = root / '3dii-u'
+    directory = root / '3DS2U'
     target = directory / 'multiplayer-room.txt'
     for path in (directory, target):
         try:
@@ -34,15 +34,19 @@ def room_path(sd_root, *, allow_missing_root=False):
     return target
 
 
-def current_room(sd_root):
+def _read_room(path):
     try:
-        with room_path(sd_root).open(encoding='utf-8') as file:
+        with path.open(encoding='utf-8') as file:
             content = file.read(4097)
     except FileNotFoundError:
-        return ''
+        return {}
     if len(content) > 4096:
         raise ValueError('The multiplayer settings file is too large.')
-    settings = dict(line.split('=', 1) for line in content.splitlines() if '=' in line)
+    return dict(line.split('=', 1) for line in content.splitlines() if '=' in line)
+
+
+def current_room(sd_root):
+    settings = _read_room(room_path(sd_root))
     host = settings.get('host', '')
     return f'{host}:{settings.get("port", "64000")}' if host else ''
 
@@ -52,10 +56,13 @@ def configure_room(sd_root, address):
     if separator and (not host or not port.isascii() or not port.isdigit() or len(port) > 5):
         raise ValueError('Enter a room hostname, optionally followed by :port.')
     port = int(port) if separator else 64000
-    text = room_text(host, port)
+    defaults = dict(line.split('=', 1) for line in room_text(host, port).splitlines())
     target = room_path(sd_root)
-    if target.is_file() and current_room(sd_root) == (f'{host}:{port}' if host else ''):
+    settings = _read_room(target)
+    updated = defaults | settings | {key: defaults[key] for key in ('enabled', 'host', 'port')}
+    if updated == settings:
         return bool(host)
+    text = ''.join(f'{key}={value}\n' for key, value in updated.items())
     with _staged_room(target, text) as temp:
         os.replace(temp, target)
     return bool(host)

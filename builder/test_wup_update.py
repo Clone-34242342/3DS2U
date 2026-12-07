@@ -51,6 +51,10 @@ class UpdateTests(unittest.TestCase):
   (base/'content/menu_shortcut.txt').write_text('L+R\n')
   manifest=root/'base.base.json'
   u.remember_base(manifest,base,0x000500001d054500,inputs=inputs,contract='a'*64)
+  embedded=base/'content'/u.EMBEDDED_BASE_MANIFEST
+  self.assertEqual(embedded.read_bytes(),manifest.read_bytes())
+  recovered=u.read_manifest(embedded,0x000500001d054500)
+  self.assertNotIn(u.EMBEDDED_BASE_MANIFEST,recovered['content'])
   return base,manifest
 
  def test_update_payload_settings_links_and_roundtrip(self):

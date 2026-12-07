@@ -42,6 +42,9 @@ for bid in (0, 14):
 programs += [
     [mov(0x10, 0), compare(), ifu(5), ifc(5), mov(0x10, 0x20)] + finish(),
     [mov(0x10, 0), compare(), ifc(3)] + finish(),  # empty then-region
+    [mov(0x10, 0), compare(), ifc(4, count=1), mov(0x10, 0x20), mov(0x10, 1)] + finish(),
+    [mov(0x10, 0), compare(), ifc(6, count=1), ifc(5, count=1),
+     mov(0x10, 0x20), NOP, mov(0x10, 1)] + finish(),
     [mov(0x10, 0), (0x29 << 26) | (3 << 10), mov(0x10, 0x20), NOP] + finish(),
 ]
 for code in programs:
@@ -50,9 +53,7 @@ for code in programs:
     assert not pica.independence(0, end, code, [IDENTITY])[0]
 
 for code in (
-    [ifc(2, count=1), NOP, NOP, END],
     [ifu(3), END, NOP, END],
-    [ifu(3), ifu(4), NOP, NOP, END],
     [(0x29 << 26) | (4 << 10), ifu(3), NOP, NOP, NOP, END],
     [ifu(4), (0x29 << 26) | (3 << 10), NOP, NOP, END],
 ):

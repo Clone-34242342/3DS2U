@@ -2,11 +2,14 @@
 import argparse
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 import re
 
 from wup_update import write_manifest
+from launcher_shaders import DEVICES as SHADER_DEVICES
 
-CONFIG = Path('3ds-converter/storage.json')
+SHADER_CONFIG = Path("3DS2U") / "config.json"
+CONFIG = Path('3DS2U/storage.json')
 DEVICES = ('nand', 'usb')
 
 
@@ -33,9 +36,18 @@ def set_all(sd_root, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sd_root', type=Path)
-    parser.add_argument('--all', choices=DEVICES, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--all', choices=DEVICES)
+    mode.add_argument('--shaders', choices=SHADER_DEVICES,
+                      help='write the SD override imported into Wii U internal storage')
     args = parser.parse_args()
-    set_all(args.sd_root, args.all)
+    if args.shaders:
+        write_manifest(args.sd_root / SHADER_CONFIG, {
+            'format': 1, 'shader_storage': args.shaders,
+            'written_at': datetime.now(timezone.utc).isoformat(timespec='microseconds'),
+        })
+    else:
+        set_all(args.sd_root, args.all)
 
 
 if __name__ == '__main__':

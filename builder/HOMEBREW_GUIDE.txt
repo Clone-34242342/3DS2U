@@ -56,7 +56,7 @@ LAST to select the new folder. There is no automatic inheritance from an older
 release: omitting its content can fall back to older shaders inside the WUHB.
 Never mix a new shader revision with an older executable: export Both instead.
 
-Binary export to an SD card is staged under wiiu/3dii-u/updates/; it does not
+Binary export to an SD card is staged under 3DS2U/updates/; it does not
 silently activate an update for a differently named or located WUHB. Follow the
 steps above to import it. Folder exports include this guide and update.json.
 
@@ -72,7 +72,7 @@ use their NAND/USB save storage; the .wuhb.dev instructions apply to Homebrew.
 
 Experimental multiplayer settings (Homebrew and WUP)
 -------------------------------------------------
-All rebuilt titles read SD:/3dii-u/multiplayer-room.txt. The Builder supplies
+All rebuilt titles read SD:/3DS2U/multiplayer-room.txt. The Builder supplies
 an empty-host template under 3dii-u alongside the output, or directly at the
 SD root when building to a card. Existing settings are preserved. Set host
 and port for your chosen room, then relaunch the game. A missing file or blank

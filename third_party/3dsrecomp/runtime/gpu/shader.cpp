@@ -1705,7 +1705,7 @@ struct SpecGen {
                 break;
             case OP_EMIT:
                 if (!gs || (loops && !emitting) || !emit()) {
-                    fail = true;
+                    fail = true; why = __LINE__; at = i;
                     return false;
                 }
                 break;
@@ -1777,6 +1777,8 @@ int shader_glsl_fail_line;  // why the last shader_glsl_spec gave up: the line i
 u32 shader_glsl_fail_at;
 
 std::string shader_glsl_spec(const ShaderProgram *P, u32 entry, u32 b, const u8 (*iu)[4], u32 *inputs, u32 open) {
+    shader_glsl_fail_line = 0;
+    shader_glsl_fail_at = 0;
     const u32 n = (u32)P->ins.size();
     if (entry >= n) return "";
     *inputs = inputs_read(P);
@@ -1794,6 +1796,8 @@ std::string shader_glsl_spec(const ShaderProgram *P, u32 entry, u32 b, const u8 
 
 std::string shader_glsl_gs(const ShaderProgram *P, u32 entry, u32 b, const u8 (*iu)[4], u64 out_comps, u32 in_regs, bool turns, u32 *tris,
                            u32 prim_lo, u32 prim_hi) {
+    shader_glsl_fail_line = 0;
+    shader_glsl_fail_at = 0;
     const u32 n = (u32)P->ins.size();
     if (entry >= n || !out_comps) return "";
     MslWriter w{P};
@@ -1811,7 +1815,11 @@ std::string shader_glsl_gs(const ShaderProgram *P, u32 entry, u32 b, const u8 (*
     g.gs_in = in_regs;
     g.gs_wind = turns;
     g.block(entry, n, false, 0);
-    if (g.fail || !g.tris) return "";
+    if (g.fail || !g.tris) {
+        shader_glsl_fail_line = g.why;
+        shader_glsl_fail_at = g.at;
+        return "";
+    }
     *tris = g.tris;
     return glsl_text(w.o, true);
 }

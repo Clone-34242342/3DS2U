@@ -13,7 +13,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             self.assertTrue(multiplayer.configure_room(root, 'example.invalid:12345'))
-            target = root/'3dii-u'/'multiplayer-room.txt'
+            target = root/'3DS2U'/'multiplayer-room.txt'
             self.assertEqual(multiplayer.current_room(root), 'example.invalid:12345')
             target.write_text(target.read_text().replace('nickname=auto', 'nickname=Player'))
             multiplayer.configure_room(root, 'example.invalid:12345')
@@ -33,7 +33,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
             cfg.write_text(json.dumps({'host':'example.invalid','port':64000}))
             result = multiplayer.write_config(root/'content', cfg)
             text = result.read_text()
-            self.assertEqual(result, root/'content'/'3dii-u'/'multiplayer-room.txt')
+            self.assertEqual(result, root/'content'/'3DS2U'/'multiplayer-room.txt')
             self.assertIn('host=example.invalid\nport=64000\n', text)
             self.assertIn('nickname=auto\nconsole_id=auto\n', text)
             # No title identifier or allowlist: every title gets the same endpoint.
@@ -53,7 +53,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
             root = Path(d)
             cfg = root/'defaults.json'
             cfg.write_text(json.dumps({'host':'example.invalid','port':64000}))
-            existing = root/'card'/'3dii-u'/'multiplayer-room.txt'
+            existing = root/'card'/'3DS2U'/'multiplayer-room.txt'
             existing.parent.mkdir(parents=True)
             existing.write_text('host=127.0.0.1\nport=24872\nweb_api_url=https://custom.example\nnetwork_token=private\n')
             self.assertEqual(multiplayer.write_config(root/'card', cfg), existing)
@@ -64,7 +64,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 root=Path(d);cfg=root/'defaults.json'
                 cfg.write_text(json.dumps({'host':'','port':24872}))
-                target=root/'card/3dii-u/multiplayer-room.txt';target.parent.mkdir(parents=True)
+                target=root/'card/3DS2U/multiplayer-room.txt';target.parent.mkdir(parents=True)
                 target.write_text('host=custom.example\nnetwork_token=private\n'+suffix)
                 multiplayer.write_config(root/'card',cfg)
                 self.assertIn('host=custom.example\nnetwork_token=private\n',target.read_text())
@@ -79,7 +79,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
                 cfg = root/'defaults.json'
                 cfg.write_text(json.dumps({'host':'example.invalid','port':64000}))
                 card = root/'card'
-                target = card/'3dii-u'/'multiplayer-room.txt'
+                target = card/'3DS2U'/'multiplayer-room.txt'
                 redirected = target.parent if directory else target
                 redirected.parent.mkdir(parents=True)
                 outside = root/'outside'
@@ -110,7 +110,7 @@ class MultiplayerDefaultsTests(unittest.TestCase):
             with patch.object(os, 'rename' if os.name == 'nt' else 'link', side_effect=interrupt):
                 with self.assertRaisesRegex(OSError, 'interrupted publication'):
                     multiplayer.write_config(card, cfg)
-            self.assertEqual(list((card/'3dii-u').iterdir()), [])
+            self.assertEqual(list((card/'3DS2U').iterdir()), [])
             self.assertEqual(multiplayer.write_config(card, cfg).read_text(),
                              multiplayer.room_text('example.invalid', 64000))
 

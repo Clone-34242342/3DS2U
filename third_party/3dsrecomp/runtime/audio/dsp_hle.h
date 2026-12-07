@@ -95,6 +95,9 @@ private:
         bool cur_looping = false;
         std::vector<Sample> decoded;  // ADPCM samples decoded so far (decoded on demand)
         u32 adpcm_decoded = 0;        // a multiple of 14 or cur_length; PCM is read live
+#if defined(__WIIU__) && !defined(RECOMP_RESUMABLE)
+        AdpcmState decoded_end{};  // predictor after the most recent fetch
+#endif
         bool buffer_update = false;
         bool update_unpublished = false;  // the current buffer changed since the game was last given a status
         u16 last_buffer_id = 0, current_buffer_id = 0;

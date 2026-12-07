@@ -17,6 +17,7 @@
 #include <gx2/event.h>
 #include <proc_ui/procui.h>
 #include <sysapp/launch.h>
+#include <coreinit/mcp.h>
 #include <sysapp/title.h>
 #include <sys/stat.h>
 #include <malloc.h>
@@ -77,7 +78,7 @@ static char crash_msg[512];
 static OSTime trace_start;
 static const char *volatile trace_stage = "before main";
 
-// (measuring builds) the start, step by step, in sd:/3dii-u/<title id>/start.txt, each line written and closed at once from the first line of
+// (measuring builds) the start, step by step, in sd:/3DS2U/<title id>/start.txt, each line written and closed at once from the first line of
 // main on, before the log is up: a title that stops starting (a console's error 199-9999 on a new title) still says how far it got
 static void start_mark(const char *what) {
     static bool done;
@@ -85,8 +86,8 @@ static void start_mark(const char *what) {
     static char path[80];
     if (!path[0]) {
         char dir[64];
-        snprintf(dir, sizeof dir, "fs:/vol/external01/3dii-u/%016llx", (unsigned long long)OSGetTitleID());
-        mkdir("fs:/vol/external01/3dii-u", 0777);
+        snprintf(dir, sizeof dir, "fs:/vol/external01/3DS2U/%016llx", (unsigned long long)OSGetTitleID());
+        mkdir("fs:/vol/external01/3DS2U", 0777);
         mkdir(dir, 0777);
         snprintf(path, sizeof path, "%s/start.txt", dir);
         remove(path);
@@ -592,11 +593,11 @@ static int hid_thread(int, void *) {
             last_network_input=now;
             wiiu::network_menu::pointer(network_touch,network_px,network_py,network_ry,seconds);
         }
-        wiiu::menu_input(presses, toggle_menu);
+        if (!wiiu::keyboard_open()) wiiu::menu_input(presses, toggle_menu);
         if (tap && !presses && !toggle_menu && menu_was_open && wiiu::menu_open() && !wiiu::network_menu::active()) wiiu::menu_touch(px, py);
         const bool menu_took_input = menu_was_open || wiiu::menu_open();
-        if (!menu_took_input || wiiu::network_keyboard::active()) {
-            wiiu::keyboard_input(presses, tap, px, py);
+        if (!menu_took_input) {
+            wiiu::keyboard_poll();
             wiiu::mii_selector_input(presses, tap, px, py);
         }
 #ifdef RECOMP_MODULES
@@ -613,10 +614,6 @@ static int hid_thread(int, void *) {
         }
         if (autoplay || kernel::g_live_path || wiiu::test_run()) {
             tick++;
-            if (tick % 500 == 0 && wiiu::keyboard_open()) {
-                wiiu::keyboard_input(VPAD_BUTTON_PLUS, false, 0, 0);
-                if (wiiu::keyboard_open()) wiiu::keyboard_input(0, true, 117, 250);  // a letter or the first digit
-            }
             if (!hold_mii_picker && wiiu::mii_selector_open()) wiiu::mii_selector_input(VPAD_BUTTON_A, false, 0, 0);
         }
         if (autoplay) {
@@ -873,16 +870,16 @@ static int watchdog_thread(int, void *) {
 volatile bool wiiu::settings_due;
 wiiu::save_backup::Requests wiiu::save_backup::requests;
 
-// The log of a measuring build played on a console: on the SD card, sd:/3dii-u/<title id>/log.txt, for the PC to read, kept up to date every
+// The log of a measuring build played on a console: on the SD card, sd:/3DS2U/<title id>/log.txt, for the PC to read, kept up to date every
 // 10 s (card_thread) so a freeze leaves what led up to it. In storage of its own in a test run the PC drives (live.txt), or with no card to write.
 static std::string log_path() {
     const std::string own = wiiu::data_dir() + "/log.txt";
     struct stat st;
     if (!kMeasure || stat((wiiu::data_dir() + "/live.txt").c_str(), &st) == 0) return own;
     char dir[64];
-    snprintf(dir, sizeof dir, "fs:/vol/external01/3dii-u/%016llx", (unsigned long long)OSGetTitleID());
+    snprintf(dir, sizeof dir, "fs:/vol/external01/3DS2U/%016llx", (unsigned long long)OSGetTitleID());
     wiiu::fs_begin(0xC00D);
-    mkdir("fs:/vol/external01/3dii-u", 0777);
+    mkdir("fs:/vol/external01/3DS2U", 0777);
     mkdir(dir, 0777);
     const bool there = stat(dir, &st) == 0;
     wiiu::fs_end();
@@ -933,8 +930,9 @@ static int card_thread(int, void *) {
         wiiu::confirm_launcher_module();
 #endif
         wiiu::save_flush(false);
-        // a live.txt means a test run, likely in Cemu, which gets killed rather than quit
-        if (want_log_sync || (kernel::g_live_path && pass % 150 == 0) || (kMeasure && pass % 50 == 0)) {
+        // Diagnostic runs need periodic reports even if the title hangs before quitting.
+        const bool periodic_log = (kMeasure || cpu_summary) && pass % 50 == 0;
+        if (want_log_sync || periodic_log || (kernel::g_live_path && pass % 150 == 0)) {
             const bool leaving = want_log_sync;
             want_log_sync = false;
             wiiu::fs_begin(0xC001);
@@ -990,7 +988,7 @@ static bool recovery_file_open;
 
 static void recovery_prepare() {
     snprintf(recovery_path, sizeof recovery_path,
-        "/vol/external01/wiiu/3dii-u/reports/%016llx_%016llx.bin",
+        "/vol/external01/3DS2U/reports/%016llx_%016llx.bin",
         (unsigned long long)g_game.program_id, (unsigned long long)OSGetSystemTime());
     recovery_file_open = recovery_file.open(recovery_path, "w");
     OSReport("[3dii-u safety] report storage %s: %s\n", recovery_file_open ? "ready" : "unavailable", recovery_path);
@@ -1254,8 +1252,28 @@ static void select_converter_boot() {
     }
 }
 
+using HomebrewLauncher = int (*)(const char *);
+
+static HomebrewLauncher converter_homebrew_launcher() {
+    static const auto launch = []() -> HomebrewLauncher {
+        OSDynLoad_Module handle;
+        if (OSDynLoad_Acquire("homebrew_rpx_loader", &handle) != OS_DYNLOAD_OK) return nullptr;
+        void *symbol = nullptr;
+        if (OSDynLoad_FindExport(handle, OS_DYNLOAD_EXPORT_FUNC, "RL_LaunchHomebrew", &symbol) != OS_DYNLOAD_OK || !symbol) {
+            OSDynLoad_Release(handle);
+            return nullptr;
+        }
+        return reinterpret_cast<HomebrewLauncher>(symbol);
+    }();
+    return launch;
+}
+
 static bool prepare_converter_launch(u64 title) {
-    return !installed_converter_game(title).empty();
+    if (!installed_converter_game(title).empty() || kernel::converter_wup_title(title)) return true;
+    if (kernel::converter_homebrew_bundle(title).empty()) return false;
+    if (converter_homebrew_launcher()) return true;
+    OSReport("[converter] Aroma RPX loader unavailable for SD homebrew\n");
+    return false;
 }
 
 static bool queue_converter_launch(u64 title) {
@@ -1278,6 +1296,35 @@ static void dispatch_converter_launch(u32 low) {
         return;
     }
     const u64 title = converter_application_category | low;
+    if (installed_converter_game(title).empty()) {
+        if (const auto wup = kernel::converter_wup_title(title)) {
+            const int mcp = MCP_Open();
+            if (mcp < 0) return;
+            struct alignas(64) TitleBuffer { MCPTitleListType info; } buffer{};
+            const int status = MCP_GetTitleInfo(mcp, wup, &buffer.info);
+            MCP_Close(mcp);
+            if (status != 0 || buffer.info.titleId != wup) {
+                OSReport("[converter] WUP no longer available: %016llx\n", static_cast<unsigned long long>(wup));
+                return;
+            }
+            wiiu::save_flush(true);
+            OSReport("[converter] launching installed WUP %016llx\n", static_cast<unsigned long long>(wup));
+            _SYSLaunchTitleWithStdArgsInNoSplash(wup, nullptr);
+            return;
+        }
+        const auto bundle = kernel::converter_homebrew_bundle(title);
+        if (bundle.empty()) {
+            OSReport("[converter] SD homebrew removed before launch\n");
+            return;
+        }
+        if (const auto launch = converter_homebrew_launcher()) {
+            wiiu::save_flush(true);
+            OSReport("[converter] launching SD homebrew %s\n", bundle.c_str());
+            const int result = launch(bundle.c_str());
+            if (result) OSReport("[converter] SD homebrew launch failed (%d)\n", result);
+        }
+        return;
+    }
     FILE *file = fopen(converter_boot_temporary, "wb");
     if (!file) {
         LOG("[converter] could not write the boot selection\n");
@@ -1470,12 +1517,13 @@ void set_module_geometry(const void *table, u32 count);
 static std::string stage_converted_module(const std::string &source, const char *suffix) {
     namespace fs = std::filesystem;
     char relative[96];
-    snprintf(relative, sizeof(relative), "3ds-converter/boot/%016llx%s.rpl",
+    snprintf(relative, sizeof(relative), "3DS2U/boot/%016llx%s.rpl",
              (unsigned long long)OSGetTitleID(), suffix);
     const fs::path destination = fs::path("fs:/vol/external01") / relative;
     const fs::path temporary = destination.string() + ".new";
     std::error_code error;
     const auto fail = [&](const char *step, const std::error_code &failure) {
+        LOG("[converter] module staging %s failed (%d): %s\n", step, failure.value(), source.c_str());
         OSReport("[converter] module staging %s failed (%d): %s\n", step, failure.value(), source.c_str());
         return std::string{};
     };
@@ -1507,18 +1555,21 @@ static void bind_converted_game() {
         &rt_checkpoint_requested, &rt_bulk_copy_enabled, rt_dispatch, rt_svc,
         rt_preempt, rt_undefined, memcpy, sqrtf, sqrt,
     };
-    const auto try_bind = [&](const std::string &source, const char *suffix) -> const ConverterModule * {
-        const auto path = stage_converted_module(source, suffix);
+    const auto try_bind = [&](const std::string &source, const char *suffix,
+                              bool installed_code = false) -> const ConverterModule * {
+        const auto path = installed_code ? source : stage_converted_module(source, suffix);
         OSDynLoad_Module handle;
         if (path.empty()) return nullptr;
         const auto acquire = OSDynLoad_Acquire(path.c_str(), &handle);
         if (acquire != OS_DYNLOAD_OK) {
+            LOG("[converter] module acquire failed (%x): %s\n", (unsigned)acquire, path.c_str());
             OSReport("[converter] module acquire failed (%x): %s\n", (unsigned)acquire, path.c_str());
             return nullptr;
         }
         void *symbol = nullptr;
         const auto exported = OSDynLoad_FindExport(handle, OS_DYNLOAD_EXPORT_FUNC, "converter_bind", &symbol);
         if (exported != OS_DYNLOAD_OK || !symbol) {
+            LOG("[converter] converter_bind export failed (%x): %s\n", (unsigned)exported, path.c_str());
             OSReport("[converter] converter_bind export failed (%x): %s\n", (unsigned)exported, path.c_str());
             OSDynLoad_Release(handle);
             return nullptr;
@@ -1529,17 +1580,17 @@ static void bind_converted_game() {
 #else
         constexpr bool resumable = false;
 #endif
-        if (module && module->size >= sizeof(*module) && module->abi == CONVERTER_MODULE_ABI &&
+        if (module && module->size >= offsetof(ConverterModule, menu_brand) && module->abi == CONVERTER_MODULE_ABI &&
             module->program_id == g_game.program_id && module->entries && module->entry_count &&
             (!module->cro_count || module->cros) && (!module->class_count || module->classes) &&
             (!module->geometry_count || module->geometry) && bool(module->resumable) == resumable)
             return module;
-        if (module && module->size >= sizeof(*module))
-            OSReport("[converter] rejected ABI %u, title %016llx (expected %016llx), entries %u, resumable %u (expected %u)\n",
+        if (module && module->size >= offsetof(ConverterModule, menu_brand))
+            LOG("[converter] rejected ABI %u, title %016llx (expected %016llx), entries %u, resumable %u (expected %u)\n",
                      module->abi, (unsigned long long)module->program_id, (unsigned long long)g_game.program_id,
                      module->entry_count, module->resumable, (unsigned)resumable);
         else
-            OSReport("[converter] converter_bind returned no complete module descriptor: %s\n", path.c_str());
+            LOG("[converter] converter_bind returned no complete module descriptor: %s\n", path.c_str());
         OSDynLoad_Release(handle);
         return nullptr;
     };
@@ -1548,23 +1599,41 @@ static void bind_converted_game() {
         const auto paths = wiiu::launcher_modules(OSGetTitleID(), g_game.program_id, converter_content);
         if (!paths[0].empty()) {
             module = try_bind(paths[0], "-candidate");
+            LOG("[converter] inbox module bind %s\n", module ? "accepted" : "rejected");
             OSReport("[converter] inbox module bind %s\n", module ? "accepted" : "rejected");
-            if (!module) wiiu::reject_launcher_module();
+            if (module) LOG("[converter] running trial module %s\n", paths[0].c_str());
+            else wiiu::reject_launcher_module();
         }
         for (size_t i = 1; !module && i < paths.size(); ++i) {
             if (paths[i].empty()) continue;
             const char *slot = i == 1 ? "-active" : "-previous";
             module = try_bind(paths[i], slot);
-            if (module) OSReport("[converter] booting saved replacement slot %s\n", slot + 1);
+            if (module) {
+                LOG("[converter] running saved module %s (%s)\n", paths[i].c_str(), slot + 1);
+                OSReport("[converter] booting saved replacement slot %s\n", slot + 1);
+            }
         }
     }
     if (!module) module = try_bind(converter_module_source, "");
     if (!module && converter_content == CONTENT_DIR) {
+        LOG("[converter] saved module unavailable or incompatible, trying factory module\n");
         OSReport("[converter] saved module unavailable or incompatible, trying factory module\n");
-        module = try_bind(converter_content + "/converter-factory.rpl", "-factory");
+        module = try_bind("converter-factory.rpl", "-factory", true);
+        if (!module) module = try_bind(converter_content + "/converter-factory.rpl", "-factory");
         if (module) wiiu::launcher_factory_bound();
     }
     if (!module) FATAL("No compatible converted game module could be loaded.\n");
+    if (module->size >= sizeof(*module)) {
+        const char *title = nullptr;
+        switch (module->menu_brand) {
+        case CONVERTER_MENU_3DS2U: title = "3DS2U Menu"; break;
+        case CONVERTER_MENU_CHATGPT: title = "ChatGPT Menu"; break;
+        }
+        if (title) {
+            wiiu::gfx_set_menu_title(title);
+            LOG("[converter] menu heading: %s\n", title);
+        }
+    }
     set_game_code(module->entries, module->entry_count);
     set_game_cros(module->cros, module->cro_count);
     gpu::set_module_geometry(module->geometry, module->geometry_count);
@@ -1572,6 +1641,50 @@ static void bind_converted_game() {
              (unsigned long long)module->program_id);
 }
 #endif
+
+// The installed base keeps an immutable recovery copy. Include its build time
+// in the SD filename so rebuilding the same title preserves both manifests.
+static void restore_base_manifest() {
+    namespace fs = std::filesystem;
+    const fs::path content = CONTENT_DIR;
+    const auto source = content / "3ds2u-base.json";
+    std::error_code error;
+    const auto size = fs::file_size(source, error);
+    if (error || !size || size > (1u << 20)) return;
+
+    FILE *marker = fopen((content / "3dii-base-built-at.txt").c_str(), "rb");
+    if (!marker) return;
+    char stamp[40]{};
+    const bool read = fgets(stamp, sizeof stamp, marker) && fgetc(marker) == EOF && !ferror(marker);
+    fclose(marker);
+    constexpr std::string_view pattern = "0000-00-00T00:00:00.000000+00:00\n";
+    if (!read || strlen(stamp) != pattern.size()) return;
+    std::string digits;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] == '0') {
+            if (stamp[i] < '0' || stamp[i] > '9') return;
+            digits += stamp[i];
+        } else if (stamp[i] != pattern[i]) return;
+    }
+
+    char title[17];
+    snprintf(title, sizeof title, "%016llX", (unsigned long long)OSGetTitleID());
+    const fs::path directory = "fs:/vol/external01/3DS2U/base-manifests";
+    const auto destination = directory / (std::string(title) + "-" + digits + ".base.json");
+    if (fs::exists(destination, error) || error) return;
+    fs::create_directories(directory, error);
+    if (error) return;
+    const auto temporary = destination.string() + "." + std::to_string(OSGetSystemTime()) + ".tmp";
+    if (fs::copy_file(source, temporary, fs::copy_options::none, error) &&
+        !fs::exists(destination, error) && !error) {
+        fs::rename(temporary, destination, error);
+        if (!error) {
+            OSReport("[converter] restored %s to the SD card\n", destination.filename().c_str());
+            return;
+        }
+    }
+    fs::remove(temporary, error);
+}
 
 int main(int argc, char **argv) {
     OSReport("[3dii-u startup] main entered, build %s\n", g_build_stamp);
@@ -1607,6 +1720,7 @@ int main(int argc, char **argv) {
     const auto update_match = wiiu::wup_update::check(CONTENT_DIR);
     if (update_match == wiiu::wup_update::Match::Invalid || update_match == wiiu::wup_update::Match::WrongBase)
         report_stuck("This WUP update does not match the installed base. Install the matching full base and update on the same device. Your saves have not been replaced.");
+    restore_base_manifest();
     start_mark(last_note);  // what the save storage said
     stage("system up");
     // A physical SD marker enables the lightweight console independently of the
@@ -1614,7 +1728,7 @@ int main(int argc, char **argv) {
     bool remote_console = kMeasure;
     {
         wiiu::PhysicalFile marker;
-        remote_console |= marker.open("/vol/external01/wiiu/3dii-u/debug/console-enable", "r");
+        remote_console |= marker.open("/vol/external01/3DS2U/debug/console-enable", "r");
     }
     if (remote_console) {
         OSReport("[3dii-u debug] lightweight console enabled on TCP 4405\n");
@@ -1635,12 +1749,16 @@ int main(int argc, char **argv) {
     select_converter_boot();
     if (converter_content != CONTENT_DIR) wiiu::menu_enable_converter_home();
     load_game(converter_content);
+    kernel::preload_converter_wup_titles();
     wiiu::import_launcher_shaders(converter_content == CONTENT_DIR ? g_game.program_id : 0);
     bind_converted_game();
     kernel::configure_home_menu_launch(prepare_converter_launch, queue_converter_launch);
     kernel::configure_manual_launch(queue_converter_manual);
 #else
     load_game(CONTENT_DIR);
+#ifdef RECOMP_SD_SHADERS
+    wiiu::import_launcher_shaders(g_game.program_id);
+#endif
     wiiu::configure_converter_pair(g_game.program_id);
 #endif
     stage("game loaded");

@@ -417,14 +417,22 @@ struct AptService : Service {
         case 0x0004:  // Finalize
             ipc.ok();
             break;
-        case 0x0005:  // GetAppletManInfo(pos)
+        case 0x0005: {  // GetAppletManInfo(pos)
+            const bool home = is_home_menu();
+            const u32 requested_position = ipc[1];
             ipc.ok(5);
-            ipc.set(2, 0);       // active applet pos: app
-            ipc.set(3, 0);       // requested applet id
-            ipc.set(4, 0x101);   // home menu
-            ipc.set(5, is_home_menu() ? 0x101 : 0x300);
+            ipc.set(2, home ? 2 : 0);  // system or application slot
+            ipc.set(3, home && requested_position == 2 ? 0x101 : 0);
+            ipc.set(4, 0x101);
+            ipc.set(5, home ? 0x101 : 0x300);
             break;
+        }
         case 0x0006: {  // GetAppletInfo(app_id)
+            if (is_home_menu() && ipc[1] == 0x300) {
+                // HOME is the only running title. Its Application slot is empty.
+                ipc.result(0xC880CFFAu);  // Applet / NotFound / Status
+                break;
+            }
             ipc.ok(7);
             ipc.set64(2, is_home_menu() ? g_game.program_id : 0x0004003000008F02ull);
             ipc.set(4, 0);  // media type

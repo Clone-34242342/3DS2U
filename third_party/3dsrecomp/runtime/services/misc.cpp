@@ -1074,7 +1074,9 @@ struct Am : Service {
     using Service::Service;
     static std::vector<u8> records(const char *name) {
         std::vector<u8> d;
-        if (FILE *f = fopen((g_game.dir + "/" + name).c_str(), "rb")) {
+        auto root = strncmp(name, "dlc_", 4) == 0 ? home_theme_catalog() : std::string{};
+        if (root.empty()) root = g_game.dir;
+        if (FILE *f = fopen((root + "/" + name).c_str(), "rb")) {
             u8 buf[4096];
             for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) d.insert(d.end(), buf, buf + n);
             fclose(f);
@@ -1173,12 +1175,25 @@ struct Am : Service {
             break;
         case 0x0025: {  // CheckContentRights for locally supplied titles
             const u64 title = u64(ipc[1]) | (u64(ipc[2]) << 32);
-            const bool present = title == g_game.program_id || !system_archive_path(title).empty() ||
-                                 !converter_title_icon(title).empty();
-            VLOG("[am] CheckContentRights title=%016llx index=%u present=%u\n",
-                 (unsigned long long)title, ipc[3] & 0xffff, unsigned(present));
+            const u32 index = ipc[3] & 0xffff;
+            bool owned = false;
+            if (title >> 32 == 0x0004008C) {
+                const auto contents = dlc_contents(title);
+                for (size_t offset = 0; offset < contents.size(); offset += 0x18) {
+                    const u32 record_index = contents[offset] | (u32(contents[offset + 1]) << 8);
+                    if (record_index == index) {
+                        owned = (contents[offset + 16] & 2) != 0;
+                        break;
+                    }
+                }
+            } else if (index == 0) {
+                owned = title == g_game.program_id || !system_archive_path(title).empty() ||
+                        !converter_title_icon(title).empty();
+            }
+            VLOG("[am] CheckContentRights title=%016llx index=%u owned=%u\n",
+                 (unsigned long long)title, index, unsigned(owned));
             ipc.ok(2);
-            ipc.set(2, present && (ipc[3] & 0xffff) == 0);
+            ipc.set(2, owned);
             break;
         }
         case 0x1001: {  // GetDLCContentInfoCount(media type, title id)

@@ -10,7 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <cmath>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <tuple>
@@ -55,6 +58,28 @@ struct GsxRecord {
 std::vector<std::string> fs_keys;
 std::vector<VsRecord> vs_records;
 std::vector<GsxRecord> gsx_records;
+
+using GeometryCost = std::tuple<double, u64, u64>;  // elapsed milliseconds, vertices, draws
+
+std::map<u64, GeometryCost> geometry_profile(const fsys::path &path) {
+    std::map<u64, GeometryCost> costs;
+    std::ifstream input(path);
+    for (std::string line; std::getline(input, line);) {
+        const auto at = line.find("[geometry-hot] ");
+        if (at == std::string::npos) continue;
+        unsigned long long key, vertices, draws;
+        unsigned entry, reason;
+        double elapsed;
+        if (std::sscanf(line.c_str() + at, "[geometry-hot] key %16llx entry %u reason %u vertices %llu draws %llu elapsed-ms %lf",
+                        &key, &entry, &reason, &vertices, &draws, &elapsed) != 6 ||
+            !key || !std::isfinite(elapsed) || elapsed < 0) continue;
+        auto &[ms, vertex_count, draw_count] = costs[key];
+        ms += elapsed;
+        vertex_count += vertices;
+        draw_count += draws;
+    }
+    return costs;
+}
 
 constexpr u32 kShaderWords = 4096;
 
@@ -172,13 +197,20 @@ int main(int argc, char **argv) {
         read_log((fsys::path(logs) / "confirmed.bin").string());
         preferred_fs_keys = fs_keys;
     }
+    const auto runtime_priorities = fsys::path(logs) / "runtime-material-priority.bin";
     for (const auto &e : fsys::directory_iterator(logs)) {
-        if (e.path().extension() != ".bin" || e.path().filename() == "confirmed.bin") continue;
+        if (e.path().extension() != ".bin" || e.path().filename() == "confirmed.bin" ||
+            e.path() == runtime_priorities) continue;
         const auto begin = fs_keys.size();
         read_log(e.path().string());
         if (!e.path().filename().string().starts_with("other_"))
             preferred_fs_keys.insert(preferred_fs_keys.end(), fs_keys.begin() + begin, fs_keys.end());
     }
+    const auto runtime_start = fs_keys.size();
+    if (fsys::is_regular_file(runtime_priorities))
+        read_log(runtime_priorities.string());
+    preferred_fs_keys.insert(preferred_fs_keys.begin(),
+                             fs_keys.begin() + runtime_start, fs_keys.end());
     printf("%zu fragment keys (%zu shipped), %zu vertex records\n", fs_keys.size(), shipped, vs_records.size());
 
     // Preserve the exact discovered inputs for material/lighting family generation.
@@ -325,40 +357,64 @@ int main(int argc, char **argv) {
     // gsx.txt names them, for tools/win/build3ds.py: one a GPU can't take is left out of the index, and its draws stay with the CPU.
     u32 gsx = 0;
     std::set<u32> gsx_shaders;
+    using DecodedShader = std::unique_ptr<ShaderProgram, decltype(&shader_free)>;
+    struct GeometryJob {
+        const GsxRecord *record;
+        DecodedShader vs, gs;
+        u64 key;
+        GeometryCost cost;
+    };
+    const auto costs = geometry_profile(fsys::path(logs) / "runtime-geometry-profile.log");
+    std::vector<GeometryJob> geometry_jobs;
     for (const GsxRecord &r : gsx_records) {
         auto decode = [](const VsRecord &v) {
             std::vector<u32> code = v.code, swz = v.swz;
             const u32 nc = (u32)code.size();
             code.resize(kShaderWords);
             swz.resize(kShaderWords);
-            return shader_decode(code.data(), nc, swz.data());
+            return DecodedShader(shader_decode(code.data(), nc, swz.data()), shader_free);
         };
-        ShaderProgram *vs = decode(r.vs), *gs = decode(r.gs);
+        auto vs = decode(r.vs), gs = decode(r.gs);
         bool vb[16], gb[16];
-        u32 vbm = 0, gbm = 0;
         for (u32 i = 0; i < 16; i++) {
             vb[i] = r.vs.b[i];
             gb[i] = r.gs.b[i];
-            vbm |= (u32)vb[i] << i;
-            gbm |= (u32)gb[i] << i;
         }
+        const u64 key = gsx_variant_key(vs.get(), r.vs.entry, vb, gs.get(), r.gs.entry, gb, (const u8 (*)[4])r.gs.iu,
+                                        r.vs_outmask, r.gs_in, r.gs_perm, r.gs.slots, r.turns);
+        const auto cost = costs.find(key);
+        geometry_jobs.push_back({&r, std::move(vs), std::move(gs), key, cost == costs.end() ? GeometryCost{} : cost->second});
+    }
+    std::stable_sort(geometry_jobs.begin(), geometry_jobs.end(),
+                     [](const GeometryJob &a, const GeometryJob &b) { return a.cost > b.cost; });
+    for (const auto &[record, vs, gs, key, cost] : geometry_jobs) {
+        const GsxRecord &r = *record;
+        u32 vbm = 0, gbm = 0;
+        for (u32 i = 0; i < 16; i++) {
+            vbm |= (u32)(r.vs.b[i] != 0) << i;
+            gbm |= (u32)(r.gs.b[i] != 0) << i;
+        }
+        if (cost != GeometryCost{})
+            printf("geometry priority %016llx: %.3f ms, %llu vertices, %llu draws\n",
+                   (unsigned long long)key, std::get<0>(cost),
+                   (unsigned long long)std::get<1>(cost), (unsigned long long)std::get<2>(cost));
         u32 inputs = 0, tris = 0;
-        const std::string src = gen_gsx_glsl(vs, r.vs.entry, vbm, (const u8 (*)[4])r.vs.iu, gs, r.gs.entry, gbm, (const u8 (*)[4])r.gs.iu, r.vs_outmask, r.gs_in,
-                                             r.gs_perm, r.gs.slots, r.turns, &inputs, &tris);
+        const char *rejection = "translation_rejected";
+        const std::string src = gen_gsx_glsl(vs.get(), r.vs.entry, vbm, (const u8 (*)[4])r.vs.iu, gs.get(), r.gs.entry, gbm, (const u8 (*)[4])r.gs.iu, r.vs_outmask, r.gs_in,
+                                             r.gs_perm, r.gs.slots, r.turns, &inputs, &tris, &rejection);
         if (src.empty() || tris > 0xffff) {
-            // GSX may fail before the vertex translator's diagnostic variables
-            // are updated, so do not attach a stale instruction/line to it.
             u64 geometry_id;
             u32 geometry_bools, geometry_loops;
-            shader_entry_info(gs, r.gs.entry, &geometry_id, &geometry_bools, &geometry_loops);
-            diagnostic("geometry_pipeline", geometry_id, r.gs.entry, gbm, 0, 0,
-                       src.empty() ? "translation_rejected" : "triangle_count_limit");
+            shader_entry_info(gs.get(), r.gs.entry, &geometry_id, &geometry_bools, &geometry_loops);
+            diagnostic("geometry_pipeline", geometry_id, r.gs.entry, gbm,
+                       gpu::shader_glsl_fail_at, gpu::shader_glsl_fail_line,
+                       src.empty() ? rejection : "triangle_count_limit");
+            printf("geometry %016llx rejected: %s\n", (unsigned long long)key,
+                   src.empty() ? rejection : "triangle_count_limit");
             failed++;
             continue;
         }
         const u32 i = add_vs(src);
-        const u64 key = gsx_variant_key(vs, r.vs.entry, vb, gs, r.gs.entry, gb, (const u8 (*)[4])r.gs.iu, r.vs_outmask, r.gs_in, r.gs_perm, r.gs.slots,
-                                        r.turns);
         vs_index[key] = {i, (inputs & 0xffff) | tris << 16};
         gsx_shaders.insert(i);
         gsx++;

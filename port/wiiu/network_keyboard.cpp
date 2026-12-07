@@ -1,5 +1,7 @@
 #include "network_keyboard.h"
 #include "wiiu.h"
+#include "swkbd.h"
+#include "rt.h"
 #include <nn/swkbd.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/dynload.h>
@@ -8,17 +10,19 @@
 #include <mutex>
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 namespace wiiu::network_keyboard {
 namespace {
 std::mutex mutex;
-bool requested,opened,fallback,finished,ok,native_created;
+bool requested, opened, finished, ok, native_created;
 std::string heading,text,original;
 unsigned maximum=128;
-bool password,numpad,wide;
+bool password, numpad, game_input;
+swkbd::Request rules;
 VPADStatus pad{};
 void *memory;
 FSClient *client;
-char16_t initial_text[513]{};
+char16_t initial_text[513]{}, hint_text[129]{}, ok_text[33]{};
 void release_native() {
     if(native_created){GX2DrawDone();nn::swkbd::Destroy();}
     native_created=false;
@@ -43,7 +47,7 @@ void widen(const std::string &in,char16_t *out,unsigned limit) {
 // UTF-16 to UTF-8, control characters left out
 std::string narrow(const char16_t *p,unsigned limit) {
     std::string s;
-    for(unsigned i=0;p&&p[i]&&i<limit;i++){
+    for(unsigned i=0;p&&i<limit&&p[i];i++){
         unsigned cp=p[i];
         if(cp>=0xd800&&cp<0xdc00&&i+1<limit&&p[i+1]>=0xdc00&&p[i+1]<0xe000)cp=0x10000+((cp-0xd800)<<10)+(p[++i]-0xdc00);
         if(cp<32||cp==127)continue;
@@ -55,10 +59,21 @@ std::string narrow(const char16_t *p,unsigned limit) {
     return s;
 }
 }
-void request(const std::string &title,const std::string &value,unsigned length,bool hidden,bool digits,bool unicode) {
-    std::lock_guard lock(mutex);if(requested||opened)return;
-    heading=title;original=value;maximum=std::min(512u,length);password=hidden;numpad=digits;wide=unicode;
-    requested=true;fallback=false;finished=false;ok=false;pad={};
+bool request(const std::string &title, const std::string &value, unsigned length, bool hidden,
+             bool digits, const swkbd::Request *game) {
+    std::lock_guard lock(mutex);
+    if (requested || opened || finished) return false;
+    heading = title;
+    original = value;
+    maximum = std::min(512u, length);
+    password = hidden;
+    numpad = digits;
+    game_input = game != nullptr;
+    rules = game ? *game : swkbd::Request{};
+    requested = true;
+    ok = false;
+    pad = {};
+    return true;
 }
 void input(const VPADStatus &p){std::lock_guard lock(mutex);const auto trigger=pad.trigger;pad=p;pad.trigger|=trigger;}
 bool active(){std::lock_guard lock(mutex);return requested||opened;}
@@ -66,25 +81,30 @@ bool take(std::string &out,bool &accepted){std::lock_guard lock(mutex);if(!finis
 bool draw(void (*target)(bool)){
     std::lock_guard lock(mutex);
     if(!requested&&!opened)return false;
-    if(fallback)return false;
     if(requested){
         requested=false;
         // WUT dynamically loads swkbd.rpl and restores its temporary allocator.
-        // Cemu and consoles without that system module use the existing overlay.
+        const auto unavailable = [] {
+            LOG("[swkbd] Wii U system keyboard unavailable; cancelled\n");
+            opened = false;
+            finished = true;
+            text.clear();
+            return false;
+        };
         OSDynLoad_Module module{};void *entry=nullptr;
-        if(wiiu::debug_flag("cemu") || OSDynLoad_Acquire("swkbd.rpl",&module)!=OS_DYNLOAD_OK){fallback=opened=true;return false;}
+        if(wiiu::debug_flag("cemu") || OSDynLoad_Acquire("swkbd.rpl",&module)!=OS_DYNLOAD_OK)return unavailable();
         const bool available=OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,"SwkbdCreate__3RplFPUcQ3_2nn5swkbd10RegionTypeUiP8FSClient",&entry)==OS_DYNLOAD_OK&&entry;
         OSDynLoad_Release(module);
-        if(!available){fallback=opened=true;return false;}
+        if(!available)return unavailable();
         const auto bytes=nn::swkbd::GetWorkMemorySize(0);
-        if(bytes<=16*1024*1024)memory=memalign(64,bytes);
+        if(bytes && bytes<=16*1024*1024)memory=memalign(64,bytes);
         client=static_cast<FSClient*>(memalign(64,sizeof(FSClient)));
-        if(!memory||!client){if(client){free(client);client=nullptr;}free(memory);memory=nullptr;fallback=opened=true;return false;}
+        if(!memory||!client){if(client){free(client);client=nullptr;}free(memory);memory=nullptr;return unavailable();}
         std::memset(client,0,sizeof *client);
-        if(FSAddClient(client,FS_ERROR_FLAG_NONE)<0){free(client);client=nullptr;free(memory);memory=nullptr;fallback=opened=true;return false;}
+        if(FSAddClient(client,FS_ERROR_FLAG_NONE)<0){free(client);client=nullptr;free(memory);memory=nullptr;return unavailable();}
         nn::swkbd::CreateArg create;create.workMemory=memory;create.fsClient=client;create.regionType=nn::swkbd::RegionType::USA;
         native_created=nn::swkbd::Create(create);
-        if(!native_created){release_native();fallback=opened=true;return false;}
+        if(!native_created){release_native();return unavailable();}
         nn::swkbd::AppearArg appear{};
         appear.keyboardArg.configArg.keyboardMode=numpad?nn::swkbd::KeyboardMode::Numpad:nn::swkbd::KeyboardMode::Utf8;
         appear.keyboardArg.configArg.disableNewLine=true;
@@ -92,22 +112,42 @@ bool draw(void (*target)(bool)){
         appear.inputFormArg.maxTextLength=maximum;
         appear.inputFormArg.passwordMode=password?nn::swkbd::PasswordMode::Hide:nn::swkbd::PasswordMode::Clear;
         appear.inputFormArg.higlightInitialText=true;
-        std::fill(std::begin(initial_text),std::end(initial_text),0);
-        if(wide)widen(original,initial_text,maximum);
-        else for(size_t i=0;i<std::min<size_t>(original.size(),maximum);i++)initial_text[i]=static_cast<unsigned char>(original[i]);
-        appear.inputFormArg.initialText=initial_text;
-        if(!nn::swkbd::AppearInputForm(appear)){release_native();fallback=opened=true;return false;}
+        std::fill(std::begin(initial_text), std::end(initial_text), 0);
+        std::fill(std::begin(hint_text), std::end(hint_text), 0);
+        std::fill(std::begin(ok_text), std::end(ok_text), 0);
+        widen(original, initial_text, maximum);
+        widen(heading, hint_text, std::size(hint_text) - 1);
+        widen(rules.ok, ok_text, std::size(ok_text) - 1);
+        appear.inputFormArg.initialText = initial_text;
+        if (hint_text[0]) appear.inputFormArg.hintText = hint_text;
+        if (ok_text[0]) appear.keyboardArg.configArg.okString = ok_text;
+        if(!nn::swkbd::AppearInputForm(appear)){release_native();return unavailable();}
         opened=true;
     }
     nn::swkbd::ControllerInfo info;info.vpad=&pad;
+    if (game_input) {
+        const char16_t *current = nn::swkbd::GetInputFormString();
+        const std::u16string_view value(current ? current : u"");
+        const bool nonblank = value.find_first_not_of(u' ') != std::u16string_view::npos;
+        const bool length_ok = value.size() <= maximum &&
+            (rules.valid != 1 || !value.empty()) &&
+            ((rules.valid != 2 && rules.valid != 3) || nonblank) &&
+            (rules.valid != 4 || value.size() == maximum);
+        const auto digits = std::count_if(value.begin(), value.end(), [](char16_t c) { return c >= u'0' && c <= u'9'; });
+        const bool characters_ok = (!rules.no_at || value.find(u'@') == std::u16string_view::npos) &&
+            (!rules.no_percent || value.find(u'%') == std::u16string_view::npos) &&
+            (!rules.no_backslash || value.find(u'\\') == std::u16string_view::npos) &&
+            (!rules.digits_limited || digits <= rules.max_digits);
+        nn::swkbd::SetEnableOkButton(length_ok && characters_ok);
+    }
     nn::swkbd::Calc(info);pad.trigger=0;
     if(nn::swkbd::IsNeedCalcSubThreadFont())nn::swkbd::CalcSubThreadFont();
     if(nn::swkbd::IsNeedCalcSubThreadPredict())nn::swkbd::CalcSubThreadPredict();
     const bool accept=nn::swkbd::IsDecideOkButton(nullptr);
     if(accept||nn::swkbd::IsDecideCancelButton(nullptr)){
         text.clear();
-        if(accept&&wide)text=narrow(nn::swkbd::GetInputFormString(),maximum);
-        else if(accept){const char16_t *p=nn::swkbd::GetInputFormString();for(unsigned i=0;p&&p[i]&&i<maximum;i++){unsigned c=p[i];if(c>=32&&c<127)text+=char(c);}}
+        if(accept&&game_input)text=narrow(nn::swkbd::GetInputFormString(),maximum);
+        else if(accept){const char16_t *p=nn::swkbd::GetInputFormString();for(unsigned i=0;p&&i<maximum&&p[i];i++){unsigned c=p[i];if(c>=32&&c<127)text+=char(c);}}
         ok=accept;nn::swkbd::DisappearInputForm();release_native();opened=false;finished=true;return true;
     }
     if(target)target(true);
@@ -115,11 +155,4 @@ bool draw(void (*target)(bool)){
     if(target)target(false);
     nn::swkbd::DrawDRC();pad.trigger=0;return true;
 }
-bool fallback_pending(){std::lock_guard lock(mutex);return fallback&&opened;}
-void fallback_finish(const std::string &value,bool accepted){std::lock_guard lock(mutex);text=value;ok=accepted;opened=requested=fallback=false;finished=true;}
-std::string label(){std::lock_guard lock(mutex);return heading;}
-std::string initial(){std::lock_guard lock(mutex);return original;}
-unsigned limit(){std::lock_guard lock(mutex);return maximum;}
-bool secret(){std::lock_guard lock(mutex);return password;}
-bool numeric(){std::lock_guard lock(mutex);return numpad;}
 }

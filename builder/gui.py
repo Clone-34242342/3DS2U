@@ -17,9 +17,10 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QBuffer, QIODevice, QObject, Property, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QBuffer, QIODevice, QObject, Property, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QIcon, QImage, QPixmap
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -239,14 +240,90 @@ def private(text):
     return text.replace(home, '%USERPROFILE%') if home and home != '~' else text
 
 
+def cemu_otp():
+    """Find a usable OTP dump at Cemu's per-user, sandbox, or portable path."""
+    home = Path.home()
+    if WIN:
+        roots = [Path(os.environ.get('APPDATA') or home / 'AppData' / 'Roaming') / 'Cemu']
+    else:
+        data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local' / 'share')
+        roots = [data / 'Cemu']
+        if sys.platform == 'darwin':
+            roots.insert(0, home / 'Library' / 'Application Support' / 'Cemu')
+        else:
+            roots.append(home / '.var' / 'app' / 'info.cemu.Cemu' / 'data' / 'Cemu')
+    for name in ('Cemu.exe', 'Cemu', 'cemu'):
+        if executable := shutil.which(name):
+            directory = Path(executable).resolve().parent
+            roots.extend((directory / 'portable', directory))
+    return next((str(root / 'otp.bin') for root in roots if otp_ok(root / 'otp.bin')), '')
+
+
+def emulator_profiles():
+    """Known emulator data roots paired with their Qt settings files."""
+    home = Path.home()
+    if WIN:
+        base = Path(os.environ.get('APPDATA') or home / 'AppData' / 'Roaming')
+        names = ('Azahar', 'Citra', 'Lime3DS', 'AzaharPlus')
+        candidates = [(base / name, base / name / 'config') for name in names]
+    else:
+        data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local' / 'share')
+        config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+        names = ('azahar-emu', 'citra-emu', 'lime3ds-emu', 'azaharplus-emu')
+        candidates = [(data / name, config / name) for name in names]
+        if sys.platform == 'darwin':
+            support = home / 'Library' / 'Application Support'
+            candidates += [(support / name, support / name / 'config')
+                           for name in ('Azahar', 'Citra', 'Lime3DS', 'AzaharPlus', *names)]
+        else:
+            for app, name in zip(('org.azahar_emu.Azahar', 'org.citra_emu.citra', 'io.github.lime3ds.Lime3DS'), names):
+                sandbox = home / '.var' / 'app' / app
+                candidates.append((sandbox / 'data' / name, sandbox / 'config' / name))
+    for data, config in candidates:
+        ini = next((folder / 'qt-config.ini' for folder in (config, data / 'config', data)
+                    if (folder / 'qt-config.ini').is_file()), None)
+        if ini or data.is_dir():
+            yield data, ini
+
+
+def emulator_storage(data, ini, name):
+    if ini:
+        options = QSettings(str(ini), QSettings.Format.IniFormat)
+        if options.value('Data Storage/use_custom_storage', False, type=bool):
+            override = Path(options.value(f'Data Storage/{name}_directory', '', type=str))
+            if override.is_absolute():
+                return override
+    return data / name
+
+
+def emulator_installed_programs(*, unreadable_home=None):
+    roots = dict.fromkeys(emulator_storage(data, ini, name)
+                         for data, ini in emulator_profiles() for name in ('nand', 'sdmc'))
+    return list(dict.fromkeys(path for root in roots for path in dumps.installed_programs(root, unreadable_home=unreadable_home)))
+
+
+def emulator_paths():
+    """Read configured ROM directories and NAND overrides without changing emulator settings."""
+    roms, system, keys = [], [], []
+    for data, ini in emulator_profiles():
+        nand = emulator_storage(data, ini, 'nand')
+        if ini:
+            options = QSettings(str(ini), QSettings.Format.IniFormat)
+            roms.extend(options.value(key, '', type=str) for key in options.allKeys()
+                        if re.fullmatch(r'UI/Paths/gamedirs/\d+/path', key))
+            roms.extend(options.value('UI/Paths/' + key, '', type=str)
+                        for key in ('gamedir', 'gameListRootDir', 'romsPath', 'roms_path'))
+        system.extend(str(p) for p in (nand, data) if dumps.nand_titles(p))
+        keys.extend(str(p) for p in (data / 'sysdata', data, nand, nand.parent)
+                    if user_files.check_boot9(p / 'boot9.bin') is None)
+    return (list(dict.fromkeys(p for p in roms if p and Path(p).is_absolute() and os.path.isdir(p))),
+            list(dict.fromkeys(system)), list(dict.fromkeys(keys)))
+
+
 def emulator_folders(everywhere=True):
-    """Folders with a 3DS NAND, where the system archives (shared font, Mii data) can come from: Azahar's, Citra's and Lime3DS's user folders,
-    then (everywhere) any folder a few levels down in Downloads, Desktop and Documents, whatever its name: a portable emulator's user folder,
-    or a copy of one. A Miitopia built without them stopped on the console, the files being in such a copy in Downloads (Nov 9)."""
+    """Find emulator NANDs first, then look for portable copies in user folders."""
     home = os.path.expanduser('~')
-    base = os.environ.get('APPDATA', '') if WIN else os.path.join(home, '.local', 'share')
-    names = ('Azahar', 'Citra', 'Lime3DS') if WIN else ('azahar-emu', 'citra-emu', 'lime3ds-emu')
-    found = [p for p in (os.path.join(base, n) for n in names) if dumps.nand_titles(p)]
+    _, found, _ = emulator_paths()
     if not everywhere:
         return found
     places = (QStandardPaths.StandardLocation.DownloadLocation, QStandardPaths.StandardLocation.DesktopLocation,
@@ -802,6 +879,7 @@ class BuildJob:
     detail: str = ''
     ftp: str = ''  # the Wii U's address, when the game is sent to it over the network once built (wiiu_ftp.py)
     sent: bool = False
+    first_launch_shaders: str = ''
     game_path: str = ''  # for the history: which game, to build it again
     title: str = ''  # its title ID, 16 hex digits
     started: float = 0.0
@@ -825,6 +903,7 @@ class App(QObject):
             notify = _signals[name] = Signal()
         return Property(kind, lambda self: self._s[name], notify=notify)
 
+    homeMenu = _p(bool, 'homeMenu')
     hasGame, gameName, maker, badge, known = _p(bool, 'hasGame'), _p(str, 'gameName'), _p(str, 'maker'), _p(str, 'badge'), _p(bool, 'known')
     note, meta, icon = _p(str, 'note'), _p(str, 'meta'), _p(str, 'icon')
     updateText, hasUpdate, dlcText, hasDlc = _p(str, 'updateText'), _p(bool, 'hasUpdate'), _p(str, 'dlcText'), _p(bool, 'hasDlc')
@@ -916,15 +995,15 @@ class App(QObject):
         saved_version = self.st.get('wup_update_version')
         if type(saved_version) is not int or not 1 <= saved_version <= pipeline.wup_update.MAX_UPDATE_VERSION:
             saved_version = pipeline.wup_update.UPDATE_VERSION
-        self._s = dict(wupBaseVersion=pipeline.wup_update.BASE_VERSION, wupUpdateVersion=saved_version, hasGame=False, gameName='', gameLanguage='', language='', languages=self.gameLanguages, maker='', badge='', known=False, icon='', meta='',
+        self._s = dict(wupBaseVersion=pipeline.wup_update.BASE_VERSION, wupUpdateVersion=saved_version, hasGame=False, homeMenu=False, gameName='', gameLanguage='', language='', languages=self.gameLanguages, maker='', badge='', known=False, icon='', meta='',
                        menuStyle=self.st.get('menu_style') if self.st.get('menu_style') in ('classic', 'vc') else 'new',
                        vcMenuText='', vcMenuReady=False, vcMenuPreview='',
                        menuShortcut=shortcut if pipeline.valid_menu_shortcut(shortcut) else '',
                        note='Pick one of your 3DS games to start. The builder reads its name and icon, and asks about its update and DLC.',
                        updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, mods=[], artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
-                       launcherShaderStorage=self.st.get('launcher_shader_storage') if self.st.get('launcher_shader_storage') in pipeline.launcher_shaders.DEVICES else 'usb',
+                       launcherShaderStorage=self.st.get('launcher_shader_storage') if self.st.get('launcher_shader_storage') in pipeline.launcher_shaders.DEVICES else pipeline.launcher_shaders.DEFAULT_DEVICE,
                        compileShaderMisses=self.st.get('compile_shader_misses', True),
-                       otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew','launcher-shaders') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
+                       otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew','launcher-shaders','launcher-module','launcher-both') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
                        buildName='', queueItems=[], queuePending=0, queueRunning=False,
                        rootOk=bool(pipeline.ROOT) and os.path.isfile(os.path.join(pipeline.ROOT, 'tools', 'win', 'build3ds.py')),
@@ -1334,9 +1413,48 @@ class App(QObject):
     def chooseGame(self):
         if self._s['building']:
             return
-        path = QFileDialog.getOpenFileName(None, 'Choose a 3DS game', self.st.get('last_dir', ''), DUMPS)[0]
+        start = self.st.get('last_dir') or next(iter(emulator_paths()[0]), '')
+        path = QFileDialog.getOpenFileName(None, 'Choose a 3DS game', start, DUMPS)[0]
         if path:
             self.open_game(path)
+
+    @Slot()
+    def chooseHomeMenu(self):
+        """Open a known HOME Menu export, or ask for one when the NAND copy is unreadable."""
+        if self.busy():
+            return
+        home_id = f'{dumps.HOME_MENU_ID:016x}'
+        recent = [entry['path'] for entry in reversed(self.st.get('library', []))
+                  if entry.get('id') == home_id and os.path.isfile(entry['path'])]
+        for path in dict.fromkeys(recent + emulator_installed_programs()):
+            try:
+                dump = dumps.Dump(path)
+                is_home = dump.title_id == dumps.HOME_MENU_ID
+                dump.f.close()
+            except (OSError, ValueError, dumps.DumpError):
+                continue
+            if is_home:
+                self.open_game(path, ask=False)
+                return
+        self.chooseHomeMenuFile()
+
+    @Slot()
+    def chooseHomeMenuFile(self):
+        if self.busy():
+            return
+        path = QFileDialog.getOpenFileName(None, 'Choose a readable North American 3DS HOME Menu export',
+                                           self.st.get('last_dir', ''), DUMPS)[0]
+        if not path:
+            return
+        dump = self.open_dump(path)
+        if dump is None:
+            return
+        is_home = dump.title_id == dumps.HOME_MENU_ID
+        dump.f.close()
+        if not is_home:
+            self.tell('Choose a 3DS HOME Menu export', 'This Builder supports the North American HOME Menu (0004003000008F02).', 'warn')
+            return
+        self.open_game(path, ask=False)
 
     def open_game(self, path, ask=True):
         self.st['last_dir'] = os.path.dirname(path)
@@ -1346,7 +1464,7 @@ class App(QObject):
         if d.kind in ('update', 'dlc'):
             self.tell(f'That\'s {"an update" if d.kind == "update" else "DLC"}', 'Choose the game itself first: you\'re asked about its update and DLC right after.')
             return
-        if d.kind not in ('game', 'demo'):
+        if d.kind not in dumps.BUILDABLE_KINDS:
             self.tell('That isn\'t a game', 'It looks like a system title.', 'error')
             return
         if d.encrypted() and not decrypt.have_keys(self.st['keys']):
@@ -1364,7 +1482,13 @@ class App(QObject):
         language = self.st.get('game_languages', {}).get(f'{d.title_id:016x}')
         info = pipeline.profile_for(d) or pipeline.derived(d)
         known = info['status'] in ('Plays', 'Complete')  # compat.json: tested on a real Wii U, or finished there
-        self.set(hasGame=True, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
+        home = d.kind == 'home'
+        output_format = self.outputFormat
+        if home:
+            output_format = 'wup'
+        elif self.homeMenu:
+            output_format = self.st.get('output_format', 'wup')
+        self.set(hasGame=True, homeMenu=home, outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form', coverChoices=[], coverState='')
         self.restoring = True  # cleared and filled again from what's remembered, which stays as it is
         try:
@@ -1385,11 +1509,11 @@ class App(QObject):
         self.set_game_sound(sound if sound and os.path.isfile(sound) else None, remember=False)
         save = self.st.get('save_in', {}).get(f'{d.title_id:016x}')
         self.set_save(save if save and os.path.isdir(save) else None, remember=False)
-        if saved is None:  # nothing chosen yet: its cover art, fetched off the window's thread
+        if saved is None and not home:  # nothing chosen yet: its cover art, fetched off the window's thread
             threading.Thread(target=self.fetch_cover, args=(d, info['name']), daemon=True).start()
         self.refresh_files()
         self.remember_game(d, info['name'])
-        if ask and not restored:  # a game picked again from the library, or with its extras remembered, keeps quiet
+        if ask and not restored and not home:  # a game picked again from the library, or with its extras remembered, keeps quiet
             self.run_flow(self.extras())
 
     def restore_extras(self, d, remembered):
@@ -1543,29 +1667,97 @@ class App(QObject):
         folder = QFileDialog.getExistingDirectory(None, 'Choose a folder with your 3DS games', self.st.get('last_dir', ''))
         if not folder:
             return
-        found, locked = 0, 0
+        self.scan_game_folders([folder])
+
+    @Slot()
+    def scanEmulatorGames(self):
+        if not self._s['building']:
+            self.find_system(False)
+            unreadable_home = []
+            self.scan_game_folders(emulator_paths()[0],
+                                   installed=emulator_installed_programs(unreadable_home=unreadable_home),
+                                   unreadable_home=unreadable_home)
+
+    @Slot()
+    def importHomeTheme(self):
+        if self.busy():
+            return
+        source = QFileDialog.getOpenFileName(None, 'Choose a 3DS HOME Menu theme', self.st.get('last_dir', ''),
+                                             '3DS HOME themes (*.zip *.cia)')[0]
+        if not source:
+            return
+        sd_root = QFileDialog.getExistingDirectory(None, 'Choose the root of the Wii U SD card', self.st.get('card', ''))
+        if not sd_root:
+            return
+        import home_themes
         decrypt.use_keys(self.st['keys'])
-        for top, dirs, files in os.walk(folder):
-            if top[len(folder):].count(os.sep) >= 2:
-                dirs[:] = []
-            for n in sorted(files):
-                if not n.lower().endswith(DUMP_EXTS) or found >= LIBRARY_MAX:
+        try:
+            target = home_themes.import_theme(source, sd_root)
+        except (OSError, ValueError) as error:
+            self.tell('Theme import failed', str(error), 'error')
+            return
+        self.tell('Theme copied', str(target))
+
+    @Slot()
+    def scanNand(self):
+        if self._s['building']:
+            return
+        folder = QFileDialog.getExistingDirectory(None, 'Choose an extracted 3DS NAND or emulator folder',
+                                                   self.st.get('system', ''))
+        if folder:
+            if dumps.nand_titles(folder):
+                self.import_system(folder, report_busy=True)
+                self.refresh_files()
+            unreadable_home = []
+            installed = list(dumps.installed_programs(folder, unreadable_home=unreadable_home))
+            self.scan_game_folders([], installed=installed, unreadable_home=unreadable_home)
+
+    def discover_emulator_library(self):
+        if self._s['building']:
+            return
+        self.find_system(False)
+        folders = emulator_paths()[0] if not self.st.get('library') else []
+        self.scan_game_folders(folders, installed=emulator_installed_programs(), quiet=True)
+
+    def scan_game_folders(self, folders, *, installed=(), quiet=False, unreadable_home=()):
+        found, locked = 0, 0
+        entries = {entry['path']: entry for entry in self.st.get('library', [])}
+        decrypt.use_keys(self.st['keys'])
+        candidates = list(installed)
+        for folder in folders:
+            for top, dirs, files in os.walk(folder):
+                if top[len(folder):].count(os.sep) >= 2:
+                    dirs[:] = []
+                candidates.extend(os.path.join(top, n) for n in sorted(files) if n.lower().endswith(DUMP_EXTS))
+        for path in dict.fromkeys(candidates):
+            if found >= LIBRARY_MAX:
+                break
+            if path in entries:
+                continue
+            try:
+                d = dumps.Dump(path)
+                if d.kind not in dumps.BUILDABLE_KINDS:
                     continue
-                try:
-                    d = dumps.Dump(os.path.join(top, n))
-                    if d.kind not in ('game', 'demo'):
-                        continue
-                    if d.encrypted() and not decrypt.have_keys(self.st['keys']):
-                        locked += 1
-                        continue
-                    d.read_names()
-                    info = pipeline.profile_for(d) or pipeline.derived(d)
-                except Exception:  # anything else in the folder
+                if d.encrypted() and not decrypt.have_keys(self.st['keys']):
+                    locked += 1
                     continue
-                self.remember_game(d, info['name'])
-                found += 1
+                d.read_names()
+                info = pipeline.profile_for(d) or pipeline.derived(d)
+            except (OSError, ValueError, dumps.DumpError, decrypt.DecryptError):
+                continue
+            entries[path] = dict(path=path, name=info['name'], id=f'{d.title_id:016x}',
+                                 product=d.product or '', icon=icon_url(d.icon) if d.icon else '')
+            found += 1
+        if found:
+            self.st['library'] = list(entries.values())[-LIBRARY_MAX:]
+            save_settings(self.st)
+            self.refresh_library()
+        if quiet:
+            return
         self.tell('Folder scanned', f'{found} game{"s" if found != 1 else ""} added to Your games.' +
-                  (f' {locked} encrypted one{"s" if locked != 1 else ""} need your 3DS keys first (Settings).' if locked else ''))
+                  (f' {locked} encrypted one{"s" if locked != 1 else ""} need your 3DS keys first (Settings).' if locked else '') +
+                  (' A 3DS HOME Menu was found, but its installed content could not be read as NCCH. '
+                   'Choose a readable .app, .cxi, or .cia export of your HOME Menu.' if unreadable_home else ''))
 
     @Slot('QVariantList')
     def dropFiles(self, urls):
@@ -2407,7 +2599,26 @@ class App(QObject):
 
     def find_system(self, everywhere):
         """the system files from an emulator's folder on this PC, if the builder has none yet"""
-        for folder in [] if dumps.have_system_archives(pipeline.ARCHIVES) else emulator_folders(everywhere):
+        _, detected, keys = emulator_paths()
+        changed = False
+        if not otp_ok(self.st.get('otp', '')) and (otp := cemu_otp()):
+            self.st['otp'] = otp
+            changed = True
+        if not decrypt.have_keys(self.st['keys']) and keys:
+            self.st['keys'] = keys[0]
+            decrypt.use_keys(keys[0])
+            changed = True
+        if changed:
+            save_settings(self.st)
+        configured = self.st.get('system')
+        if configured:
+            candidates = [configured]
+        else:
+            keys_root = Path(self.st['keys'])
+            archive_folders = (keys_root, keys_root / '3DS System Files', keys_root / 'system_archives')
+            candidates = [str(p) for p in archive_folders if dumps.have_system_archives(p)]
+            candidates.extend(emulator_folders(True) if everywhere else detected)
+        for folder in [] if dumps.have_system_archives(pipeline.ARCHIVES) else candidates:
             if self.import_system(folder) and dumps.have_system_archives(pipeline.ARCHIVES):
                 break
         self.refresh_files()
@@ -2434,7 +2645,11 @@ class App(QObject):
 
     @Slot(str)
     def setOutputFormat(self, value):
-        if self._s['building'] or value not in ('wup','wup-update','homebrew','launcher-shaders'): return
+        if self._s['building'] or value not in ('wup','wup-update','homebrew','launcher-shaders','launcher-module','launcher-both'): return
+        if self.homeMenu:
+            if value != 'wup-update':
+                self.set(outputFormat=value)
+            return
         self.st['output_format'] = value
         self.set(outputFormat=value)
         save_settings(self.st)
@@ -2503,12 +2718,13 @@ class App(QObject):
         self.set(target=t)
         self.refresh_files()
 
-    @Slot()
+    @Slot(result=bool)
     def chooseFolder(self):
         p = QFileDialog.getExistingDirectory(None, 'Choose where to save the game', self.st.get('folder', ''))
         if p:
             self.st['folder'] = p
             self.setTarget('folder')
+        return bool(p)
 
     # ---- where games are built (pipeline.BUILD): gigabytes of build files, on a drive the player chooses
     def build_folder(self):
@@ -2589,18 +2805,21 @@ class App(QObject):
 
     @Slot()
     def configureOnline(self):
-        self.refresh_cards()
-        card = self.st.get('card')
-        if not card:
-            self.tell('Online Play', 'Insert your Wii U SD card and select it on the Build page.')
+        if self._s['target'] == 'folder':
+            destination = self.st.get('folder')
+        else:
+            self.refresh_cards()
+            destination = self.st.get('card')
+        if not destination:
+            self.tell('Online Play', 'Choose a Wii U SD card or an output folder on the Build page.')
             return
         try:
             address, ok = QInputDialog.getText(None, 'Online Play',
-                f'Room address for {card}. Use the public room address or your LAN room address. '
-                'Leave it blank to turn room networking off.', text=multiplayer.current_room(card))
+                f'Room address for {destination}. Use the public room address or your LAN room address. '
+                'Leave it blank to turn room networking off.', text=multiplayer.current_room(destination))
             if not ok:
                 return
-            enabled = multiplayer.configure_room(card, address)
+            enabled = multiplayer.configure_room(destination)
         except (OSError, ValueError) as e:
             self.tell('Online settings could not be saved', str(e), 'error')
             return
@@ -2638,6 +2857,7 @@ class App(QObject):
             save_settings(self.st)
         log('the window drew its first frame')
         watch_end()
+        QTimer.singleShot(500, self.discover_emulator_library)
         try:  # create()'s connection to every frame: the first was the one wanted
             QObject.disconnect(self.frames)
         except Exception:  # started() must run whatever happens to the connection
@@ -2796,7 +3016,7 @@ class App(QObject):
     def build_job(self):
         if not self.game or self.busy() or self._s['updateState'] == 'restarting':
             return
-        if self._s['outputFormat'] == 'wup-update':
+        if self._s['outputFormat'] in ('wup-update', 'launcher-shaders', 'launcher-module', 'launcher-both'):
             manifest = self.st.get('wup_base_manifest', '')
             if not manifest or not os.path.isfile(manifest):
                 self.tell('The installed base manifest is required',
@@ -2810,7 +3030,8 @@ class App(QObject):
             self.tell('otp.bin is missing', 'Choose your Wii U\'s otp.bin: it should be exactly 1024 bytes.', 'warn')
             return
         ftp = self.st.get('wiiu_address', '') if self._s['target'] == 'wiiu' else ''
-        if self._s['target'] == 'wiiu' and self._s['outputFormat'] in ('homebrew', 'launcher-shaders'):
+        if self._s['target'] == 'wiiu' and self._s['outputFormat'] in ('homebrew', 'launcher-shaders', 'launcher-module', 'launcher-both'):
+            self.destWanted.emit()
             self.tell('Output destination', 'Choose a folder or SD card for this output.')
             return None
         if self._s['target'] == 'wiiu':
@@ -2826,7 +3047,7 @@ class App(QObject):
             self.destWanted.emit()
             self.tell('Where should it go?', 'Choose an SD card or a folder for the game.', 'warn')
             return
-        partial = self._s['outputFormat'] == 'launcher-shaders' or (self._s['outputFormat'] == 'homebrew' and self._s['homebrewParts'] != 'full')
+        partial = self._s['outputFormat'].startswith('launcher-') or (self._s['outputFormat'] == 'homebrew' and self._s['homebrewParts'] != 'full')
         if not partial: self.find_system(True)
         if not partial and not dumps.have_system_archives(pipeline.ARCHIVES):
             self.tell('The 3DS system files are missing', HELP['system'][1], 'warn')
@@ -2837,7 +3058,10 @@ class App(QObject):
         argv += ['--game', self.game.path, '--output-format', self._s['outputFormat'],
                  '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys']]
         if self._s['outputFormat'] in ('wup', 'wup-update'): argv += ['--otp', self.st['otp']]
-        if self._s['outputFormat'] == 'launcher-shaders':
+        if self._s['outputFormat'] == 'wup' or (self._s['outputFormat'] == 'homebrew' and not partial):
+            argv += ['--sd-first-shaders', '--launcher-shader-storage', self._s['launcherShaderStorage']]
+        if self._s['outputFormat'].startswith('launcher-'):
+            argv += ['--wup-base-manifest', manifest]
             argv += ['--launcher-shader-storage', self._s['launcherShaderStorage']]
         if self._s['outputFormat'] == 'wup':
             argv += ['--wup-base-version', str(self._s['wupBaseVersion'])]
@@ -2869,7 +3093,7 @@ class App(QObject):
             argv += ['--pad-art', self.pad_art]
         if self.game_sound:
             argv += ['--boot-sound', self.game_sound]
-        if self.save_in and self._s['outputFormat'] != 'launcher-shaders':
+        if self.save_in and not self._s['outputFormat'].startswith('launcher-'):
             argv += ['--save', self.save_in]
         if self._s['gameMenu'] and self._s['menuStyle'] == 'classic':
             argv += ['--menu-style', 'classic']
@@ -2902,7 +3126,7 @@ class App(QObject):
         info = dict(pipeline.profile_for(self.game) or pipeline.derived(self.game))
         if job.output_format in ('wup', 'wup-update'):
             original = int(info['title_id'], 16)
-            try: native_id = pipeline.wup_update.native_base_id(original, self.game.title_id)
+            try: native_id = pipeline.native_output_id(original, self.game.title_id)
             except ValueError as error:
                 self.tell('This WUP identity is unsupported', str(error), 'error')
                 return
@@ -2953,7 +3177,11 @@ class App(QObject):
         self.active_build = job
         job.started = time.time()
         self.log_lines, self.result, self.cancelled = [], None, False
-        stages = [n for n, _ in pipeline.stages_for(job.output_format, job.wup_update_parts if job.output_format == 'wup-update' else job.homebrew_parts if job.output_format == 'homebrew' else 'full') if n != 'Copying' or job.card] + (['Sending to the Wii U'] if job.ftp else [])
+        parts = {'wup-update': job.wup_update_parts, 'homebrew': job.homebrew_parts,
+                 'launcher-module': 'binary', 'launcher-shaders': 'shaders'}.get(job.output_format, 'full')
+        stages = [name for name, _ in pipeline.stages_for(job.output_format, parts) if name != 'Copying' or job.card]
+        if job.ftp:
+            stages.append('Sending to the Wii U')
         self.upload_stop = threading.Event()
         self.set(building=True, buildName=job.name, view='building', stages=stages, stage=0,
                  failed=False, progress=0.0, detail='Starting...', log='', resultText='', where='')
@@ -2973,9 +3201,11 @@ class App(QObject):
             threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
         self.timer.start(100)
 
-    def send_to_wiiu(self, folder, address):
+    def send_to_wiiu(self, folder, address, shaders=''):
         """on a thread: the built game to the console's install folder; the copy on this PC goes once it's there"""
         try:
+            if shaders:
+                wiiu_ftp.send(shaders, address, cancelled=self.upload_stop.is_set, shader_inbox=True)
             where = wiiu_ftp.send(folder, address, progress=lambda pc: self.lines.put(f'@progress {pc}'), cancelled=self.upload_stop.is_set)
             self.lines.put(f"The game is on the Wii U's SD card in {where}.")
             shutil.rmtree(folder, ignore_errors=True)
@@ -3008,6 +3238,9 @@ class App(QObject):
                         self.set(stage=self._s['stages'].index(name))
                 elif line.startswith('@progress '):
                     self.set(progress=float(line.split()[1]) / 100)  # the pipeline's 0-100; the window's bars go 0 to 1
+                elif line.startswith('@sd-shaders '):
+                    if self.active_build is not None:
+                        self.active_build.first_launch_shaders = line.removeprefix('@sd-shaders ')
                 elif line.startswith(('@done ', '@error ')):
                     self.result = line
                 else:
@@ -3027,7 +3260,7 @@ class App(QObject):
             job.sent = True  # built: now over the network, its lines coming through the same queue
             self.proc, folder, self.result = None, self.result[6:], None
             self.set(stage=self._s['stages'].index('Sending to the Wii U'), progress=0.0, detail='Sending to the Wii U...')
-            threading.Thread(target=self.send_to_wiiu, args=(folder, job.ftp), daemon=True).start()
+            threading.Thread(target=self.send_to_wiiu, args=(folder, job.ftp, job.first_launch_shaders), daemon=True).start()
             return
         self.timer.stop()
         job, self.active_build = self.active_build, None
@@ -3042,11 +3275,13 @@ class App(QObject):
             if job.output_format == 'homebrew':
                 msg = (f'Homebrew is ready at {where}. Launch its icon with Aroma.' if job.homebrew_parts == 'full' else
                        f'Homebrew update files are ready in {where}. Follow the included Homebrew import guide to apply them to your existing WUHB.')
-            elif job.output_format == 'launcher-shaders':
-                msg = f'Shader update exported to {where}.'
+            elif job.output_format.startswith('launcher-'):
+                msg = f'SD update ready at {where}. Launch the matching installed game to import it.'
             elif job.output_format == 'wup-update':
                 msg += ' Install the update to the same device as the matching base game. Keep the base game and its saves installed.'
-            else: msg += ' If an older build of it is installed, delete that first.'
+            if not job.ftp and not job.card and (job.output_format == 'wup' or
+                    (job.output_format == 'homebrew' and job.homebrew_parts == 'full')):
+                msg += ' Copy the output folder’s 3DS2U/inbox folder to the same path on the SD card before the first launch.'
             self.set(building=False, view='done', stage=len(self._s['stages']), where=where, resultText=self.translate(msg))
             self.record(job, True, where)
             self.player.play('done')

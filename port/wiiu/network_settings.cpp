@@ -3,6 +3,7 @@
 #include "azl/platform.hpp"
 #include "enet/enet.h"
 #include <coreinit/debug.h>
+#include <coreinit/filesystem_fsa.h>
 #include <coreinit/dynload.h>
 #include <cstdio>
 #include <fstream>
@@ -13,10 +14,9 @@
 #include <sys/stat.h>
 namespace wiiu::network {
 namespace {
-constexpr const char *directory = "fs:/vol/external01/3dii-u";
-constexpr const char *path = "fs:/vol/external01/3dii-u/multiplayer-room.txt";
-constexpr const char *temporary = "fs:/vol/external01/3dii-u/multiplayer-room.txt.tmp";
-constexpr const char *backup = "fs:/vol/external01/3dii-u/multiplayer-room.txt.bak";
+constexpr const char *sd_directory = "fs:/vol/external01/3DS2U";
+constexpr const char *nand_directory = "fs:/vol/storage_mlc01/usr/3DS2U configs";
+constexpr const char *room_filename = "/multiplayer-room.txt";
 enum class Action { Apply, Browse, Join, Ping, Disconnect, Save };
 struct Command { Action action; Config config; Room room; std::string password; unsigned serial; };
 struct State {
@@ -29,11 +29,17 @@ struct State {
 };
 State &state() { static State *s = new State; return *s; }
 bool storage_error(const char *step, int error) {
-    OSReport("[network settings] SD %s failed (errno %d)\n", step, error);
+    OSReport("[network settings] %s failed (errno %d)\n", step, error);
     return false;
 }
 
-bool persist(const Config &c) {
+bool persist_at(const char *directory, const Config &c) {
+    const auto file = std::string(directory) + room_filename;
+    const auto tmp = file + ".tmp";
+    const auto bak = file + ".bak";
+    const auto *path = file.c_str();
+    const auto *temporary = tmp.c_str();
+    const auto *backup = bak.c_str();
     if (mkdir(directory, 0777) != 0 && errno != EEXIST)
         return storage_error("create directory", errno);
 
@@ -73,6 +79,33 @@ bool persist(const Config &c) {
         storage_error("remove backup", errno);
     return true;
 }
+bool persist_nand(const Config &c) {
+    if (!persist_at(nand_directory, c)) return false;
+    const auto client = FSAAddClient(nullptr);
+    if (client < 0) return false;
+    const auto status = FSAFlushVolume(client, "/vol/storage_mlc01");
+    FSADelClient(client);
+    return status == FS_ERROR_OK;
+}
+
+bool persist(const Config &c) {
+    const bool saved = persist_nand(c);
+    struct stat sd_info{};
+    const auto sd_file = std::string(sd_directory) + room_filename;
+    if (stat(sd_file.c_str(), &sd_info) == 0 || !saved)
+        return persist_at(sd_directory, c);
+    return saved;
+}
+
+std::optional<std::string> load_room(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) file.open(path + ".bak", std::ios::binary);
+    if (!file.is_open()) return std::nullopt;
+    char bytes[32769];
+    file.read(bytes, sizeof bytes);
+    return std::string(bytes, file.gcount());
+}
+
 void queue(Action action, const Config &c, const Room &r = {}, const std::string &password = {}) {
     start();
     auto &s = state(); std::lock_guard lock(s.mutex);
@@ -120,15 +153,15 @@ void run() {
             if (message.empty() && !s.cancel) {
                 if(!c.config.enabled) {
                     s.enabled=false;message=kernel::configure_room_uds(c.config,{});
-                    if(!persist(c.config))message+=" Could not save the choice to SD.";
-                } else if (!persist(c.config)) message="Could not save network settings to SD; connection was not changed.";
+                    if(!persist(c.config))message+=" Could not save the choice.";
+                } else if (!persist(c.config)) message="Could not save network settings; connection was not changed.";
                 else {
                     bool current;
                     {std::lock_guard lock(s.mutex);current=c.serial==s.serial&&!s.stop;if(current)s.enabled=c.config.enabled;}
                     if(current)message=kernel::configure_room_uds(c.config,token);
                 }
             }
-        } else if(c.action==Action::Save) message=persist(c.config)?"Network settings saved.":"Could not save network settings to SD.";
+        } else if(c.action==Action::Save) message=persist(c.config)?"Network settings saved.":"Could not save network settings.";
         else if(c.action==Action::Disconnect) message=kernel::disconnect_room_uds();
         else if (c.action==Action::Browse) {
             // A refresh may replace a queued settings-save command. Persist
@@ -161,23 +194,23 @@ bool initialize_sockets() {
 }
 void initialize() {
     auto &s=state(); Config c; std::string error;
-    std::ifstream f(path,std::ios::binary);
-    if (!f.is_open()) {
-        // Keep the last settings when a previous update lost power mid-rename.
-        f.open(backup, std::ios::binary);
-        if (f.is_open() && std::rename(backup, path) != 0)
-            storage_error("recover config", errno);
-    }
-    std::string text;
-    if (f) { char bytes[32769];f.read(bytes,sizeof bytes);text.assign(bytes,f.gcount()); }
-    const bool missing=!f.is_open();
-    const bool valid=missing || parse(text,c,error);
-    if(!valid)c.enabled=false;
-    if(valid) {
-        const bool fill_api=c.web_api_url.empty() || text.find("web_api_url=")==std::string::npos;
-        if(c.web_api_url.empty())c.web_api_url=kDefaultWebApi;
-        if((missing||fill_api) && !persist(c))error="Using default public directory; could not save settings to SD.";
-        else if(missing)error="Wireless is off. Enable it to browse public rooms.";
+    const auto on_sd = load_room(std::string(sd_directory) + room_filename);
+    const auto on_nand = load_room(std::string(nand_directory) + room_filename);
+    const auto legacy = on_sd || on_nand ? std::nullopt : load_room("fs:/vol/external01/3dii-u/multiplayer-room.txt");
+    const auto *source = on_sd ? &*on_sd : on_nand ? &*on_nand : legacy ? &*legacy : nullptr;
+    if (source && !parse(*source, c, error)) {
+        c = {};
+        // A malformed SD override leaves the last valid console settings usable.
+        if (on_sd && on_nand) {
+            std::string ignored;
+            if (!parse(*on_nand, c, ignored)) c = {};
+        }
+    } else {
+        if (c.web_api_url.empty()) c.web_api_url = kDefaultWebApi;
+        if ((on_sd || legacy) && (!on_nand || *on_nand != serialize(c)) && !persist_nand(c))
+            error = "Using the card's network settings. Could not save them to internal storage.";
+        else if (!source)
+            error = "Wireless is off. Enable it to browse public rooms.";
     }
     std::lock_guard lock(s.mutex);s.chat_side=c.chat_side=="off"?0:c.chat_side=="left"?1:2;s.current.config=c;s.current.status=error;s.enabled=c.enabled;
 }
