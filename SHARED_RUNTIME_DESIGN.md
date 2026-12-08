@@ -1,5 +1,7 @@
 # Shared runtime, system archives, and shaders
 
+See [Wii U saves and Data Management](tools/wiiu_diagnostics/WII_U_SAVE_DATA_AND_DATA_MANAGEMENT.md) for the hardware traces, save layout, quota findings, and reproduction steps.
+
 This fork starts from 3Dii U upstream commit `90ac09e`. Its existing WUP build links the Wii U runtime with generated game code into one RPX. The title packer also copies 3DS system archives, an extracted shared font, the game's shader index and shader programs, and its optimized fallback pack into each title. Runtime updates currently require new per-title executables.
 
 ## Runtime and launcher
@@ -118,6 +120,8 @@ player data.
 - Require a small regression fixture for a shared defect when existing tests cannot catch it. Record hardware scenes, what was measured, and where coverage remains incomplete.
 - Treat visual correctness as the baseline. Measure frame-time percentiles and stalls alongside FPS, memory use, shader coverage, and file size before changing defaults.
 - Make standalone WUP and shared-runtime changes reviewable independently. Keep legacy recovery and save migration paths through the transition.
+
+The Shared Storage menu uses one Move shaders row. Left or Right chooses an available destination, and A opens confirmation. A successful move verifies and flushes the copy and persists the selected device as the new default before source cleanup. If neither alternative is available, the row explains that another device is needed.
 
 ## Shader storage measurements
 

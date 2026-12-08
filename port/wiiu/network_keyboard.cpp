@@ -22,6 +22,40 @@ swkbd::Request rules;
 VPADStatus pad{};
 void *memory;
 FSClient *client;
+// Cemu renders its implementation of the system keyboard in the host UI.
+// Its exports omit the Wii U allocator and rendering entry points.
+struct HostKeyboard {
+    OSDynLoad_Module module{};
+    void (*create)(void *, unsigned, unsigned, FSClient *){};
+    unsigned (*appear)(const nn::swkbd::AppearArg &){};
+    void (*disappear)(){};
+    const char16_t *(*value)(){};
+    unsigned (*accepted)(bool *){};
+
+    bool bind() {
+        return find(create, "SwkbdCreate__3RplFPUcQ3_2nn5swkbd10RegionTypeUiP8FSClient") &&
+               find(appear, "SwkbdAppearInputForm__3RplFRCQ3_2nn5swkbd9AppearArg") &&
+               find(disappear, "SwkbdDisappearInputForm__3RplFv") &&
+               find(value, "SwkbdGetInputFormString__3RplFv") &&
+               find(accepted, "SwkbdIsDecideOkButton__3RplFPb");
+    }
+
+    template <typename Function>
+    bool find(Function &function, const char *name) {
+        void *symbol = nullptr;
+        if (OSDynLoad_FindExport(module, OS_DYNLOAD_EXPORT_FUNC, name, &symbol) != OS_DYNLOAD_OK || !symbol)
+            return false;
+        function = reinterpret_cast<Function>(symbol);
+        return true;
+    }
+
+    void close() {
+        OSDynLoad_Release(module);
+        *this = {};
+    }
+};
+HostKeyboard host;
+
 char16_t initial_text[513]{}, hint_text[129]{}, ok_text[33]{};
 void release_native() {
     if(native_created){GX2DrawDone();nn::swkbd::Destroy();}
@@ -91,20 +125,39 @@ bool draw(void (*target)(bool)){
             text.clear();
             return false;
         };
-        OSDynLoad_Module module{};void *entry=nullptr;
-        if(wiiu::debug_flag("cemu") || OSDynLoad_Acquire("swkbd.rpl",&module)!=OS_DYNLOAD_OK)return unavailable();
-        const bool available=OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,"SwkbdCreate__3RplFPUcQ3_2nn5swkbd10RegionTypeUiP8FSClient",&entry)==OS_DYNLOAD_OK&&entry;
-        OSDynLoad_Release(module);
-        if(!available)return unavailable();
-        const auto bytes=nn::swkbd::GetWorkMemorySize(0);
-        if(bytes && bytes<=16*1024*1024)memory=memalign(64,bytes);
-        client=static_cast<FSClient*>(memalign(64,sizeof(FSClient)));
-        if(!memory||!client){if(client){free(client);client=nullptr;}free(memory);memory=nullptr;return unavailable();}
-        std::memset(client,0,sizeof *client);
-        if(FSAddClient(client,FS_ERROR_FLAG_NONE)<0){free(client);client=nullptr;free(memory);memory=nullptr;return unavailable();}
-        nn::swkbd::CreateArg create;create.workMemory=memory;create.fsClient=client;create.regionType=nn::swkbd::RegionType::USA;
-        native_created=nn::swkbd::Create(create);
-        if(!native_created){release_native();return unavailable();}
+        OSDynLoad_Module module{};
+        if (OSDynLoad_Acquire("swkbd.rpl", &module) != OS_DYNLOAD_OK) return unavailable();
+        void *entry = nullptr;
+        const bool native = OSDynLoad_FindExport(module, OS_DYNLOAD_EXPORT_FUNC,
+            "SwkbdDestroy__3RplFv", &entry) == OS_DYNLOAD_OK && entry;
+        if (!native) {
+            host.module = module;
+            if (!host.bind()) {
+                host.close();
+                return unavailable();
+            }
+            host.create(nullptr, unsigned(nn::swkbd::RegionType::USA), 0, nullptr);
+        } else {
+            OSDynLoad_Release(module);
+            const auto bytes=nn::swkbd::GetWorkMemorySize(0);
+            // WUT reports 25.5 MiB on retail Wii U. Let the allocator decide
+            // whether the system keyboard's full workspace fits.
+            if (bytes) memory = memalign(64, bytes);
+            if (!memory) {
+                LOG("[swkbd] native work allocation failed (%u bytes)\n", unsigned(bytes));
+                return unavailable();
+            }
+            client=static_cast<FSClient*>(memalign(64,sizeof(FSClient)));
+            if (!client) {
+                release_native();
+                return unavailable();
+            }
+            std::memset(client,0,sizeof *client);
+            if(FSAddClient(client,FS_ERROR_FLAG_NONE)<0){free(client);client=nullptr;free(memory);memory=nullptr;return unavailable();}
+            nn::swkbd::CreateArg create;create.workMemory=memory;create.fsClient=client;create.regionType=nn::swkbd::RegionType::USA;
+            native_created=nn::swkbd::Create(create);
+            if(!native_created){release_native();return unavailable();}
+        }
         nn::swkbd::AppearArg appear{};
         appear.keyboardArg.configArg.keyboardMode=numpad?nn::swkbd::KeyboardMode::Numpad:nn::swkbd::KeyboardMode::Utf8;
         appear.keyboardArg.configArg.disableNewLine=true;
@@ -121,8 +174,32 @@ bool draw(void (*target)(bool)){
         appear.inputFormArg.initialText = initial_text;
         if (hint_text[0]) appear.inputFormArg.hintText = hint_text;
         if (ok_text[0]) appear.keyboardArg.configArg.okString = ok_text;
-        if(!nn::swkbd::AppearInputForm(appear)){release_native();return unavailable();}
+        if (host.appear) {
+            if (!host.appear(appear)) {
+                host.close();
+                return unavailable();
+            }
+            LOG("[swkbd] emulator system keyboard opened\n");
+        } else if (!nn::swkbd::AppearInputForm(appear)) {
+            release_native();
+            return unavailable();
+        }
         opened=true;
+    }
+    if (host.appear) {
+        const bool accepted = host.accepted(nullptr);
+        const bool canceled = (pad.trigger & VPAD_BUTTON_B) != 0;
+        pad.trigger = 0;
+        if (accepted || canceled) {
+            text = accepted ? narrow(host.value(), maximum) : std::string{};
+            ok = accepted;
+            host.disappear();
+            host.close();
+            opened = false;
+            finished = true;
+            LOG("[swkbd] emulator system keyboard %s\n", ok ? "accepted" : "cancelled");
+        }
+        return true;
     }
     nn::swkbd::ControllerInfo info;info.vpad=&pad;
     if (game_input) {

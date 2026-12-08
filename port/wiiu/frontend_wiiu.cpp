@@ -1774,13 +1774,16 @@ int main(int argc, char **argv) {
     if (converter_content != CONTENT_DIR) wiiu::menu_enable_converter_home();
     load_game(converter_content);
     kernel::preload_converter_wup_titles();
+    stage("registering shared saves and importing shaders");
     wiiu::import_launcher_shaders(converter_content == CONTENT_DIR ? g_game.program_id : 0);
+    stage("binding converted game module");
     bind_converted_game();
     kernel::configure_home_menu_launch(prepare_converter_launch, queue_converter_launch);
     kernel::configure_manual_launch(queue_converter_manual);
 #else
     load_game(CONTENT_DIR);
 #ifdef RECOMP_SD_SHADERS
+    stage("registering shared saves and importing shaders");
     wiiu::import_launcher_shaders(g_game.program_id);
 #endif
     wiiu::configure_converter_pair(g_game.program_id);

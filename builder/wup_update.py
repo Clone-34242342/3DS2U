@@ -174,15 +174,41 @@ def read_manifest(path, base_id):
         raise ValueError('Choose the matching .base.json saved beside a full WUP build made with this Builder. Older shader-size inventories cannot verify a base; rebuild the full base once.') from error
 
 
+SHARED_SAVE_METADATA = frozenset(
+    f'3ds2u-shared-saves/{title}/{name}'
+    for title in ('3df3c703', '3df3c800')
+    for name in ('meta.xml', 'iconTex.tga')
+)
+
+
+OLD_CONFIG_METADATA = frozenset(
+    '3ds2u-shared-saves/3df3c704/' + name for name in ('meta.xml', 'iconTex.tga')
+)
+
+
 def verify_base(title, record, parts, *, inputs=None, contract=None):
     if inputs is not None and inputs != record['inputs']:
         raise ValueError('The game/update/DLC selection differs from the base build. Choose its matching inputs or make a new full WUP base.')
     current = _content(title)
-    assets = lambda files: {n:v for n,v in files.items() if n not in SHADER_FILES and not n.startswith('save_import/')}
+    assets = lambda files: {n:v for n,v in files.items() if n not in SHADER_FILES and n not in SHARED_SAVE_METADATA and n not in OLD_CONFIG_METADATA and not n.startswith('save_import/')}
     expected, actual = assets(record['content']), assets(current)
     differences = sorted(n for n in expected.keys()|actual.keys() if expected.get(n)!=actual.get(n))
     if differences:
         raise ValueError('These assets differ from the base build: '+', '.join(differences[:6])+'. Use the same game/update/DLC/mods or rebuild the full base.')
+    if SHARED_SAVE_METADATA.intersection(current) and not SHARED_SAVE_METADATA.issubset(current):
+        raise ValueError('The staged title is missing managed-save metadata. Rebuild the staged title before packaging the WUP update.')
+    for name in sorted(SHARED_SAVE_METADATA.intersection(current)):
+        path = Path(title) / 'content' / name
+        if path.name == 'iconTex.tga':
+            if current[name]['size'] != 65580:
+                raise ValueError(f'Invalid managed-save icon: {name}')
+            continue
+        try:
+            managed_id = int(ET.parse(path).findtext('title_id', ''), 16)
+        except (ET.ParseError, ValueError) as error:
+            raise ValueError(f'Invalid managed-save metadata: {name}') from error
+        if managed_id != int('00050000' + path.parent.name, 16):
+            raise ValueError(f'Managed-save title ID does not match its directory: {name}')
     if parts == 'both' and 'fallback-shaders.bin' in record['content'] and 'fallback-shaders.bin' not in current:
         raise ValueError('The updated shader pack is missing its fallback shaders; regenerate the complete shader pack.')
     if parts == 'binary' and (contract or shader_contract()) != record['shader_contract']:
@@ -266,6 +292,12 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
             for name in ('shaders.gsh','shaders.idx','fallback-shaders.bin'):
                 file=source/'content'/name
                 if file.is_file(): shutil.copy2(file,out/'content'/name)
+        for name in sorted(SHARED_SAVE_METADATA):
+            file = source / 'content' / name
+            if file.is_file():
+                target = out / 'content' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(file, target)
         # Options belong to this update, including explicit defaults that can
         # override an old base's presence-only no_menu flag or custom shortcut.
         for name in ('language.txt','menu_shortcut.txt'):

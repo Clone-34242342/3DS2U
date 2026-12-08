@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <sys/iosupport.h>
 #include <vector>
 #include "../../third_party/3dsrecomp/runtime/s3.h"
@@ -27,8 +29,19 @@ using File = std::unique_ptr<FILE, decltype(&fclose)>;
 constexpr const char *namespace_id = "edc83de4-6e36-4d27-961a-7a42dcaab123";
 const fs::path common = "fs:/vol/save/common";
 const fs::path sd = "fs:/vol/external01/3DS2U";
-const fs::path nand_configs = "3dsu:/vol/storage_mlc01/usr/3DS2U configs";
-const fs::path nand_shaders = "3dsu:/vol/storage_mlc01/usr/3DS2U shaders";
+const fs::path legacy_configs = "3dsu:/vol/storage_mlc01/usr/3DS2U configs";
+const fs::path prior_managed_configs = "3dsu:/vol/storage_mlc01/usr/save/00050000/3df3c704/user/common";
+const fs::path managed_configs = "3dsu:/vol/storage_mlc01/usr/save/00050000/3df3c800/user/common";
+std::atomic<const fs::path *> active_configs{&legacy_configs};
+
+const fs::path &nand_configs() {
+    return *active_configs.load();
+}
+const fs::path legacy_nand_shaders = "3dsu:/vol/storage_mlc01/usr/3DS2U shaders";
+const fs::path managed_nand_shaders = "3dsu:/vol/storage_mlc01/usr/save/00050000/3df3c703/user/common";
+const fs::path *nand_shaders = &legacy_nand_shaders;
+constexpr auto shader_migration_marker = ".migrated-to-3df3c703";
+constexpr auto shader_migration_id = "3DS2U shader library migrated to 3df3c703";
 const fs::path legacy_sd = "fs:/vol/external01/3ds-converter";
 std::string configured_device;
 fs::path usb_shader_root();
@@ -140,7 +153,7 @@ const std::string &native_storage_device() {
 
 fs::path storage_root(const std::string &device) {
     if (device == "sd") return sd / "shared-shaders";
-    if (device == "nand") return shared_client() >= 0 ? nand_shaders : fs::path{};
+    if (device == "nand") return shared_client() >= 0 ? *nand_shaders : fs::path{};
     if (device == "shared-usb") return usb_shader_root();
     if (device == "legacy-sd") return legacy_sd / "shared-shaders";
     const auto &native = native_storage_device();
@@ -311,8 +324,522 @@ bool flush_volume(const char *volume = "/vol/storage_mlc01") {
     return status == FS_ERROR_OK;
 }
 
+// Publish metadata last so Data Management only discovers initialized saves.
+void register_managed_save(const char *low_id) {
+    const auto input = fs::path("fs:/vol/content/3ds2u-shared-saves") / low_id;
+    const auto metadata = input / "meta.xml";
+    const auto icon = input / "iconTex.tga";
+    constexpr std::uint64_t quota_size = 4ull << 20;
+    std::error_code error;
+    const auto metadata_size = fs::file_size(metadata, error);
+    if (error || !metadata_size || metadata_size > (32u << 10)) {
+        OSReport("[shared-save] %s registration metadata unavailable (%d)\n", low_id, error.value());
+        return;
+    }
+    const auto icon_size = fs::file_size(icon, error);
+    if (error || icon_size != 65580) {
+        OSReport("[shared-save] %s registration icon unavailable (%d)\n", low_id, error.value());
+        return;
+    }
+    const auto client = shared_client();
+    if (client < 0) {
+        OSReport("[shared-save] %s shared filesystem client unavailable (%d)\n", low_id, int(client));
+        return;
+    }
+
+    const auto suffix = fs::path("00050000") / low_id;
+    const auto destination = fs::path("/vol/storage_mlc01/usr/save") / suffix;
+    const auto work = fs::path("3dsu:" + destination.string());
+    const bool exists = fs::exists(work, error);
+    if (error) return;
+    const bool published = fs::exists(work / "meta/meta.xml", error);
+    if (error) return;
+    constexpr auto owner = "3DS2U managed save";
+    const auto ownership = base_marker(work, ".3ds2u-owner");
+    const bool owned_probe = exists && ownership != owner &&
+        base_marker(work, ".3ds2u-probe") == "3DS2U managed save probe";
+    if (exists && ownership != owner && !owned_probe) {
+        OSReport("[shared-save] %s save root has no matching ownership marker\n", low_id);
+        return;
+    }
+    for (const auto *volume : {"/vol/storage_mlc01", "/vol/storage_usb01", "/vol/storage_usb02"}) {
+        const auto usr = fs::path(std::string("3dsu:") + volume) / "usr";
+        const bool available = fs::exists(usr, error);
+        if (error) {
+            OSReport("[shared-save] %s cannot check title ownership on %s\n", low_id, volume);
+            return;
+        }
+        if (!available) continue;
+        if (fs::exists(usr / "title" / suffix, error) || error) return;
+    }
+
+    const auto write_text = [](const fs::path &path, const char *text) {
+        File file(fopen(path.c_str(), "wb"), fclose);
+        if (!file) return false;
+        const bool written = fputs(text, file.get()) >= 0;
+        return fclose(file.release()) == 0 && written;
+    };
+    if (!exists && (!fs::create_directory(work, error) ||
+                    !write_text(work / ".3ds2u-owner", "3DS2U managed save\n"))) return;
+    fs::create_directories(work / "meta", error);
+    if (error) return;
+    fs::create_directories(work / "user", error);
+    if (error) return;
+    const auto common_path = (destination / "user/common").string();
+    FSStat stat{};
+    if (FSAGetStat(client, common_path.c_str(), &stat) != FS_ERROR_OK) {
+        const auto result = FSAMakeQuota(client, common_path.c_str(), 0x660, quota_size);
+        if (result != FS_ERROR_OK) OSReport("[shared-save] %s quota creation returned %d\n", low_id, int(result));
+    }
+    if (FSAGetStat(client, common_path.c_str(), &stat) != FS_ERROR_OK ||
+        (stat.flags & FS_STAT_QUOTA) != FS_STAT_QUOTA || stat.quotaSize < quota_size) {
+        OSReport("[shared-save] %s common quota unavailable\n", low_id);
+        return;
+    }
+
+    if (owned_probe) {
+        if (!write_text(work / ".3ds2u-owner", "3DS2U managed save\n") ||
+            !flush_volume() || base_marker(work, ".3ds2u-owner") != owner) {
+            OSReport("[shared-save] %s could not confirm probe ownership\n", low_id);
+            return;
+        }
+        OSReport("[shared-save] %s adopted verified managed save probe\n", low_id);
+    }
+    if (published) return;
+    const auto icon_hash = digest(icon, icon_size);
+    const auto metadata_hash = digest(metadata, metadata_size);
+    if (icon_hash.empty() || metadata_hash.empty() ||
+        !publish_blob(icon, work / "meta/iconTex.tga", icon_hash, icon_size) ||
+        !write_text(work / "meta/saveinfo.xml",
+                    "<?xml version=\"1.0\"?><info><account persistentId=\"00000000\">"
+                    "<timestamp>0000000000000000</timestamp></account></info>\n") ||
+        !publish_blob(metadata, work / "meta/meta.xml", metadata_hash, metadata_size)) {
+        OSReport("[shared-save] %s metadata publication failed\n", low_id);
+        return;
+    }
+    OSReport("[shared-save] %s published, NAND flush %s\n", low_id, flush_volume() ? "OK" : "failed");
+}
+
+void migrate_console_configs() {
+    if (shared_client() < 0) return;
+    constexpr auto migration_id = "3DS2U configs migrated to 3df3c800";
+    constexpr auto migration_marker = ".migrated-to-3df3c800";
+    const bool committed = base_marker(legacy_configs, migration_marker) == migration_id;
+    const auto prior_root = prior_managed_configs.parent_path().parent_path();
+    const bool have_prior = !committed &&
+        base_marker(legacy_configs, ".migrated-to-native") == "3DS2U configs migrated" &&
+        base_marker(prior_root, ".3ds2u-owner") == "3DS2U managed save";
+    const auto &source_root = have_prior ? prior_managed_configs : legacy_configs;
+    if (have_prior) active_configs = &prior_managed_configs;
+    std::error_code error;
+    const auto save_root = managed_configs.parent_path().parent_path();
+    if (base_marker(save_root, ".3ds2u-owner") != "3DS2U managed save" ||
+        !fs::is_directory(managed_configs, error) || error ||
+        !fs::is_regular_file(save_root / "meta/meta.xml", error) || error) return;
+    if (committed) {
+        active_configs = &managed_configs;
+        return;
+    }
+
+    // Preserve recovery copies and pending requests as well as the active selections.
+    for (const auto *name : {"config.json", "config.json.previous", "multiplayer-room.txt",
+                             "multiplayer-room.txt.bak", "storage-request.json", "storage-request.json.previous",
+                             "storage-result.json", "storage-result.json.previous"}) {
+        const auto source = source_root / name;
+        const bool exists = fs::exists(source, error);
+        if (error) return;
+        if (!exists) continue;
+        const auto size = fs::file_size(source, error);
+        if (error || size > (64u << 10)) return;
+        const auto hash = digest(source, size);
+        const auto destination = managed_configs / name;
+        const bool already_copied = fs::exists(destination, error);
+        if (hash.empty() || error || (!already_copied && !publish_blob(source, destination, hash, size)) ||
+            digest(destination, size) != hash) {
+            OSReport("[shared-save] config migration could not verify %s; preserving both copies\n", name);
+            return;
+        }
+    }
+    if (!flush_volume()) return;
+    fs::create_directories(legacy_configs, error);
+    if (error) return;
+    const auto marker_path = legacy_configs / migration_marker;
+    const auto pending_marker = marker_path.string() + ".new";
+    File marker(fopen(pending_marker.c_str(), "wb"), fclose);
+    if (!marker) return;
+    const bool written = fprintf(marker.get(), "%s\n", migration_id) >= 0;
+    if (fclose(marker.release()) != 0 || !written ||
+        rename(pending_marker.c_str(), marker_path.c_str()) != 0 || !flush_volume()) return;
+    active_configs = &managed_configs;
+    OSReport("[shared-save] using managed console configs\n");
+}
+
+fs::path storage_request() { return nand_configs() / "storage-request.json"; }
+fs::path storage_result() { return nand_configs() / "storage-result.json"; }
+fs::path storage_config() { return nand_configs() / "config.json"; }
+constexpr std::array<const char *, 3> library_directories{"blobs", "shader-generations", "cache"};
+
+bool library_device(std::string_view name) {
+    return name == "nand" || name == "usb" || name == "sd";
+}
+
+fs::path library_root(const std::string &device) {
+    if (!library_device(device)) return {};
+    if (device == "sd") {
+        std::error_code error;
+        if (!fs::is_directory(sd.parent_path(), error)) return {};
+    }
+    return storage_root(device == "usb" ? "shared-usb" : device);
+}
+
+bool flush_library(const std::string &device, const fs::path &root) {
+    if (device == "sd") return flush_volume("/vol/external01");
+    if (device == "nand") return flush_volume();
+    if (device != "usb") return false;
+    const auto path = root.string();
+    for (const char *volume : {"/vol/storage_usb01", "/vol/storage_usb02"}) {
+        if (path.starts_with(std::string("3dsu:") + volume + "/")) return flush_volume(volume);
+    }
+    return false;
+}
+
+std::string storage_timestamp() {
+    const auto time = std::time(nullptr);
+    std::tm calendar{};
+    char timestamp[40]{};
+    if (gmtime_r(&time, &calendar))
+        std::strftime(timestamp, sizeof timestamp, "%Y-%m-%dT%H:%M:%S.000000+00:00", &calendar);
+    return timestamp;
+}
+
+fs::path library_member(const fs::path &root, const std::string &device, const char *folder) {
+    if (device == "sd" && std::string_view(folder) == "cache") return root.parent_path() / folder;
+    return root / folder;
+}
+
+bool merge_library_selection(const fs::path &target, const Json &incoming, bool exists) {
+    const auto existing = read_json(target);
+    if (!exists) return publish_selection(target, incoming) && read_json(target) == incoming;
+    if (existing == incoming) return true;
+    if (!existing.is_object()) return false;
+
+    // Preserve both originals before publishing the joined selection. The
+    // loader uses the two best candidates, while the archive retains history.
+    for (const auto *record : {&existing, &incoming}) {
+        s3::Sha256 sha;
+        const auto encoded = record->dump();
+        sha.add(encoded.data(), encoded.size());
+        const auto archive = target.parent_path() / (".merged-" + sha.finish() + ".json");
+        if (read_json(archive) != *record &&
+            (!publish_selection(archive, *record) || read_json(archive) != *record)) return false;
+    }
+    std::vector<Json> candidates;
+    for (const auto *record : {&existing, &incoming}) {
+        for (const char *slot : {"current", "previous"}) {
+            const auto entry = record->find(slot);
+            if (entry != record->end() && entry->is_object() &&
+                std::find(candidates.begin(), candidates.end(), *entry) == candidates.end())
+                candidates.push_back(*entry);
+        }
+    }
+    if (candidates.empty()) return false;
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Json &a, const Json &b) {
+        const bool a_compatible = field(a, "shader_contract") == CONVERTER_SHADER_CONTRACT;
+        const bool b_compatible = field(b, "shader_contract") == CONVERTER_SHADER_CONTRACT;
+        if (a_compatible != b_compatible) return a_compatible;
+        return field(a, "built_at") > field(b, "built_at");
+    });
+    const Json merged{{"current", candidates[0]}, {"previous", candidates.size() > 1 ? candidates[1] : Json{}}};
+    return (existing == merged || publish_selection(target, merged, true)) && read_json(target) == merged;
+}
+
+bool verify_selection_blobs(const Json &record, const fs::path &destination, std::set<std::string> &verified) {
+    if (!record.is_object()) return false;
+    std::error_code error;
+    for (const char *slot : {"current", "previous"}) {
+        const auto value = record.find(slot);
+        if (value == record.end() || value->is_null()) continue;
+        if (!value->is_object()) return false;
+        const auto files = value->find("files");
+        if (files == value->end() || !files->is_object()) return false;
+        for (const auto *name : names) {
+            const auto info = files->find(name);
+            if (info == files->end() || !info->is_object()) return false;
+            const auto hash = field(*info, "sha256");
+            const auto size = info->find("size");
+            if (!hex_string(hash, 64) || size == info->end() || !size->is_number_unsigned()) return false;
+            const auto blob = destination / "blobs" / hash;
+            const auto bytes = size->get<std::uint64_t>();
+            if (fs::file_size(blob, error) != bytes || error) return false;
+            if (!verified.contains(hash)) {
+                if (digest(blob, bytes) != hash) return false;
+                verified.insert(hash);
+            }
+        }
+    }
+    return true;
+}
+
+bool copy_library(const fs::path &source, const std::string &source_device,
+                  const fs::path &destination, const std::string &device) {
+    std::error_code error;
+    std::set<std::string> checked_blobs;
+    for (const auto *folder : library_directories) {
+        const auto root = library_member(source, source_device, folder);
+        if (!fs::exists(root, error)) {
+            if (error) return false;
+            continue;
+        }
+        for (fs::recursive_directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+            const auto type = it->symlink_status(error);
+            if (error) return false;
+            if (fs::is_directory(type)) continue;
+            if (!fs::is_regular_file(type)) return false;
+            const auto target = library_member(destination, device, folder) / it->path().lexically_relative(root);
+            fs::create_directories(target.parent_path(), error);
+            if (error) return false;
+            const bool already_exists = fs::exists(target, error);
+            if (error) return false;
+            if (std::string_view(folder) == "shader-generations") {
+                auto record = read_json(it->path());
+                if (!verify_selection_blobs(record, destination, checked_blobs)) return false;
+                for (const char *slot : {"current", "previous"}) {
+                    auto value = record.find(slot);
+                    if (value != record.end() && value->is_object())
+                        (*value)["storage"] = device == "usb" ? "shared-usb" : device;
+                }
+                if (!merge_library_selection(target, record, already_exists) ||
+                    !verify_selection_blobs(read_json(target), destination, checked_blobs)) return false;
+            } else {
+                const auto size = it->file_size(error);
+                if (error) return false;
+                const auto hash = digest(it->path(), size);
+                if (hash.empty() || (std::string_view(folder) == "blobs" && it->path().filename() != hash))
+                    return false;
+                // Generated caches use a fixed filename. Preserve a distinct
+                // source cache beside an existing one without replacing it.
+                const auto output = already_exists && std::string_view(folder) == "cache" && digest(target, size) != hash
+                    ? target.parent_path() / (".moved-" + hash + ".bin") : target;
+                if (!publish_blob(it->path(), output, hash, size) || digest(output, size) != hash)
+                    return false;
+                if (std::string_view(folder) == "blobs") checked_blobs.insert(hash);
+            }
+            files_copied = files_copied + 1;
+        }
+        if (error) return false;
+    }
+    return true;
+}
+
+bool preflight_shader_selections(const fs::path &source) {
+    const auto selections = source / "shader-generations";
+    std::error_code error;
+    if (!fs::exists(selections, error)) return !error;
+    std::set<std::string> checked;
+    for (fs::recursive_directory_iterator it(selections, error), end;
+         !error && it != end; it.increment(error)) {
+        const auto type = it->symlink_status(error);
+        if (error) return false;
+        if (fs::is_directory(type)) continue;
+        if (!fs::is_regular_file(type) || !verify_selection_blobs(read_json(it->path()), source, checked)) {
+            OSReport("[shared-storage] invalid source shader selection: %s\n", it->path().filename().c_str());
+            return false;
+        }
+    }
+    return !error;
+}
+
+void select_managed_nand_shaders() {
+    if (base_marker(legacy_nand_shaders, shader_migration_marker) != shader_migration_id) return;
+    const auto save_root = managed_nand_shaders.parent_path().parent_path();
+    if (base_marker(save_root, ".3ds2u-owner") != "3DS2U managed save") return;
+    std::error_code error;
+    if (!fs::is_regular_file(save_root / "meta/meta.xml", error) ||
+        !fs::is_directory(managed_nand_shaders, error)) return;
+    const auto client = shared_client();
+    FSStat quota{};
+    if (client < 0 ||
+        FSAGetStat(client, managed_nand_shaders.c_str() + sizeof("3dsu:") - 1, &quota) != FS_ERROR_OK ||
+        (quota.flags & FS_STAT_QUOTA) != FS_STAT_QUOTA) return;
+    nand_shaders = &managed_nand_shaders;
+}
+
+void migrate_nand_shaders() {
+    if (nand_shaders == &managed_nand_shaders || configured_device != "nand") return;
+    const auto client = shared_client();
+    if (client < 0) return;
+    const auto save_root = managed_nand_shaders.parent_path().parent_path();
+    if (base_marker(save_root, ".3ds2u-owner") != "3DS2U managed save") return;
+    std::error_code error;
+    if (!fs::is_regular_file(save_root / "meta/meta.xml", error)) return;
+
+    FSStat quota{};
+    if (FSAGetStat(client, managed_nand_shaders.c_str() + sizeof("3dsu:") - 1, &quota) != FS_ERROR_OK ||
+        (quota.flags & FS_STAT_QUOTA) != FS_STAT_QUOTA) return;
+
+    // Budget metadata, directory entries and the temporary copy of the largest
+    // file. Migration may be retried with files already in the new quota.
+    std::uint64_t required = 2ull << 20;
+    std::uint64_t largest = 0;
+    for (const auto *folder : library_directories) {
+        const auto root = legacy_nand_shaders / folder;
+        if (!fs::exists(root, error)) {
+            if (error) return;
+            continue;
+        }
+        for (fs::recursive_directory_iterator it(root, error), end;
+             !error && it != end; it.increment(error)) {
+            const auto type = it->symlink_status(error);
+            if (error) return;
+            const auto size = fs::is_regular_file(type) ? it->file_size(error) : 0;
+            if (error || (!fs::is_directory(type) && !fs::is_regular_file(type))) return;
+            if (size > quota.quotaSize || required > quota.quotaSize - size) {
+                OSReport("[shared-save] managed shader quota too small; using original library\n");
+                return;
+            }
+            required += size;
+            largest = std::max(largest, size);
+        }
+        if (error) return;
+    }
+    if (largest == 0 || required > quota.quotaSize || largest > quota.quotaSize - required) return;
+    if (!preflight_shader_selections(legacy_nand_shaders) ||
+        !copy_library(legacy_nand_shaders, "nand", managed_nand_shaders, "nand") ||
+        !flush_volume()) return;
+
+    const auto marker = legacy_nand_shaders / shader_migration_marker;
+    const auto temporary = marker.string() + ".new";
+    fs::create_directories(legacy_nand_shaders, error);
+    if (error) return;
+    File file(fopen(temporary.c_str(), "wb"), fclose);
+    if (!file) return;
+    const bool written = fprintf(file.get(), "%s\n", shader_migration_id) >= 0;
+    if (fclose(file.release()) != 0 || !written || rename(temporary.c_str(), marker.c_str()) != 0 ||
+        !flush_volume()) return;
+    select_managed_nand_shaders();
+    if (nand_shaders == &managed_nand_shaders)
+        OSReport("[shared-save] using migrated NAND shader library\n");
+}
+
+bool erase_library(const fs::path &root, const std::string &device,
+                   std::string_view category = {}) {
+    // Remove selections before blobs so an interrupted cleanup can be retried.
+    for (const auto *folder : {"shader-generations", "blobs", "cache"}) {
+        std::error_code error;
+        if (category == "generated" && std::string_view(folder) != "cache") continue;
+        if (category == "builder" && std::string_view(folder) == "cache") continue;
+        fs::remove_all(library_member(root, device, folder), error);
+        if (error) return false;
+    }
+    return true;
+}
+
+void process_storage_request() {
+    if (shared_client() < 0) return;
+    const auto request = read_selection(storage_request());
+    const auto action = field(request, "action");
+    if (action.empty()) return;
+    const auto source_name = field(request, "source");
+    const auto destination_name = field(request, "destination");
+    const auto source = library_root(source_name);
+    const auto destination = library_root(destination_name);
+    const auto finish = [](const char *message, bool retry = false) {
+        OSReport("[shared-storage] %s\n", message);
+        if (!publish_selection(storage_result(), {{"message", message}}, true) || !flush_volume()) return;
+        if (!retry) {
+            // Retire the fallback first. If power is lost after removing the
+            // active request, the fallback must not replay an older operation.
+            if ((remove((storage_request().string() + ".previous").c_str()) == 0 || errno == ENOENT) &&
+                flush_volume() && (remove(storage_request().c_str()) == 0 || errno == ENOENT))
+                flush_volume();
+        }
+    };
+    if (action == "reset") {
+        for (const auto &name : {"config.json", "config.json.previous", "config.json.new",
+                                 "multiplayer-room.txt", "multiplayer-room.txt.bak", "multiplayer-room.txt.tmp"}) {
+            if (remove((nand_configs() / name).c_str()) != 0 && errno != ENOENT) {
+                finish("Could not reset shared settings.", true);
+                return;
+            }
+        }
+        finish("Shared NAND settings reset. SD overrides still apply.");
+    } else if (source.empty()) {
+        finish("Source unavailable. Reconnect it and try again.");
+    } else if (action == "clear-generated" || action == "clear-builder") {
+        const bool generated = action == "clear-generated";
+        const bool cleared = erase_library(source, source_name, generated ? "generated" : "builder") &&
+                             flush_library(source_name, source);
+        finish(cleared ? (generated ? "Wii U shader cache cleared." : "Builder shader library cleared.")
+                       : "Could not clear the selected shaders.", !cleared);
+    } else if (action == "move") {
+        if (destination.empty() || source == destination) {
+            finish("Destination unavailable. Move canceled.");
+            return;
+        }
+        const auto written = field(request, "written_at");
+        if (!utc_timestamp(written)) {
+            finish("Invalid storage request. Source kept.");
+            return;
+        }
+        const auto previous = read_selection(storage_config());
+        auto selected = valid_config(previous) ? previous : Json{{"format", 1}};
+        const bool switched = field(selected, "shader_storage") == destination_name &&
+                              field(selected, "written_at") == written;
+        // Check the complete source before writing the destination. On a
+        // cleanup retry selections may already be gone, so verify the
+        // remaining files as they are copied instead.
+        if (!switched && !preflight_shader_selections(source)) {
+            finish("Source shader library could not be verified. Source kept.");
+            return;
+        }
+        // Also check any remaining source files after an interrupted cleanup.
+        if (!copy_library(source, source_name, destination, destination_name) ||
+            !flush_library(destination_name, destination)) {
+            finish("Move could not be verified. Source kept.");
+            return;
+        }
+        selected["shader_storage"] = destination_name;
+        selected["written_at"] = written;
+        if (read_json(storage_config()) != selected) {
+            if (!publish_selection(storage_config(), selected, true)) {
+                finish("Could not save the destination choice. Source kept.", true);
+                return;
+            }
+        }
+        if (!flush_volume() || read_json(storage_config()) != selected) {
+            finish("Could not confirm NAND settings. Source kept.", true);
+            return;
+        }
+        const auto override_path = sd / "config.json";
+        auto override_config = read_selection(override_path);
+        if (valid_config(override_config)) {
+            if (field(override_config, "shader_storage") != destination_name) {
+                override_config["shader_storage"] = destination_name;
+                override_config["written_at"] = written;
+            }
+            if (read_json(override_path) != override_config &&
+                !publish_selection(override_path, override_config, true)) {
+                finish("Could not update SD storage selection. Source kept.", true);
+                return;
+            }
+        }
+        // Also flush on retry: an earlier attempt may have renamed the config
+        // successfully and then failed to commit it to the SD card.
+        if (valid_config(override_config) &&
+            (!flush_volume("/vol/external01") || read_json(override_path) != override_config)) {
+            finish("Could not confirm SD storage selection. Source kept.", true);
+            return;
+        }
+        const bool cleaned = erase_library(source, source_name) && flush_library(source_name, source);
+        const auto label = destination_name == "usb" ? "USB" : destination_name == "sd" ? "SD card" : "NAND";
+        const auto message = std::string(label) + (cleaned ? " is now the default for shaders."
+                                                            : " is now the default. Source cleanup will retry.");
+        finish(message.c_str(), !cleaned);
+    }
+}
+
 bool load_console_config(const std::vector<fs::path> &packages) {
-    const auto destination = nand_configs / "config.json";
+    const auto destination = storage_config();
     const bool nand_ready = shared_client() >= 0;
     const auto saved = nand_ready ? read_selection(destination) : Json{};
     Json selected = valid_config(saved) ? saved : Json{};
@@ -391,14 +918,21 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
     const bool working = current != state.end() && !resolve(*current, title).front().empty();
     const auto flush_target = [&] {
         if (device == "nand") return flush_volume();
+        if (device == "sd") return flush_volume("/vol/external01");
         if (device == "shared-usb") {
-            const auto volume = usb_shader_root().parent_path().parent_path().string();
-            return !volume.empty() && flush_volume(volume.c_str() + sizeof("3dsu:") - 1);
+            const auto root = target.parent_path().parent_path().parent_path().parent_path();
+            return flush_library("usb", root);
         }
         save_flush(true);
         return true;
     };
-    if (working && *current == manifest) return flush_target();
+    const auto confirm_selection = [&](const Json &expected) {
+        return flush_target() && read_json(target) == expected;
+    };
+    if (working && *current == manifest) {
+        if (read_json(target) != state && !publish_selection(target, state, true)) return false;
+        return confirm_selection(state);
+    }
     if (working) {
         const auto current_date = field(*current, "built_at");
         if (utc_timestamp(current_date) &&
@@ -415,8 +949,9 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
     } else if (const auto prior = state.find("previous"); prior != state.end()) {
         previous = *prior;
     }
-    if (!publish_selection(target, {{"current", manifest}, {"previous", previous}}, true)) return false;
-    return flush_target();
+    const Json updated{{"current", manifest}, {"previous", previous}};
+    return publish_selection(target, updated, true) && confirm_selection(updated) &&
+           !resolve(manifest, title).front().empty();
 }
 }  // namespace
 
@@ -669,12 +1204,74 @@ void confirm_launcher_module() {
     pending_module = {};
 }
 
+const char *managed_network_config_directory() {
+    const auto *current = active_configs.load();
+    return current == &legacy_configs ? nullptr : current->c_str();
+}
+
+bool flush_managed_network_config() { return flush_volume(); }
+
 std::string launcher_shader_cache_root() {
     if (configured_device == "nand" || configured_device == "shared-usb") {
         const auto root = storage_root(configured_device).string();
         return root.empty() ? root : root.substr(sizeof("3dsu:") - 1);
     }
     return "/vol/external01/3DS2U";
+}
+
+std::string shared_shader_device() {
+    if (configured_device == "shared-usb") return "usb";
+    if (library_device(configured_device)) return configured_device;
+    return {};
+}
+
+bool shared_storage_available(const std::string &device) {
+    return !library_root(device).empty();
+}
+
+std::string shared_storage_usage(const std::string &device) {
+    const auto root = library_root(device);
+    if (root.empty()) return "Device unavailable";
+    std::uint64_t builder = 0, generated = 0;
+    for (const auto *folder : library_directories) {
+        const auto path = library_member(root, device, folder);
+        std::error_code error;
+        const bool exists = fs::exists(path, error);
+        if (error) return "Size unavailable";
+        if (!exists) continue;
+        auto &bytes = std::string_view(folder) == "cache" ? generated : builder;
+        for (fs::recursive_directory_iterator it(path, error), end; !error && it != end; it.increment(error)) {
+            if (fs::is_regular_file(it->symlink_status(error))) {
+                const auto size = it->file_size(error);
+                if (!error) bytes += size;
+            }
+            if (error) break;
+        }
+        if (error) return "Size unavailable";
+    }
+    char usage[100];
+    std::snprintf(usage, sizeof usage, "Builder %.1f MiB   |   Wii U cache %.1f MiB",
+                  double(builder) / 1048576, double(generated) / 1048576);
+    return usage;
+}
+
+std::string shared_storage_status() {
+    if (shared_client() < 0) return "Shared storage unavailable.";
+    if (!field(read_selection(storage_request()), "action").empty()) return "A storage operation is pending.";
+    return field(read_selection(storage_result()), "message");
+}
+
+bool request_shared_storage(const std::string &action, const std::string &source, const std::string &destination) {
+    if (shared_client() < 0 || !field(read_selection(storage_request()), "action").empty()) return false;
+    if (action != "reset" && (!library_device(source) || library_root(source).empty())) return false;
+    if (action == "move" && (!library_device(destination) || destination == source || library_root(destination).empty()))
+        return false;
+    if (action != "move" && action != "clear-generated" && action != "clear-builder" && action != "reset") return false;
+    const auto written = storage_timestamp();
+    return utc_timestamp(written) &&
+           publish_selection(storage_request(), {{"action", action}, {"source", source},
+                                               {"destination", destination}, {"written_at", written}}) &&
+           flush_volume();
 }
 
 static std::vector<fs::path> shader_inbox_packages() {
@@ -696,7 +1293,13 @@ void import_launcher_shaders(std::uint64_t installed_program) {
     const auto inbox = sd / "inbox";
     auto packages = shader_inbox_packages();
     std::sort(packages.begin(), packages.end());
+    register_managed_save("3df3c703");
+    register_managed_save("3df3c800");
+    migrate_console_configs();
+    select_managed_nand_shaders();
+    process_storage_request();
     const bool config_saved = load_console_config(packages);
+    migrate_nand_shaders();
     for (const auto &path : packages) {
         const bool imported = import_package(path, title);
         OSReport("[converter] shader import %s: %s\n", imported ? "accepted" : "rejected", path.filename().c_str());

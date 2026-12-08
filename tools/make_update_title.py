@@ -43,7 +43,11 @@ def main():
     # from an update holding only the shaders). Until the update's file table can point at the base's content, an update carries all of it.
     full = len(sys.argv) > 3 and sys.argv[3] == 'full'
     for n in os.listdir(f'{src}/content') if full else ('shaders.gsh', 'shaders.idx'):
-        shutil.copyfile(f'{src}/content/{n}', f'{dst}/content/{n}')
+        source, destination = f'{src}/content/{n}', f'{dst}/content/{n}'
+        if os.path.isdir(source):
+            shutil.copytree(source, destination)
+        else:
+            shutil.copyfile(source, destination)
     for n in os.listdir(f'{src}/meta'):
         if n == 'meta.xml':
             # meta.xml keeps the game's own title id: the system checks it against the base title at launch and refuses the game otherwise

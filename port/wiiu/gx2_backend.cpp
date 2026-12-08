@@ -5829,7 +5829,12 @@ static overlay::Rows menu_rows() {
 #else
         true,
 #endif
-        menu_can_restart, menu_can_open_converter_home);
+        menu_can_restart, menu_can_open_converter_home,
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+        true);
+#else
+        false);
+#endif
 }
 static volatile bool menu_is_open;
 static volatile int menu_item, menu_speed = 100, menu_volume = 100;
@@ -5881,10 +5886,118 @@ void menu_enable_restart() { menu_can_restart = true; }
 static bool menu_restart;
 bool menu_wants_restart() { return menu_restart; }
 
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+static std::atomic<bool> storage_open{false};
+static std::mutex storage_menu_mutex;
+static int storage_selection, storage_source, storage_destination, storage_confirm = -1;
+static std::string storage_message, storage_usage;
+static bool storage_has_default;
+static constexpr int storage_row_count = 5;
+static constexpr const char *storage_devices[] = {"nand", "usb", "sd"};
+static constexpr const char *storage_labels[] = {"NAND", "USB", "SD card"};
+
+static int next_storage_device(int current, int direction, int excluded = -1) {
+    const int first = current < 0 ? storage_source : current;
+    for (int offset = 1; offset <= 3; ++offset) {
+        const int candidate = (first + direction * offset) % 3;
+        if (candidate != excluded && shared_storage_available(storage_devices[candidate])) return candidate;
+    }
+    return -1;
+}
+
+static void open_storage_menu() {
+    std::lock_guard lock(storage_menu_mutex);
+    const auto current = shared_shader_device();
+    storage_has_default = !current.empty();
+    storage_source = current == "usb" ? 1 : current == "sd" ? 2 : 0;
+    if (!storage_has_default && !shared_storage_available(storage_devices[storage_source])) {
+        const int available = next_storage_device(storage_source, 1);
+        if (available >= 0) storage_source = available;
+    }
+    storage_destination = next_storage_device(storage_source, 1, storage_source);
+    storage_selection = 1;
+    storage_confirm = -1;
+    storage_message = shared_storage_status();
+    storage_usage = shared_storage_usage(storage_devices[storage_source]);
+    storage_open = true;
+}
+
+static void storage_buttons(u32 pressed, bool toggle) {
+    std::lock_guard lock(storage_menu_mutex);
+    if (toggle || (pressed & VPAD_BUTTON_B)) {
+        if (!toggle && storage_confirm >= 0) storage_confirm = -1;
+        else storage_open = false;
+        return;
+    }
+    if (pressed & VPAD_BUTTON_UP) storage_selection = (storage_selection + storage_row_count - 1) % storage_row_count;
+    if (pressed & VPAD_BUTTON_DOWN) storage_selection = (storage_selection + 1) % storage_row_count;
+    const int dir = pressed & VPAD_BUTTON_LEFT ? 2 : pressed & VPAD_BUTTON_RIGHT ? 1 : 0;
+    if (dir && storage_selection == 0 && !storage_has_default) {
+        const int available = next_storage_device(storage_source, dir);
+        if (available >= 0) storage_source = available;
+        if (storage_destination == storage_source || storage_destination < 0)
+            storage_destination = next_storage_device(storage_source, dir, storage_source);
+        storage_usage = shared_storage_usage(storage_devices[storage_source]);
+    }
+    if (dir && storage_selection == 1)
+        storage_destination = next_storage_device(storage_destination, dir, storage_source);
+    if (dir || (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN))) storage_confirm = -1;
+    if (!(pressed & VPAD_BUTTON_A) || storage_selection == 0) return;
+    const auto destination = storage_destination >= 0 ? storage_devices[storage_destination] : "";
+    const bool source_required = storage_selection <= 3;
+    if (source_required && !shared_storage_available(storage_devices[storage_source])) {
+        storage_message = std::string("Reconnect ") + storage_labels[storage_source] + " to continue.";
+        storage_confirm = -1;
+        return;
+    }
+    if (storage_selection == 1 && (storage_destination < 0 || !shared_storage_available(destination))) {
+        storage_message = "Connect another storage device to move shaders.";
+        storage_confirm = -1;
+        return;
+    }
+    if (storage_confirm != storage_selection) {
+        storage_confirm = storage_selection;
+        return;
+    }
+    const char *const actions[] = {"move", "clear-generated", "clear-builder", "reset"};
+    if (request_shared_storage(actions[storage_selection - 1], storage_devices[storage_source], destination)) {
+        storage_message = "Operation queued. Restarting...";
+        menu_restart = true;
+    } else {
+        storage_message = "Could not queue the operation. Check devices and pending requests.";
+    }
+    storage_confirm = -1;
+}
+
+static network_menu::View storage_view() {
+    std::lock_guard lock(storage_menu_mutex);
+    network_menu::View view;
+    view.title = "Shared Storage";
+    view.status = storage_message.empty() && !storage_has_default ? "No default selected. Choose the source for this operation."
+                                                                  : storage_message;
+    view.hint = storage_confirm >= 0 ? "Press A again to confirm and restart, or B to cancel."
+              : storage_selection == 1 || (storage_selection == 0 && !storage_has_default)
+                ? "Left / Right changes device. A selects." : "A selects. B goes back.";
+    const auto source = std::string(storage_labels[storage_source]);
+    const auto destination = storage_destination >= 0 ? storage_labels[storage_destination] : "No other device available";
+    view.rows = {{storage_has_default ? "Current storage" : "Source storage", source + "  |  " + storage_usage},
+                 {"Move shaders", storage_destination >= 0 ? std::string(destination) + " becomes the default after the move."
+                                                            : destination},
+                 {"Clear Wii U shader cache", "Delete shaders generated on the console from " + source + "."},
+                 {"Clear Builder shaders", "Delete imported shader packs from " + source + "."},
+                 {"Reset shared settings", "Reset NAND settings. SD overrides still apply."}};
+    view.selected = storage_selection;
+    return view;
+}
+#endif
+
 #ifndef RECOMP_CLASSIC_MENU
 static std::atomic<int> menu_confirm{-1};
 #endif
 void menu_input(u32 pressed, bool toggle) {
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (storage_open) { storage_buttons(pressed, toggle); return; }
+#endif
 #ifndef RECOMP_CLASSIC_MENU
     if (save_backup::requests.view().busy) return;
     if (toggle || (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN | VPAD_BUTTON_LEFT | VPAD_BUTTON_RIGHT)))
@@ -5965,6 +6078,9 @@ void menu_input(u32 pressed, bool toggle) {
     }
 #endif
     if (pressed & VPAD_BUTTON_A) {
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+        if (menu_item == rows.storage) { open_storage_menu(); return; }
+#endif
         if (menu_item == 0) {
             if (vc_enabled) vc_options = false;
             else menu_is_open = false;
@@ -5985,6 +6101,9 @@ void menu_input(u32 pressed, bool toggle) {
 }
 
 void menu_touch(int x, int y) {
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (storage_open) return;
+#endif
     if (vc_enabled && !vc_options) return;  // the DS Virtual Console menu takes touch itself
 #ifndef RECOMP_CLASSIC_MENU
     if (save_backup::requests.view().busy) return;
@@ -6055,6 +6174,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
 #endif
     items[item_count++] = "NETWORK SETTINGS";
     if (menu_can_open_converter_home) items[item_count++] = "CLOSE GAME AND RETURN TO 3DS HOME";
+    if (menu_rows().storage >= 0) items[item_count++] = "SHARED STORAGE";
     items[item_count++] = "QUIT TO WII U MENU";
     for (int i = 0; i < item_count; i++) {
         draw_text(w, h, items[i], 165, top + i * rowh + 4, count > 10 ? 3 : 4);
@@ -6146,6 +6266,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     labels[rows.restore] = confirm == rows.restore ? "Confirm Restore Next Start" : "Restore Newest Backup Next Start";
     if (rows.restart >= 0) labels[rows.restart] = confirm == rows.restart ? "Confirm Restart" : "Restart Game";
     if (rows.home >= 0) labels[rows.home] = "Close Game and Return to 3DS HOME";
+    if (rows.storage >= 0) labels[rows.storage] = "Shared Storage";
     labels[quit] = "Return to Wii U Menu";
     values[quit] = "";
 
@@ -6344,8 +6465,7 @@ void draw_chat_on(GX2ColorBuffer *cb) {
     for(size_t i=0;i<border_chat.size();i++)draw_text(854,480,border_chat[i].c_str(),r.x+6,y+6+i*9*scale,scale);
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER,cb->surface.image,cb->surface.imageSize);
 }
-static void draw_network_on(GX2ColorBuffer *cb) {
-    const auto view=network_menu::view();
+static void draw_list_overlay(GX2ColorBuffer *cb, const network_menu::View &view, const char *footer) {
     const float w=854,h=480;
     GX2SetColorBuffer(cb,GX2_RENDER_TARGET_0);cur_color=nullptr;begin_blit();
     GX2SetViewport(0,0,cb->surface.width,cb->surface.height,0,1);
@@ -6378,7 +6498,7 @@ static void draw_network_on(GX2ColorBuffer *cb) {
     const float y=G::top+(area-thumb)*(view.scroll/std::max(1.f,total-area));
     rect(818,G::top,30,area,.16f,.23f,.34f);rect(820,y,26,thumb,.35f,.77f,1.f);
     text(view.hint,24,432,2,.8f,.88f,1,65);
-    text("B: BACK     A: CHOOSE     RIGHT STICK / TOUCH: SCROLL",24,460,2,.65f,.75f,.9f,65);
+    text(footer,24,460,2,.65f,.75f,.9f,65);
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER,cb->surface.image,cb->surface.imageSize);
 }
 // ---- the Wii U's DS Virtual Console menu, from the player's own copy (builder/vcmenu.py packs it into content/vcmenu): its engine
@@ -6651,7 +6771,25 @@ static void draw_vcmenu_on(GX2ColorBuffer *cb, bool drc) {
 }
 
 static void draw_menu() {
-    if(network_menu::active()) {draw_network_on(drc_cb);draw_network_on(tv_cb);tv_layout_shown=-1;state_lost=true;return;}
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (storage_open) {
+        const auto view = storage_view();
+        draw_list_overlay(drc_cb, view, "B: BACK     A: CHOOSE");
+        draw_list_overlay(tv_cb, view, "B: BACK     A: CHOOSE");
+        tv_layout_shown = -1;
+        state_lost = true;
+        return;
+    }
+#endif
+    if (network_menu::active()) {
+        const auto view = network_menu::view();
+        const char *footer = "B: BACK     A: CHOOSE     RIGHT STICK / TOUCH: SCROLL";
+        draw_list_overlay(drc_cb, view, footer);
+        draw_list_overlay(tv_cb, view, footer);
+        tv_layout_shown = -1;
+        state_lost = true;
+        return;
+    }
     if (vc_enabled && vc_fresh) {
         vc_fresh = false;
         vc_open();

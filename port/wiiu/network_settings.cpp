@@ -1,4 +1,5 @@
 #include "network_settings.h"
+#include "launcher_shader_store.h"
 #include "../../third_party/3dsrecomp/runtime/services/uds_service.h"
 #include "azl/platform.hpp"
 #include "enet/enet.h"
@@ -15,7 +16,12 @@
 namespace wiiu::network {
 namespace {
 constexpr const char *sd_directory = "fs:/vol/external01/3DS2U";
-constexpr const char *nand_directory = "fs:/vol/storage_mlc01/usr/3DS2U configs";
+const char *nand_directory() {
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (const auto *managed = managed_network_config_directory()) return managed;
+#endif
+    return "fs:/vol/storage_mlc01/usr/3DS2U configs";
+}
 constexpr const char *room_filename = "/multiplayer-room.txt";
 enum class Action { Apply, Browse, Join, Ping, Disconnect, Save };
 struct Command { Action action; Config config; Room room; std::string password; unsigned serial; };
@@ -80,7 +86,10 @@ bool persist_at(const char *directory, const Config &c) {
     return true;
 }
 bool persist_nand(const Config &c) {
-    if (!persist_at(nand_directory, c)) return false;
+    if (!persist_at(nand_directory(), c)) return false;
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (managed_network_config_directory()) return flush_managed_network_config();
+#endif
     const auto client = FSAAddClient(nullptr);
     if (client < 0) return false;
     const auto status = FSAFlushVolume(client, "/vol/storage_mlc01");
@@ -195,7 +204,7 @@ bool initialize_sockets() {
 void initialize() {
     auto &s=state(); Config c; std::string error;
     const auto on_sd = load_room(std::string(sd_directory) + room_filename);
-    const auto on_nand = load_room(std::string(nand_directory) + room_filename);
+    const auto on_nand = load_room(std::string(nand_directory()) + room_filename);
     const auto legacy = on_sd || on_nand ? std::nullopt : load_room("fs:/vol/external01/3dii-u/multiplayer-room.txt");
     const auto *source = on_sd ? &*on_sd : on_nand ? &*on_nand : legacy ? &*legacy : nullptr;
     if (source && !parse(*source, c, error)) {

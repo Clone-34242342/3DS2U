@@ -119,6 +119,51 @@ class UpdateTests(unittest.TestCase):
    u.remember_base(manifest,base,0x000500001d054500,contract='a'*64)
    self.assertNotEqual(old,pack())
 
+ def test_binary_update_installs_distinct_managed_save_assets_over_legacy_base(self):
+  import json
+  from make_game_title import write_shared_save_metadata
+
+  with tempfile.TemporaryDirectory() as directory:
+   root = Path(directory)
+   base, manifest = self.fixture(root)
+   content = base / 'content'
+   write_shared_save_metadata(content)
+   parent = content / '3ds2u-shared-saves'
+   (parent / '3df3c800').rename(parent / '3df3c704')
+   old_meta = parent / '3df3c704/meta.xml'
+   old_meta.write_text(old_meta.read_text().replace('3DF3C800', '3DF3C704'))
+   u.remember_base(manifest, base, 0x000500001d054500, contract='a'*64)
+   write_shared_save_metadata(content)
+
+   update = root / 'update'
+   u.make_update(base, update, 'binary', base_manifest=manifest, contract='a'*64)
+   links = json.loads((update / '.3dii-base-links.json').read_text())['files']
+   self.assertIn('3ds2u-shared-saves/3df3c704/meta.xml', links)
+   self.assertIn('shaders.gsh', links)
+   self.assertIn('romfs.bin', links)
+   for title in ('3df3c703', '3df3c800'):
+    folder = f'3ds2u-shared-saves/{title}'
+    installed = update / 'content' / folder
+    self.assertEqual(ET.parse(installed / 'meta.xml').findtext('title_id'), '00050000' + title.upper())
+    self.assertEqual((installed / 'iconTex.tga').stat().st_size, 65580)
+    self.assertNotIn(folder + '/meta.xml', links)
+
+   broken_update = root / 'broken-update'
+   wrong_meta = parent / '3df3c800/meta.xml'
+   original_meta = wrong_meta.read_bytes()
+   wrong_meta.write_bytes(original_meta.replace(b'3DF3C800', b'3DF3C704'))
+   with self.assertRaisesRegex(ValueError, 'title ID does not match'):
+    u.make_update(base, broken_update, 'binary', base_manifest=manifest, contract='a'*64)
+   wrong_meta.write_bytes(original_meta)
+   icon = parent / '3df3c800/iconTex.tga'
+   icon.write_bytes(b'truncated')
+   with self.assertRaisesRegex(ValueError, 'Invalid managed-save icon'):
+    u.make_update(base, broken_update, 'binary', base_manifest=manifest, contract='a'*64)
+   icon.unlink()
+   with self.assertRaisesRegex(ValueError, 'missing managed-save metadata'):
+    u.make_update(base, broken_update, 'binary', base_manifest=manifest, contract='a'*64)
+   self.assertFalse(broken_update.exists())
+
  def test_settings_clear_old_presence_flags_and_shortcuts(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);base,manifest=self.fixture(root)

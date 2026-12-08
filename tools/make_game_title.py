@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE = os.path.join(ROOT, 'phase0', 'title_code')
@@ -290,6 +291,26 @@ def bezel_pixels(path):
     return b''.join(data[y * stride:y * stride + PAD_W * 4] for y in range(PAD_H))
 
 
+def write_shared_save_metadata(content):
+    with open(os.path.join(TEMPLATE, 'meta', 'meta.xml'), encoding='utf-8') as source:
+        template = source.read()
+    for low_id, name, product, color in (
+        ('3DF3C703', '3DS Shared Shaders', 'WUP-N-DSSH', (23, 130, 141)),
+        ('3DF3C800', '3DS2U Configs', 'WUP-N-DSCH', (58, 84, 124)),
+    ):
+        destination = os.path.join(content, '3ds2u-shared-saves', low_id.lower())
+        os.makedirs(destination, exist_ok=True)
+        meta = template.replace('0005000010334455', '00050000' + low_id)
+        meta = meta.replace('3DS Recomp Code Test', name).replace('3DS-WiiU Recomp', '3DS2U')
+        meta = meta.replace('WUP-N-B3DS', product)
+        meta = meta.replace('<common_save_size type="hexBinary" length="8">0000000000000000<',
+                            '<common_save_size type="hexBinary" length="8">0000000000400000<')
+        tree = ET.ElementTree(ET.fromstring(meta))
+        tree.write(os.path.join(destination, 'meta.xml'), encoding='utf-8', xml_declaration=True)
+        write_tga(os.path.join(destination, 'iconTex.tga'), [[color] * 48] * 48,
+                  128, 128, 32, 2, (32, 40, 45))
+
+
 def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCHIVES, art=None, icon_art=None, style='picture', released='', case_scan=False,
                pad_bezel=None, pad_art=None, boot_sound=None, screen_art=None, *, include_shaders=True, embed_system_archives=True):
     """title: the folder to make. game: the unpacked game (exheader.bin, code.bin, romfs.bin, exefs/icon.bin). rpx and shaders: what the build made.
@@ -301,7 +322,7 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
     Virtual Console's picture in its screens in place of art."""
     # Reject a title's content directory passed as system archives. Copying it
     # after the game files would silently replace this game's code and header.
-    reserved = {'exheader.bin', 'code.bin', 'romfs.bin', 'exefs_icon.bin', 'exefs_banner.bin', 'exefs_logo.bin', 'shaders.gsh', 'shaders.idx', 'live.txt'}
+    reserved = {'exheader.bin', 'code.bin', 'romfs.bin', 'exefs_icon.bin', 'exefs_banner.bin', 'exefs_logo.bin', 'shaders.gsh', 'shaders.idx', 'live.txt', '3ds2u-shared-saves'}
     collisions = reserved.intersection(os.listdir(archives))
     if collisions:
         raise ValueError('system archives folder contains game content: ' + ', '.join(sorted(collisions)))
@@ -387,6 +408,7 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
     open(os.path.join(meta_dir, 'meta.xml'), 'w', encoding='utf-8', newline='').write(meta)
 
     content = os.path.join(title, 'content')
+    write_shared_save_metadata(content)
     for f in ('exheader.bin', 'code.bin', 'romfs.bin'):
         link(os.path.join(game, f), os.path.join(content, f))
     if has_icon:
