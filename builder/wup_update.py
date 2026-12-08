@@ -79,11 +79,13 @@ def _content(title):
 def shader_contract(root=None):
     root = Path(root or os.environ.get('THREEDII_ROOT') or Path(__file__).resolve().parents[1])
     names = ['port/wiiu/fs_key.inc', 'port/wiiu/shadergen.h', 'port/wiiu/shadergen.cpp',
-             'port/wiiu/gx2_backend.cpp', 'port/wiiu/latte_program.h', 'port/wiiu/uber_family.h',
+             'port/wiiu/latte_program.h', 'port/wiiu/uber_family.h',
              'third_party/3dsrecomp/runtime/gpu/gpu.h', 'third_party/3dsrecomp/runtime/gpu/pica.h',
              'third_party/3dsrecomp/runtime/fallback.h', 'tools/shadergen_main.cpp',
              'tools/shadergen_lists.cpp', 'tools/fallbackgen.cpp']
-    digest = hashlib.sha256(b'3dii-shader-contract-v1')
+    # Renderer profiling, UI, and presentation edits don't change the shader
+    # format. Bump this revision when GX2 shader bindings or uniforms change.
+    digest = hashlib.sha256(b'3dii-shader-contract-v2:gx2-bindings-1')
     for name in names:
         digest.update(name.encode()+b'\0')
         digest.update((root/name).read_bytes())

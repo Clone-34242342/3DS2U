@@ -29,6 +29,7 @@ bool av_timing_enabled();
 const std::string &data_dir();
 // save_storage.cpp. Mount before anything goes near data_dir. A change to a save makes it dirty, and the card thread flushes it.
 void save_mount();
+bool unlock_private_fsa(int client);
 void save_dirty();
 void save_flush(bool now);
 long save_write(int fd, const void *data, u32 len, u64 at);

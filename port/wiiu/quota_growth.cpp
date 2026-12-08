@@ -24,6 +24,19 @@
 #include "quota_policy.h"
 #include "version_table.h"
 namespace wiiu {
+bool unlock_private_fsa(int client) {
+    if (client < 0) return false;
+    alignas(64) u32 request[16]{};
+    request[0] = 0xF8;
+    const int mcp = IOS_Open("/dev/mcp", IOS_OPEN_READ);
+    if (mcp < 0) return false;
+    const int result = IOS_Ioctl(mcp, 100, request, 4, request, 8);
+    IOS_Close(mcp);
+    if (result || request[0] != 0xCAFEBABE || request[1] < 1) return false;
+    memset(request, 0, sizeof request);
+    return IOS_Ioctl(client, 0x28, request, sizeof request, request, sizeof request) == 0;
+}
+
 namespace {
 struct FileScope { FileScope(){fs_begin(0xC011);} ~FileScope(){fs_end();} };
 struct Client {
@@ -34,13 +47,7 @@ struct Client {
     bool unlock(){
         if(unlocked)return true;
         if(fd<0)return false;
-        alignas(64) u32 request[16]{};request[0]=0xF8;
-        const int mcp=IOS_Open("/dev/mcp",IOS_OPEN_READ);
-        if(mcp<0)return false;
-        const int result=IOS_Ioctl(mcp,100,request,4,request,8);IOS_Close(mcp);
-        if(result || request[0]!=0xCAFEBABE || request[1]<1)return false;
-        memset(request,0,sizeof request);
-        unlocked=IOS_Ioctl(fd,0x28,request,sizeof request,request,sizeof request)==0;
+        unlocked=unlock_private_fsa(fd);
         return unlocked;
     }
 };

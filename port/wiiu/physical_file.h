@@ -9,6 +9,8 @@
 #include <string>
 
 namespace wiiu {
+bool unlock_private_fsa(int client);
+
 class PhysicalFile {
     FSAClientHandle client_ = (FSAClientHandle)-1;
     FSAFileHandle file_ = (FSAFileHandle)-1;
@@ -57,6 +59,7 @@ public:
                                          : path.find("/usr/") + sizeof("/usr") - 1;
         client_ = FSAAddClient(nullptr);
         if ((int)client_ < 0) return false;
+        if (!on_sd && !unlock_private_fsa(client_)) { close(); return false; }
         if (mode[0] != 'r') {
             for (size_t pos = path.find('/', 1); pos != std::string::npos; pos = path.find('/', pos + 1)) {
                 if (pos <= volume_parent) continue;

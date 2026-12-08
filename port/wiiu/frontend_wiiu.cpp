@@ -1150,6 +1150,7 @@ static bool converter_manual_active;
 static std::atomic<bool> converter_manual_pending{false};
 
 static std::atomic<u32> converter_launch_request{0};
+static u64 converter_next_wup;
 static std::string converter_module_source = "fs:/vol/save/common/converter-module.rpl";
 static std::string converter_content = CONTENT_DIR;
 static constexpr char converter_boot_selection[] = "fs:/vol/save/common/converter-next-title";
@@ -1307,9 +1308,11 @@ static void dispatch_converter_launch(u32 low) {
                 OSReport("[converter] WUP no longer available: %016llx\n", static_cast<unsigned long long>(wup));
                 return;
             }
-            wiiu::save_flush(true);
-            OSReport("[converter] launching installed WUP %016llx\n", static_cast<unsigned long long>(wup));
-            _SYSLaunchTitleWithStdArgsInNoSplash(wup, nullptr);
+            // Let the normal shutdown drain GX2 on its owning core before
+            // the title switch asks ProcUI to release the foreground.
+            converter_next_wup = wup;
+            LOG("[converter] preparing handoff to installed WUP %016llx\n",
+                static_cast<unsigned long long>(wup));
             return;
         }
         const auto bundle = kernel::converter_homebrew_bundle(title);
@@ -1372,8 +1375,10 @@ void frontend_run() {
     while (WHBProcIsRunning() && !route_quit) {
         wiiu::dispatch_converter_pair();
 #ifdef RECOMP_MODULES
-        if (const u32 title = converter_launch_request.exchange(0))
+        if (const u32 title = converter_launch_request.exchange(0)) {
             dispatch_converter_launch(title);
+            if (converter_next_wup) break;
+        }
 #endif
         // While the HOME Menu is up nothing may touch GX2, and with no VBlanks the game waits. WHBProcIsRunning blocks until we're back.
         if (gpu_pause) {
@@ -1441,11 +1446,22 @@ void frontend_run() {
     let_card_catch_up();
     wiiu::profile_stop();
     quitting = true;
-    gfx_may_close = true;
-    // A GPU thread stuck in a draw kept the game from closing at all (Nintendogs' check, 2026-11-17: blocked in the vertex pool's lock). It gets
-    // 2 s, as the sound does, and the game closes either way; GX2 then goes with the process, as when HOME gives up on it (on_release).
-    for (int i = 0; i < 1000 && !gpu_done; i++) OSSleepTicks(OSMillisecondsToTicks(2));
-    if (gpu_done) OSJoinThread(gpu, nullptr);
+#ifdef RECOMP_MODULES
+    const bool handoff = converter_next_wup != 0;
+#else
+    constexpr bool handoff = false;
+#endif
+    if (handoff) {
+        // ProcUI's registered WHB release callback still needs a live GX2
+        // context. Drain on the GPU core, but let ProcUI release it first.
+        for (int i = 0; i < 1000 && !gpu_parked; i++) OSSleepTicks(OSMillisecondsToTicks(2));
+    } else {
+        gfx_may_close = true;
+        // A GPU thread stuck in a draw kept the game from closing at all (Nintendogs' check, 2026-11-17: blocked in the vertex pool's lock). It gets
+        // 2 s, as the sound does, and the game closes either way; GX2 then goes with the process, as when HOME gives up on it (on_release).
+        for (int i = 0; i < 1000 && !gpu_done; i++) OSSleepTicks(OSMillisecondsToTicks(2));
+        if (gpu_done) OSJoinThread(gpu, nullptr);
+    }
 #ifdef RECOMP_RESUMABLE
     checkpoint::finish_pending_write();
 #endif
@@ -1496,6 +1512,14 @@ static BOOL on_exception(OSContext *ctx, const char *what) {
     recovery_capture_stack(ctx);
     recovery_kind.store(3, std::memory_order_release);
     OSReport("[3dii-u crash] %s", msg);
+    // The SD report can fail while the faulting thread owns a heap or I/O lock.
+    // Preserve the last shader and graphics counters in the console log too.
+    if (OSGetCurrentThread() == host_threads[1]) {
+        OSReport("[3dii-u crash] GPU lists=%llu transfers=%llu last-vs=%08x last-ps=%08x file-op=%08x\n",
+                 (unsigned long long)kernel::gx_stats.cmdlists,
+                 (unsigned long long)kernel::gx_stats.transfers,
+                 wiiu::last_vs, wiiu::last_ps, (u32)file_op);
+    }
     for (const OSTime until = OSGetSystemTime() + OSMillisecondsToTicks(1500);
          !recovery_report_done.load(std::memory_order_acquire) && OSGetSystemTime() < until;) {}
     return FALSE;  // native exception/crash-dump policy; never hide a real CPU fault
@@ -1887,6 +1911,31 @@ int main(int argc, char **argv) {
     kernel::start(bi);
     stage("game started");
     frontend_run();
+#ifdef RECOMP_MODULES
+    if (converter_next_wup && gpu_parked) {
+        wiiu::save_flush(true);
+        OSReport("[converter] launching installed WUP with GX2 parked %016llx\n",
+                 static_cast<unsigned long long>(converter_next_wup));
+        SYSLaunchTitle(converter_next_wup);
+        // Title launch is asynchronous. Keep processing the foreground-release
+        // and exit messages after GX2 has drained, before shutting down ProcUI.
+        const OSTime deadline = OSGetSystemTime() + OSSecondsToTicks(10);
+        while (WHBProcIsRunning()) {
+            if (OSGetSystemTime() >= deadline) {
+                OSReport("[converter] WUP handoff did not receive a ProcUI exit request\n");
+                break;
+            }
+            OSSleepTicks(OSMillisecondsToTicks(2));
+        }
+    } else if (converter_next_wup) {
+        OSReport("[converter] WUP handoff canceled because GX2 did not drain\n");
+    }
+    if (converter_next_wup) {
+        gfx_may_close = true;
+        for (int i = 0; i < 1000 && !gpu_done; i++) OSSleepTicks(OSMillisecondsToTicks(2));
+        if (gpu_done && host_threads[1]) OSJoinThread(host_threads[1], nullptr);
+    }
+#endif
     OSReport("[3dii-u quit] entering WHBProcShutdown\n");
     WHBProcShutdown();
     OSReport("[3dii-u quit] WHBProcShutdown complete; exiting process\n");

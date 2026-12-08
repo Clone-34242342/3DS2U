@@ -144,13 +144,15 @@ struct ShaderLoadTiming {
 
 ShaderLoadTiming shipped_vs_load, shipped_ps_load, fallback_ps_load;
 
+// Shader binding or uniform ABI changes here require a shader contract revision
+// in builder/wup_update.py.
 // ---- the GPU's own time, per pass: where the console's GPU spends a frame (the "[prof] GPU" line)
 // A pass is the draws into one target, a clear, a copy, or the present. Each starts with two stamps from the GPU's clock: the cycle its command processor
 // reached it (top of the pipe) and the cycle everything before it had finished (bottom). A pass took from the later of its own two to the next pass's
 // bottom, which leaves out time the GPU sat waiting for commands. Read back three flips later, when the GPU is done with them.
 enum { GT_DRAW, GT_FILL, GT_TRANSFER, GT_COPY, GT_LCD, GT_PRESENT, GT_SHADER, GT_DECODE, GT_OTHER, GT_END, GT_KINDS };
 const char *const gt_kind_name[GT_KINDS] = {"draw", "clear", "transfer", "copy", "lcd", "present", "shader", "decode", "other", "end"};
-constexpr u32 GT_FRAMES = 4, GT_MARKS = 128, GT_SUMS = 48;
+constexpr u32 GT_FRAMES = 4, GT_MARKS = 512, GT_SUMS = 256;
 struct GtFrame {
     u64 *top = nullptr, *bot = nullptr;  // in memory the GPU writes
     u64 tag[GT_MARKS];
@@ -172,7 +174,7 @@ struct GtSum {
     u32 count;
 };
 GtSum gt_sum[GT_SUMS];  // since the last report: written by the GPU thread, read by the report's (a stat, so a torn read now and then doesn't matter)
-volatile u32 gt_nsum, gt_frames;
+volatile u32 gt_nsum, gt_frames, gt_clipped_frames;
 volatile u64 gt_busy, gt_span;
 volatile bool gt_reset;
 OSTime gt_last_end;
@@ -226,6 +228,7 @@ void gt_flip(u32 first_target) {
     if (gt_reset) {
         gt_nsum = 0;
         gt_frames = 0;
+        gt_clipped_frames = 0;
         gt_busy = gt_span = 0;
         gt_reset = false;
     }
@@ -248,6 +251,7 @@ void gt_flip(u32 first_target) {
             gt_last_end = end;
             gt_busy = gt_busy + busy;
             gt_frames = gt_frames + 1;
+            if (f.clipped) gt_clipped_frames = gt_clipped_frames + 1;
         }
         memset(f.top, 0, GT_MARKS * 16);
         DCFlushRange(f.top, GT_MARKS * 16);
@@ -294,10 +298,23 @@ void ring_next_segment() {
     ring_fence[ring_seg] = submitted;
     ring_fence[(ring_seg + 2) % 3] = submitted;
     ring_seg = (ring_seg + 1) % 3;
+    const OSTime fence = ring_fence[ring_seg];
+    const bool timing = cpu_timing_enabled();
+    const OSTime retired_before = timing && fence ? GX2GetRetiredTimeStamp() : 0;
     const OSTime tw = OSGetSystemTime();
-    if (ring_fence[ring_seg]) GX2WaitTimeStamp(ring_fence[ring_seg]);
+    const bool retired = !fence || GX2WaitTimeStamp(fence);
     const u32 waited = (u32)(OSGetSystemTime() - tw);
-    if (cpu_timing_enabled()) prof[P_WAIT] += waited;
+    if (timing) {
+        prof[P_WAIT] += waited;
+        static unsigned slow_fences = 0;
+        if (fence && (!retired || waited >= OSMillisecondsToTicks(25)) &&
+            (++slow_fences <= 8 || slow_fences % 120 == 0)) {
+            LOG("[gx2-fence] segment=%u wait-us=%llu ok=%u target=%llu retired-before=%llu retired-after=%llu submitted=%llu\n",
+                ring_seg, (unsigned long long)OSTicksToMicroseconds(waited), unsigned(retired),
+                (unsigned long long)fence, (unsigned long long)retired_before,
+                (unsigned long long)GX2GetRetiredTimeStamp(), (unsigned long long)submitted);
+        }
+    }
     dyn_waited += waited;  // (this one the picture's size goes by: dyn_res_update)
     ring_off = RING_SIZE / 3 * ring_seg;
     ring_end = ring_off + RING_SIZE / 3;
@@ -2986,7 +3003,7 @@ void decode_textures_first(const DrawState &ds) {
 
 // Sample one frame every 30 presents. Only the card thread emits the trace.
 constexpr u32 DRAW_TRACE_INTERVAL = 30;
-constexpr u32 DRAW_TRACE_CAPACITY = 64;
+constexpr u32 DRAW_TRACE_CAPACITY = 256;
 bool draw_trace_enabled;
 struct DrawTraceState {
     u64 vs, fs;
@@ -4271,6 +4288,7 @@ void present() {
         ps_last_ds = nullptr;
     }
     if (g_settings.show_fps) draw_fps();
+    const OSTime copies_began = OSGetSystemTime();
     // Split the GPU timestamps without changing what is sent to either screen.
     gt_mark(GT_PRESENT, GX2_SCAN_TARGET_TV);
     to_screen(tv_cb, GX2_SCAN_TARGET_TV);
@@ -4282,6 +4300,7 @@ void present() {
     GX2Flush();
     GX2SetTVEnable(TRUE);
     GX2SetDRCEnable(TRUE);
+    const OSTime scan_submitted = OSGetSystemTime();
     publish_draw_trace();
     st_flips++;
     if (st_flips == 1) {
@@ -4293,7 +4312,9 @@ void present() {
     use_counter++;
     turn_budget = TURN_BYTES;
     forget_unused();
+    const OSTime ring_began = OSGetSystemTime();
     ring_next_segment();
+    const OSTime ring_ended = OSGetSystemTime();
     gt_flip(cur_color ? cur_color->addr : 0);
     dyn_res_update();
     vtx_cache_flip();
@@ -4307,6 +4328,18 @@ void present() {
         }
     }
     prof_add(P_PRESENT, tp);
+    const OSTime present_ended = OSGetSystemTime();
+    if (present_ended - pacing_begin >= OSMillisecondsToTicks(40)) {
+        static unsigned slow_presents;
+        if (++slow_presents <= 8 || slow_presents % 120 == 0) {
+            LOG("[present-slow] setup=%u scan=%u retire=%u ring=%u tail=%u us\n",
+                (u32)OSTicksToMicroseconds(copies_began - pacing_begin),
+                (u32)OSTicksToMicroseconds(scan_submitted - copies_began),
+                (u32)OSTicksToMicroseconds(ring_began - scan_submitted),
+                (u32)OSTicksToMicroseconds(ring_ended - ring_began),
+                (u32)OSTicksToMicroseconds(present_ended - ring_ended));
+        }
+    }
     report_frame_pacing(pacing_begin);
 }
 
@@ -7466,7 +7499,8 @@ static void write_report() {
         for (u32 i = 0; i < k && i < 12 && w < 360; i++) {
             w += snprintf(line + w, sizeof line - w, " | %s %08llx %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], (unsigned long long)sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
         }
-        LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips%s\n", ms(gt_busy), ms(gt_span), (u32)gt_frames, line);
+        LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips (%u clipped)%s\n",
+            ms(gt_busy), ms(gt_span), (u32)gt_frames, (u32)gt_clipped_frames, line);
         gt_reset = true;
     } else if (gt_broken) LOG("[prof] GPU per flip: no memory for its stamps\n");
     LOG("[gx2] %u read backs, %u gpu copies, last upload %08x %ux%u fmt %u levels %u dirty %d\n", st_readbacks, st_gpu_copies, last_reupload.addr, last_reupload.w, last_reupload.h, last_reupload.fmt,

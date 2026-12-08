@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <sys/iosupport.h>
 #include <vector>
 #include "../../third_party/3dsrecomp/runtime/s3.h"
 #include "../../third_party/nlohmann/json.hpp"
@@ -26,8 +27,8 @@ using File = std::unique_ptr<FILE, decltype(&fclose)>;
 constexpr const char *namespace_id = "edc83de4-6e36-4d27-961a-7a42dcaab123";
 const fs::path common = "fs:/vol/save/common";
 const fs::path sd = "fs:/vol/external01/3DS2U";
-const fs::path nand_configs = "fs:/vol/storage_mlc01/usr/3DS2U configs";
-const fs::path nand_shaders = "fs:/vol/storage_mlc01/usr/3DS2U shaders";
+const fs::path nand_configs = "3dsu:/vol/storage_mlc01/usr/3DS2U configs";
+const fs::path nand_shaders = "3dsu:/vol/storage_mlc01/usr/3DS2U shaders";
 const fs::path legacy_sd = "fs:/vol/external01/3ds-converter";
 std::string configured_device;
 fs::path usb_shader_root();
@@ -43,6 +44,42 @@ bool factory_bound;
 std::atomic<bool> module_presented{false};
 constexpr std::array<const char *, 3> names{"shaders.gsh", "shaders.idx", "fallback-shaders.bin"};
 constexpr std::array<std::uint64_t, 3> limits{128ull << 20, 8ull << 20, (16ull << 20) + 16396};
+
+// WUT's FSA devoptab reads its client from deviceData. Give the shared
+// store its own device so the normal fs: client keeps its title permissions.
+struct SharedDevice {
+    devoptab_t ops;
+    bool setup, mounted, is_sd_card;
+    char name[32];
+    char mount_path[0x80];
+    char cwd[FS_MAX_PATH + 1];
+    FSAClientHandle client;
+    uint64_t sectors;
+    uint32_t sector_size;
+};
+static_assert(sizeof(SharedDevice) == 0x3b8 && offsetof(SharedDevice, client) == 0x3a4,
+              "Check the WUT FSA devoptab layout");
+
+FSAClientHandle shared_client() {
+    static SharedDevice device{};
+    static const auto client = [] {
+        const auto *ops = GetDeviceOpTab("fs:/");
+        const auto handle = FSAAddClient(nullptr);
+        if (handle < 0) return handle;
+        if (ops && ops->name && std::strcmp(ops->name, "fs") == 0 && unlock_private_fsa(handle)) {
+            device.ops = *ops;
+            device.ops.name = "3dsu";
+            device.ops.deviceData = &device;
+            device.client = handle;
+            device.cwd[0] = '/';
+            if (AddDevice(&device.ops) >= 0) return handle;
+        }
+        FSADelClient(handle);
+        OSReport("[converter] shared NAND and USB storage unavailable\n");
+        return FSAClientHandle{-1};
+    }();
+    return client;
+}
 
 std::string field(const Json &object, const char *name) {
     const auto it = object.find(name);
@@ -103,7 +140,7 @@ const std::string &native_storage_device() {
 
 fs::path storage_root(const std::string &device) {
     if (device == "sd") return sd / "shared-shaders";
-    if (device == "nand") return nand_shaders;
+    if (device == "nand") return shared_client() >= 0 ? nand_shaders : fs::path{};
     if (device == "shared-usb") return usb_shader_root();
     if (device == "legacy-sd") return legacy_sd / "shared-shaders";
     const auto &native = native_storage_device();
@@ -114,8 +151,9 @@ fs::path storage_root(const std::string &device) {
 }
 
 fs::path usb_shader_root() {
+    if (shared_client() < 0) return {};
     for (const char *volume : {"/vol/storage_usb01", "/vol/storage_usb02"}) {
-        const fs::path usr = std::string("fs:") + volume + "/usr";
+        const fs::path usr = std::string("3dsu:") + volume + "/usr";
         std::error_code error;
         if (fs::is_directory(usr, error)) return usr / "3DS2U shaders";
     }
@@ -266,17 +304,18 @@ bool valid_config(const Json &value) {
 }
 
 bool flush_volume(const char *volume = "/vol/storage_mlc01") {
-    const auto client = FSAAddClient(nullptr);
+    const auto client = shared_client();
     if (client < 0) return false;
     const auto status = FSAFlushVolume(client, volume);
-    FSADelClient(client);
+    if (status != FS_ERROR_OK) OSReport("[converter] shared volume flush failed (%d): %s\n", int(status), volume);
     return status == FS_ERROR_OK;
 }
 
 bool load_console_config(const std::vector<fs::path> &packages) {
     const auto destination = nand_configs / "config.json";
-    const auto saved = read_selection(destination);
-    Json selected;
+    const bool nand_ready = shared_client() >= 0;
+    const auto saved = nand_ready ? read_selection(destination) : Json{};
+    Json selected = valid_config(saved) ? saved : Json{};
     const auto consider = [&](const fs::path &path) {
         const auto candidate = read_json(path);
         if (valid_config(candidate) && field(candidate, "written_at") > field(selected, "written_at"))
@@ -285,15 +324,16 @@ bool load_console_config(const std::vector<fs::path> &packages) {
     for (const auto &package : packages) consider(package / "config.json");
     const auto explicit_config = read_json(sd / "config.json");
     if (valid_config(explicit_config)) selected = explicit_config;
-    if (selected.is_null() && valid_config(saved)) selected = saved;
     bool persisted = true;
     if (selected != saved && !selected.is_null()) {
-        if (publish_selection(destination, selected, true) && flush_volume()) {
+        if (nand_ready && publish_selection(destination, selected, true) && flush_volume()) {
             OSReport("[converter] persisted 3DS2U configs on NAND\n");
         } else {
             OSReport("[converter] could not persist 3DS2U configs on NAND\n");
             persisted = false;
         }
+    } else if (valid_config(saved) && !valid_config(explicit_config)) {
+        OSReport("[converter] loaded saved 3DS2U configs from NAND\n");
     }
     configured_device = field(selected, "shader_storage");
     if (configured_device == "usb") configured_device = "shared-usb";
@@ -331,6 +371,11 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
     const auto title = inputs == manifest.end() ? std::string{} : program_id(*inputs);
     if (!configured_device.empty()) manifest["storage"] = configured_device;
     const auto device = field(manifest, "storage");
+    const auto contract = field(manifest, "shader_contract");
+    if (contract != CONVERTER_SHADER_CONTRACT) {
+        OSReport("[converter] shader contract mismatch for %s\n", path.filename().c_str());
+        return false;
+    }
     if (!hex_string(title, 16) || !valid_manifest(manifest, title)) return false;
     const auto date = field(manifest, "built_at");
     if (manifest.contains("built_at") && !utc_timestamp(date)) return false;
@@ -348,7 +393,7 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
         if (device == "nand") return flush_volume();
         if (device == "shared-usb") {
             const auto volume = usb_shader_root().parent_path().parent_path().string();
-            return !volume.empty() && flush_volume(volume.c_str() + 3);
+            return !volume.empty() && flush_volume(volume.c_str() + sizeof("3dsu:") - 1);
         }
         save_flush(true);
         return true;
@@ -627,7 +672,7 @@ void confirm_launcher_module() {
 std::string launcher_shader_cache_root() {
     if (configured_device == "nand" || configured_device == "shared-usb") {
         const auto root = storage_root(configured_device).string();
-        return root.empty() ? root : root.substr(3);
+        return root.empty() ? root : root.substr(sizeof("3dsu:") - 1);
     }
     return "/vol/external01/3DS2U";
 }

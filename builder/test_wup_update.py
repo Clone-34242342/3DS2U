@@ -3,11 +3,28 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 import wup_update as u
 class UpdateTests(unittest.TestCase):
+ def test_shader_contract_tracks_generator_but_not_renderer_source(self):
+  root = Path(__file__).resolve().parents[1]
+  original = Path.read_bytes
+  expected = u.shader_contract(root)
+
+  def contract_with_edit(relative):
+   def read(path):
+    data = original(path)
+    return data + b'\n// test edit\n' if path == root / relative else data
+
+   with patch.object(Path, 'read_bytes', read):
+    return u.shader_contract(root)
+
+  self.assertEqual(contract_with_edit('port/wiiu/gx2_backend.cpp'), expected)
+  self.assertNotEqual(contract_with_edit('port/wiiu/shadergen.cpp'), expected)
+
  def test_native_version_lookup_identity(self):
   self.assertEqual(u.native_base_id(0x000500003d7c0545,0x0004000000054500),0x000500001d054500)
   self.assertEqual(u.native_base_id(0x000500001d054500),0x000500001d054500)
