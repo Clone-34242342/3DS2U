@@ -5296,10 +5296,14 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
 // draws a Mii's eyes and mouth into a scratch buffer, shrinks that twice, and copies the three sizes into the face's texture itself, which found
 // only what the memory held before, and the face was bare (2026-11-11). Not a target whose last picture the scene sampled where it lay: that is a
 // texture the game draws to (Tomodachi Life's faces), and reading it back each time would only hold the GPU up.
+// Test deferral only on request. The lab replay did not show a gain, and
+// direct guest reads may rely on list completion to materialize the target.
+static std::atomic<bool> darkmoon_defer_readback{false};
 void gx2_finish_list() {
+    const bool defer = darkmoon_defer_readback.load(std::memory_order_relaxed) && has_darkmoon_profile();
     for (Surface *s : read_targets) {
         s->in_list = false;
-        if (s->was_sampled) continue;
+        if (s->was_sampled || defer) continue;
         write_back(*s, surface_readback::owned(*s, surfaces));
         mark_textures(s->addr, s->bytes(), true);  // other textures in that memory are whatever it holds now
     }
@@ -7494,6 +7498,7 @@ bool gfx_set(const char *name, u32 v) {
         vc_pressed = v;
         vc_press_frames = 6;
     } else if (!strcmp(name, "halfss")) half_ss = v;  // a target its transfer scales down is drawn at the smaller size (note_downscaled); from the next one made
+    else if (!strcmp(name, "darkreadback") && v <= 1) darkmoon_defer_readback.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "capfps")) cap_fps = v;  // the game's frames a second (frame_cap_wait); 0 for as fast as it goes
     else if (!strcmp(name, "gsshared")) g_gs_shared = v;  // geometry shader runs on two threads (vertex.cpp: gs_run_shared)
     else if (!strcmp(name, "indexcache") && v <= 3) index_range_experiment.store(v, std::memory_order_relaxed);

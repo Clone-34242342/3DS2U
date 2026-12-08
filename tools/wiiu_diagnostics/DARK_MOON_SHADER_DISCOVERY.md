@@ -712,3 +712,12 @@ cache” wording is hard-coded and does not identify the device. The recovery
 report establishes physical cache I/O, but does not identify which volume or
 which file operation stalled. The warm control and the console copy were
 left intact for a later reversible cold run.
+
+The follow-up lap at the steady 28 FPS lab checkpoint
+(`egadd-28-readback-aba.log`) measured about 28.4, 28.1, and 28.3 presents/s
+for deferred/eager/deferred readback, using complete windows after each
+command acknowledgment. No input, render mode, or layout changes were
+issued. Deferral produced no material improvement in either tested scene.
+Future builds keep eager synchronization by default and retain the live
+switch for expressly controlled experiments. The installed test build
+was restored to its original deferred setting at the end of the replay.
