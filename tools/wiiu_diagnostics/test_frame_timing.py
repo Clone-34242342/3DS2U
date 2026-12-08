@@ -64,3 +64,12 @@ queue_trace = """
 event, = trace_overlaps(queue_trace)[0]['overlaps']
 assert (event['queue_us'], event['list_work_us'], event['overlap_us']) == (22000, 7000, 26000)
 print('PASS: GX list queue time, work time and presentation overlap')
+assert 'command_processing_us' not in event and 'list_finish_us' not in event
+split_trace = queue_trace.replace('bytes=4096', 'bytes=4096 commands-done=45000')
+event, = trace_overlaps(split_trace)[0]['overlaps']
+assert (event['command_processing_us'], event['list_finish_us']) == (6000, 1000)
+for invalid_stamp in (38999, 46001):
+    malformed = split_trace.replace('commands-done=45000', f'commands-done={invalid_stamp}')
+    event, = trace_overlaps(malformed)[0]['overlaps']
+    assert 'command_processing_us' not in event and 'list_finish_us' not in event
+print('PASS: split GX list stages, legacy compatibility, and invalid boundary rejection')
