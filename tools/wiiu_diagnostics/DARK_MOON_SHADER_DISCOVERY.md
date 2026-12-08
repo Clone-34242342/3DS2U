@@ -670,3 +670,15 @@ traced late presents, processing occupied 47.5–48.1 ms out of 53.6–55.0 ms,
 while finishing took 41–45 microseconds across the overlapping lists.
 These are CPU-clock spans that can include waits inside command processing.
 They do not establish how much time the Wii U GPU spent executing draws.
+
+The later E. Gadd room scale check (`egadd-target-scales.log`) verifies the
+switch changed real surface dimensions. At frame 19431, the main
+`18000000` 256×416 guest color target was backed by 369×1476 in MEM1.
+At forced lower level (frame 19858) it was 246×984, about 44% of the full
+pixel area. Returning to automatic restored 369×1476 (frame 20286).
+Presentation moved from approximately 24.6 to 27.5 FPS and back to
+approximately 24.8 FPS. The bottom target and the 256×256 off-screen
+target stayed the same size. This narrows the slowdown to work remaining
+after the expected scale change. The earlier 41.5 FPS capture was not
+reproduced. A newer GPU stamp aggregate contained an impossible clear
+duration and cannot support a GPU cost attribution.
