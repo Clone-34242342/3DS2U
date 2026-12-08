@@ -29,6 +29,10 @@ std::vector<std::unique_ptr<Surface>> surfaces;
 Surface *cur_color=nullptr,*cur_depth=nullptr,*depth_owner=nullptr;
 size_t next_surface_retirement;
 bool transfer_source(const Surface&){return false;}
+namespace wiiu {
+bool overlay_open = false;
+bool menu_open() { return overlay_open; }
+}
 u64 use_counter=1900; bool state_sent_valid=true,state_lost=false;
 void (*GfxHeapFreeMEM1)(void*)=nullptr;
 unsigned writes=0; unsigned char archive[4]={'d','a','r','c'};
@@ -42,6 +46,9 @@ int main(){
  dirty->guest_newer=true;forget_unused();assert(surfaces.size()==1); // Partial CPU writes do not make the whole GPU image disposable.
  dirty->gpu_newer=false;forget_unused();assert(surfaces.empty());assert(!state_sent_valid && state_lost);
  add(true,true);forget_unused();assert(surfaces.empty());
+ auto *menu_picture=add(false);
+ wiiu::overlay_open=true;forget_unused();assert(surfaces.size()==1 && surfaces[0].get()==menu_picture);
+ wiiu::overlay_open=false;forget_unused();assert(surfaces.empty());
  auto *s=add(false);s->last_use=101;forget_unused();assert(surfaces.size()==1);s->last_use=100;forget_unused();assert(surfaces.empty());
  s=add(false);cur_color=s;forget_unused();assert(surfaces.size()==1);cur_color=nullptr;cur_depth=s;forget_unused();assert(surfaces.size()==1);cur_depth=nullptr;
  s->in_list=true;forget_unused();assert(surfaces.size()==1);s->in_list=false;s->shared_depth=true;depth_owner=s;forget_unused();assert(surfaces.size()==1);depth_owner=nullptr;forget_unused();assert(surfaces.empty());

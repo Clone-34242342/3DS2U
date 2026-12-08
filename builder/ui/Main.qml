@@ -1806,7 +1806,7 @@ ApplicationWindow {
                             visible: app.gameMenu
                             enabled: !win.busy
                             title: tr("Shortcut")
-                            sub: app.menuShortcut ? tr("Press both buttons together. Applies to new builds.") : tr("Default: click the left stick or press ZL + ZR.")
+                            sub: app.menuShortcut ? tr("Press both buttons together. Applies to new builds.") : tr("Default: click the left stick.")
                         }
                         OverlayShortcut { visible: app.gameMenu; enabled: !win.busy; builder: app }
                         SRow {

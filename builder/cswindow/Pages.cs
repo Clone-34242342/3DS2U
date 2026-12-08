@@ -1106,7 +1106,7 @@ namespace BuilderWindow
                 if (on)
                 {
                     var sc = app.S("menuShortcut");
-                    Ui.Row(c, tr("Shortcut"), sc.Length > 0 ? tr("Press both buttons together. Applies to new builds.") : tr("Default: click the left stick or press ZL + ZR."), null, true);
+                    Ui.Row(c, tr("Shortcut"), sc.Length > 0 ? tr("Press both buttons together. Applies to new builds.") : tr("Default: click the left stick."), null, true);
                     var buttons = app.L("menuButtons").Select(Conv.Str).ToList();
                     var parts = sc.Split('+');
                     string first = sc.Length > 0 ? parts[0] : "", second = parts.Length > 1 ? parts[1] : "";

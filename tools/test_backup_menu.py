@@ -90,7 +90,8 @@ int main(int argc, char **argv) {
     constexpr u32 ab = VPAD_BUTTON_A | VPAD_BUTTON_B;
     constexpr u32 triggers = VPAD_BUTTON_ZL | VPAD_BUTTON_ZR;
     CHECK(overlay_pressed(VPAD_BUTTON_STICK_L, VPAD_BUTTON_STICK_L));
-    CHECK(overlay_pressed(VPAD_BUTTON_ZR, triggers));
+    CHECK(!overlay_pressed(VPAD_BUTTON_ZR, triggers));
+    CHECK(!overlay_pressed(triggers, triggers));
     CHECK(!overlay_pressed(VPAD_BUTTON_ZR, VPAD_BUTTON_ZR));
     CHECK(!overlay_pressed(0, triggers));
     for (auto invalid : {"", "A", "A+A", "A+B+C", "A+X", "A+"})
