@@ -620,3 +620,14 @@ render scale and layout, then 10 seconds after restoring the cap. Compare
 present intervals and timing before presentation. Use the runtime's
 `set capfps` command so the render profile remains fixed. Obtain game-thread
 wait and GX-list timings if the uncapped sample still sits near 27 FPS.
+
+The live comparison is in `dec08-darkmoon-regression/cap-aba.log`. Both
+runtime cap commands were acknowledged. Excluding windows crossing a switch,
+the pre-switch baseline was approximately 26.8–27.1 FPS, the disabled-cap
+windows were 26.9–27.0 FPS, and the restored-cap windows were approximately
+26.9–27.1 FPS. No input, scale, or layout changes were issued during the
+comparison. The runtime limiter therefore cannot account for this plateau.
+The original 30 FPS cap was restored. The earlier diagnostic trace contains
+alternating small GX lists and a long guest event wait. Correlate those
+completions and guest wakeups with presents before attributing the delay to
+GPU execution, submission synchronization, or guest scheduling.
