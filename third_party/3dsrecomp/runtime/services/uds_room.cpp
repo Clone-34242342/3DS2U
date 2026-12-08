@@ -27,14 +27,18 @@ namespace kernel {
 namespace {
 std::shared_ptr<UdsContext> live_room;
 std::atomic<bool> room_shutting_down{false};
+#ifndef RECOMP_RESUMABLE
 bool events_timer_pending;
+#endif
 std::mutex room_config_mutex;
 std::atomic<azl::ChatSink *> room_chat{nullptr};
 
 // Kernel timer callbacks run with kmutex held. Networking only touches the
 // engine and the bridge's own mutex, so kernel callbacks never wait on sockets.
 void publish_room_events() {
+#ifndef RECOMP_RESUMABLE
     events_timer_pending = false;
+#endif
     if (!live_room || room_shutting_down.load(std::memory_order_acquire)) return;
     const bool enabled = wiiu::network::wireless_enabled();
     w8(mem::SHARED_PAGE + 0x67, enabled ? 1 : 0);
@@ -46,10 +50,16 @@ void publish_room_events() {
         const auto mac = live_room->room.mac();
         std::copy(mac.begin(), mac.end(), gptr(mem::SHARED_PAGE + 0x60));
     }
+#ifndef RECOMP_RESUMABLE
     events_timer_pending = true;
-    add_timeout(now_ns() + 10000000, publish_room_events);
+#endif
+    add_timeout(now_ns() + 10000000, publish_room_events STATE_TIMEOUT(TimeoutKind::RoomEvents));
 }
 }
+
+#ifdef RECOMP_RESUMABLE
+void persistent_room_events() { publish_room_events(); }
+#endif
 
 namespace {
 class RoomDlpService final : public Service {
@@ -263,7 +273,12 @@ std::string configure_room_uds(const wiiu::network::Config &settings, const std:
         Lock lock(kmutex);
         w8(mem::SHARED_PAGE+0x67, settings.enabled ? 1 : 0);
         w8(mem::SHARED_PAGE+0x66,0);
-        if(settings.enabled && !events_timer_pending) publish_room_events();
+#ifdef RECOMP_RESUMABLE
+        const bool pending = has_timeout(TimeoutKind::RoomEvents);
+#else
+        const bool pending = events_timer_pending;
+#endif
+        if (settings.enabled && !pending) publish_room_events();
     }
     if(!settings.enabled) return "Wireless communication is off.";
     if(config.host.empty()) return "Wireless is on. Enter a server or browse public rooms.";

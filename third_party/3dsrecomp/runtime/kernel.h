@@ -126,6 +126,12 @@ struct Thread : WaitObject {
 #ifdef __WIIU__
     u64 diag_ready_at = 0;
     u32 diag_waker = 0, diag_waker_lr = 0;
+#ifdef RECOMP_RESUMABLE
+    u64 diag_wait_started = 0, diag_wait_ticks = 0;
+    u32 diag_wait_caller = 0;
+    int diag_wait_svc = 0;
+    char diag_wait_object[48] = {};
+#endif
 #endif
     // waiting
     std::vector<std::shared_ptr<WaitObject>> wait_objs;
@@ -203,7 +209,7 @@ u64 real_ns();
 void set_clock_speed(u32 percent);
 u64 system_tick();
 #ifdef RECOMP_RESUMABLE
-enum class TimeoutKind : u32 { Unknown, Sleep, WaitSync, WaitArb, Timer, Service, GspIrq };
+enum class TimeoutKind : u32 { Unknown, Sleep, WaitSync, WaitArb, Timer, Service, GspIrq, RoomEvents };
 struct TimeoutState {
     TimeoutKind kind = TimeoutKind::Unknown;
     ObjPtr object;
@@ -212,6 +218,7 @@ struct TimeoutState {
     u32 argument = 0;
 };
 void add_timeout(u64 deadline_ns, std::function<void()> fn, TimeoutState state = {});
+bool has_timeout(TimeoutKind kind);  // kernel lock held
 #define STATE_TIMEOUT(...) , kernel::TimeoutState{__VA_ARGS__}
 #else
 void add_timeout(u64 deadline_ns, std::function<void()> fn);

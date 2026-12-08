@@ -296,6 +296,14 @@ void add_timeout(u64 deadline, std::function<void()> fn
     tq_wake();
 }
 
+#ifdef RECOMP_RESUMABLE
+bool has_timeout(TimeoutKind kind) {
+    return std::any_of(tq.q.begin(), tq.q.end(), [kind](const auto &entry) {
+        return entry.second.state.kind == kind;
+    });
+}
+#endif
+
 void timers_poke() { tq_wake(); }
 
 static void timeout_thread() {
@@ -428,6 +436,45 @@ void reschedule(Lock &lk) {
     switch_from(cur, lk);
 }
 
+#ifdef __WIIU__
+static void record_guest_wait(Thread *cur, u64 began, OSTime trace_began, u32 caller, int svc, const char *object) {
+    struct Sample { u32 thread = 0, caller = 0, count = 0, waker = 0, waker_lr = 0; int svc = 0; u64 ns = 0, max_ns = 0, ready_ns = 0; char object[48] = {}; };
+    static Sample samples[128];
+    static u32 dropped;
+    static u64 report_at = began;
+    const u64 now = real_ns(), elapsed = now - began;
+    if (elapsed >= 20000000)
+        LOG("[frame-trace] wait start=%llu end=%llu thread=%u lr=%08x svc=%02x waker=%u object=%s\n",
+            (unsigned long long)OSTicksToMicroseconds(trace_began),
+            (unsigned long long)OSTicksToMicroseconds(OSGetSystemTime()),
+            cur->id, caller, svc, cur->diag_waker, object);
+    bool recorded = false;
+    for (auto &s : samples) {
+        if (s.count && (s.thread != cur->id || s.caller != caller || s.svc != svc || strcmp(s.object, object) || s.waker != cur->diag_waker || s.waker_lr != cur->diag_waker_lr)) continue;
+        s.thread = cur->id; s.caller = caller; s.svc = svc;
+        s.waker = cur->diag_waker; s.waker_lr = cur->diag_waker_lr;
+        if (cur->diag_ready_at >= began && cur->diag_ready_at <= now) s.ready_ns += now - cur->diag_ready_at;
+        snprintf(s.object, sizeof s.object, "%s", object);
+        ++s.count; s.ns += elapsed; s.max_ns = std::max(s.max_ns, elapsed);
+        recorded = true;
+        break;
+    }
+    if (!recorded) ++dropped;
+    if (now - report_at >= 2000000000ULL) {
+        for (auto &s : samples) if (s.count) {
+            LOG("[guest-wait] thread %u lr %08x svc %02x object %s: %u waits total %llu us max %llu us ready-delay %llu us waker %u lr %08x in %llu ms\n",
+                s.thread, s.caller, s.svc, s.object, s.count, (unsigned long long)(s.ns / 1000),
+                (unsigned long long)(s.max_ns / 1000), (unsigned long long)(s.ready_ns / 1000),
+                s.waker, s.waker_lr, (unsigned long long)((now - report_at) / 1000000));
+            s = Sample{};
+        }
+        if (dropped) LOG("[guest-wait] sample table full: %u waits omitted\n", dropped);
+        dropped = 0;
+        report_at = now;
+    }
+}
+#endif
+
 void block_current(Lock &lk) {
     Thread *cur = current_thread();
 #ifdef __WIIU__
@@ -442,45 +489,21 @@ void block_current(Lock &lk) {
         snprintf(object, sizeof object, "arb@%08x", cur->arb_addr);
     if (timed && !cur->wait_objs.empty())
         snprintf(object, sizeof object, "%s", cur->wait_objs.front()->name.c_str());
+#ifdef RECOMP_RESUMABLE
+    // The service returns immediately. Wait duration ends when the runner
+    // actually selects this guest again, rather than on the SVC's host stack.
+    cur->diag_wait_started = began;
+    if (timed) {
+        cur->diag_wait_ticks = trace_began;
+        cur->diag_wait_caller = caller;
+        cur->diag_wait_svc = svc;
+        snprintf(cur->diag_wait_object, sizeof cur->diag_wait_object, "%s", object);
+    }
+#endif
 #endif
     switch_from(cur, lk);
-#ifdef __WIIU__
-    if (timed) {
-        struct Sample { u32 thread = 0, caller = 0, count = 0, waker = 0, waker_lr = 0; int svc = 0; u64 ns = 0, max_ns = 0, ready_ns = 0; char object[48] = {}; };
-        static Sample samples[128];
-        static u32 dropped;
-        static u64 report_at = began;
-        const u64 now = real_ns(), elapsed = now - began;
-        if (elapsed >= 20000000)
-            LOG("[frame-trace] wait start=%llu end=%llu thread=%u lr=%08x svc=%02x waker=%u object=%s\n",
-                (unsigned long long)OSTicksToMicroseconds(trace_began),
-                (unsigned long long)OSTicksToMicroseconds(OSGetSystemTime()),
-                cur->id, caller, svc, cur->diag_waker, object);
-        bool recorded = false;
-        for (auto &s : samples) {
-            if (s.count && (s.thread != cur->id || s.caller != caller || s.svc != svc || strcmp(s.object, object) || s.waker != cur->diag_waker || s.waker_lr != cur->diag_waker_lr)) continue;
-            s.thread = cur->id; s.caller = caller; s.svc = svc;
-            s.waker = cur->diag_waker; s.waker_lr = cur->diag_waker_lr;
-            if (cur->diag_ready_at >= began && cur->diag_ready_at <= now) s.ready_ns += now - cur->diag_ready_at;
-            snprintf(s.object, sizeof s.object, "%s", object);
-            ++s.count; s.ns += elapsed; s.max_ns = std::max(s.max_ns, elapsed);
-            recorded = true;
-            break;
-        }
-        if (!recorded) ++dropped;
-        if (now - report_at >= 2000000000ULL) {
-            for (auto &s : samples) if (s.count) {
-                LOG("[guest-wait] thread %u lr %08x svc %02x object %s: %u waits total %llu us max %llu us ready-delay %llu us waker %u lr %08x in %llu ms\n",
-                    s.thread, s.caller, s.svc, s.object, s.count, (unsigned long long)(s.ns / 1000),
-                    (unsigned long long)(s.max_ns / 1000), (unsigned long long)(s.ready_ns / 1000),
-                    s.waker, s.waker_lr, (unsigned long long)((now - report_at) / 1000000));
-                s = Sample{};
-            }
-            if (dropped) LOG("[guest-wait] sample table full: %u waits omitted\n", dropped);
-            dropped = 0;
-            report_at = now;
-        }
-    }
+#if defined(__WIIU__) && !defined(RECOMP_RESUMABLE)
+    if (timed) record_guest_wait(cur, began, trace_began, caller, svc, object);
 #endif
 }
 
@@ -616,6 +639,9 @@ void Timer::fire() {
 
 #ifdef RECOMP_RESUMABLE
 void persistent_gsp_irq(u32);
+#ifdef __WIIU__
+void persistent_room_events();
+#endif
 static std::function<void()> restore_timeout(const TimeoutState &s) {
     if (s.kind == TimeoutKind::Sleep || s.kind == TimeoutKind::WaitSync || s.kind == TimeoutKind::WaitArb) {
         auto t = std::dynamic_pointer_cast<Thread>(s.object);
@@ -642,6 +668,10 @@ static std::function<void()> restore_timeout(const TimeoutState &s) {
         return [s] { s.service->persistent_timeout(s.generation, s.argument); };
     if (s.kind == TimeoutKind::GspIrq && s.argument <= 6)
         return [s] { persistent_gsp_irq(s.argument); };
+#ifdef __WIIU__
+    if (s.kind == TimeoutKind::RoomEvents)
+        return persistent_room_events;
+#endif
     return {};
 }
 #endif
@@ -837,6 +867,14 @@ static void resumable_runner() {
             rt_preempt_flag = 0;
             schedule_async();
             t = running;
+#ifdef __WIIU__
+            if (t && t->diag_wait_started) {
+                if (wiiu::av_timing_enabled())
+                    record_guest_wait(t, t->diag_wait_started, t->diag_wait_ticks,
+                                      t->diag_wait_caller, t->diag_wait_svc, t->diag_wait_object);
+                t->diag_wait_started = 0;
+            }
+#endif
         }
         if (!t) {
             checkpoint_lock.unlock(); // video/audio/input must be able to make a waiting guest ready
