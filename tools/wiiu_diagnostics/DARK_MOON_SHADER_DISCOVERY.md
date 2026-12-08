@@ -833,3 +833,19 @@ These rates exclude windows that straddled each switch. Maximum gaps
 stayed around 49 ms. The gain is within the observed spread and does not
 justify bypassing Aroma's disposable scanout buffers. Direct scanout was
 restored to off. No visual-equivalence claim is made for the experiment.
+
+### Front Yard GPU rain on retail Wii U
+
+The captured geometry variant `0344a1efdf0c8445` compiled for GX2 with 19
+ordinary vertex registers. The combined pack passed register validation and
+kept the existing lighting, pixel and fallback programs. Builder can compile
+this variant from the user's GSX capture. The captured game shader and the
+generated binaries stay with the local build.
+
+A fixed Front Yard view ran at roughly 15 FPS with the compiled CPU rain path,
+25 FPS with the GPU variant selected, and 15 FPS after switching back. Rain
+remained visible and a RAM checkpoint restored Luigi's position and facing
+with the GPU variant active. The runtime selects the GPU program when the
+pack contains it and retains the CPU path for missing variants. For the
+measured comparison, `set darkrain 0` forces the CPU path for this key and
+`set darkrain 1` restores the default selection.

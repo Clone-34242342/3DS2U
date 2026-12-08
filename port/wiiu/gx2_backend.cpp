@@ -296,10 +296,17 @@ inline void lap(int k) {
     prof_t = n;
 }
 // waits for the GPU to finish everything so far, which is what really costs when it happens during a frame
-inline void draw_done() {
+inline void trace_sync_wait(const char *site, OSTime began) {
+    if (!began) return;
+    const OSTime elapsed = OSGetSystemTime() - began;
+    if (elapsed >= OSMillisecondsToTicks(4))
+        LOG("[gx2-sync] %s waited %llu us\n", site, (unsigned long long)OSTicksToMicroseconds(elapsed));
+}
+inline void draw_done(const char *site = __builtin_FUNCTION()) {
     const OSTime t = prof_now();
     GX2DrawDone();
     prof_add(P_SYNC, t);
+    trace_sync_wait(site, t);
     st_syncs++;
 }
 
@@ -2077,6 +2084,7 @@ bool replace_image(Tex &e) {
         const OSTime t = prof_now();
         GX2WaitTimeStamp(e.spare_used_until);
         prof_add(P_SYNC, t);
+        trace_sync_wait("replace_image spare", t);
         st_syncs++;
     }
     std::swap(f.image, e.spare);
@@ -3214,8 +3222,14 @@ static u64 gsx_key(const Gx2Draw &d) {
     return gsx_variant_key(d.prog, d.entry, g.vs.b, d.gs, d.gs_entry, g.gs.b, g.gs.i, d.vs_outmask, d.gs_in, d.gs_perm, d.slot_src, d.topology == 3);
 }
 
+static std::atomic<bool> darkmoon_gpu_rain_enabled{true};
+
 bool gx2_gsx_ready(const Gx2Draw &d, u64 &key) {
     key = gsx_key(d);
+    // Keep the compiled CPU path available for comparisons and recovery.
+    if (key == 0x0344a1efdf0c8445ULL && wiiu_render::darkmoon(g_game.program_id) &&
+        !darkmoon_gpu_rain_enabled.load(std::memory_order_relaxed))
+        return false;
     if (const auto it = vs_table.find(key); it != vs_table.end()) return it->second.index != MISSED;
     vs_table[key].index = MISSED;  // in the miss list once, for the next build (tools/shadergen_main.cpp reads it): little-endian
     std::vector<u32> rec = {le32(d.entry), le32(g.vs.code_size), le32(g.vs.swizzle_size), le32(d.gs_entry), le32(g.gs.code_size), le32(g.gs.swizzle_size),
@@ -4688,6 +4702,8 @@ static Surface *display_transfer_source(u32 addr, u32 w, u32 h, bool own_size, b
 // read: Pokémon Ultra Sun halves a small picture of its scene into one every frame, and through guest memory that is a read back, which
 // waits for the GPU, and an upload. The texture's bytes aren't in guest memory then: a lookup there of another size or format than the
 // transfer's reads what was there before, and what the game puts there later counts as newer (Surface::copy).
+static std::atomic<bool> darkmoon_gpu_transfer_enabled{true};
+
 static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags, Surface **copied = nullptr) {
     gx2_flush_cpu_batch();
     gt_mark(GT_TRANSFER, out_paddr);
@@ -4706,13 +4722,19 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     // observed title/format until stencil-preserving transfers are supported.
     const bool depth_copy = ps_depth_copy && g_game.program_id == 0x00040000001a4800ULL
         && (flags & 0x7722) == 0x20;
-    Surface *src = display_transfer_source(in_paddr, in_w, in_h, own_size, depth_copy);
+    // Dark Moon's lab copies this color target to a linear RGB8 buffer
+    // before its LCD slice copies. The generic path excludes 1x transfers.
+    const bool darkmoon_copy = darkmoon_gpu_transfer_enabled.load(std::memory_order_relaxed) &&
+        has_darkmoon_profile() && in_paddr == 0x18000000 && out_paddr == 0x18300000 &&
+        in_dims == 0x01a00100 && out_dims == in_dims &&
+        (flags == 0x01010000 || flags == 0x01011000);
+    Surface *src = display_transfer_source(in_paddr, in_w, in_h, own_size || darkmoon_copy, depth_copy);
     if (!src) return false;
     // A small destination still accepts a downsample of an enlarged source.
     // Requiring the source to be 1:1 rejected every such effect pass and
     // forced a GPU readback followed by a CPU conversion and texture upload.
     const bool own_size_copy = own_size && !src->gpu_chain;
-    if (sy <= 1 && !src->gpu_chain && !own_size_copy) return false;
+    if (sy <= 1 && !src->gpu_chain && !own_size_copy && !darkmoon_copy) return false;
     // Neither bit 1 (linear in) nor bit 5 (left tiled): the picture lands in memory row by row, for whatever reads its bytes. Paper Mario's goes on to another
     // transfer here on the GPU; Luigi's Mansion 2's top screen halves go to texture copies into its LCD buffer, which read them back, and tiled they came out black.
     const bool linear_out = !(flags & 0x22);
@@ -7482,6 +7504,8 @@ bool gfx_set(const char *name, u32 v) {
         vc_pressed = v;
         vc_press_frames = 6;
     } else if (!strcmp(name, "halfss")) half_ss = v;  // a target its transfer scales down is drawn at the smaller size (note_downscaled); from the next one made
+    else if (!strcmp(name, "darkrain") && v <= 1) darkmoon_gpu_rain_enabled.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "darktransfer") && v <= 1) darkmoon_gpu_transfer_enabled.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "darkreadback") && v <= 1) darkmoon_defer_readback.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "capbypass") && v <= 1) {
         bypass_frame_cap.store(v != 0, std::memory_order_relaxed);
