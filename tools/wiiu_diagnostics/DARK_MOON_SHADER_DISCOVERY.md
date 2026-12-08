@@ -730,3 +730,16 @@ entries outside the scan or give them hidden names, confirm the candidate is
 the only visible pending package, then publish `ready.txt` and launch the
 installer as part of the same staging operation. Verify the installed RPX
 hash because the title ID and update version are identical for these probes.
+
+On combined GPU Cache Trace v1 (installed RPX SHA-256
+`52fc3c0ae8064d636cbcb55110d58ae52edc77196c33ef17e081b9e1ccf12d8c`),
+the first ten-second GPU capture accepted 293 flips and rejected two, with no
+clipping. Main target `18000000` accounted for 14.97 ms per flip, and
+transfers to `18068000` and `1808d800` together accounted for 7.01 ms.
+The reported busy/span averages (33.6/33.3 ms) remain approximate. A separate
+material-timing run at the “Where to, Luigi?” prompt
+(`combined-shader-timings.log`) clipped 270 of 271 flips. Key
+`62ccd601db210701` appeared repeatedly among the measured passes, but the
+clipped report is insufficient to rank all shaders. Profile that key in
+isolation and start with the two transfer destinations for optimization.
+GPU and detailed diagnostic switches were restored to off.
