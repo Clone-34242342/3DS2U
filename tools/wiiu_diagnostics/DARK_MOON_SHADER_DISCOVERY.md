@@ -631,3 +631,16 @@ The original 30 FPS cap was restored. The earlier diagnostic trace contains
 alternating small GX lists and a long guest event wait. Correlate those
 completions and guest wakeups with presents before attributing the delay to
 GPU execution, submission synchronization, or guest scheduling.
+
+Correlating unique intervals in the original runtime log on the shared Wii U
+monotonic clock, the 50.274 ms gap at frame 11231 contains three GSP command
+lists totaling 44.991 ms from submission to completion. The 52.368 ms gap at
+frame 11646 contains three totaling 47.035 ms. The first gap falls inside
+thread 6's event wait, and the second occurs after the last captured wait
+ended. During each full 1.7–1.8 second thread 6 wait, 93–98 lists overlap its
+interval. That thread's wait is therefore a poor explanation for stalled
+presentation. The lists finish just 0.700 ms and 0.698 ms before their
+respective presentations end. The GSP span includes backend submission,
+command-list processing and `gx2_finish_list()`, including any surface
+writeback. Instrument those boundaries before treating this as measured
+GPU execution time or changing readback synchronization.
