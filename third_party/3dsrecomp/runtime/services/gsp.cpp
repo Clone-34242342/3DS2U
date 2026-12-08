@@ -333,6 +333,7 @@ void gsp_process_gx() {
             const u64 t0 = kMeasure ? real_ns() : 0;
             gpu::process_command_list(va2pa(c[1]), c[2]);
 #ifdef __WIIU__
+            const OSTime commands_done = picked ? OSGetSystemTime() : 0;
             gpu::gx2_finish_list();
             if (picked) {
                 const OSTime finished = OSGetSystemTime();
@@ -341,10 +342,11 @@ void gsp_process_gx() {
                     max_list_work = std::max(max_list_work, finished - picked);
                 }
                 if (submitted && finished - submitted >= OSMillisecondsToTicks(8)) {
-                    LOG("[frame-trace] gx-list start=%llu end=%llu pickup=%llu bytes=%u\n",
+                    LOG("[frame-trace] gx-list start=%llu end=%llu pickup=%llu bytes=%u commands-done=%llu\n",
                         (unsigned long long)OSTicksToMicroseconds(submitted),
                         (unsigned long long)OSTicksToMicroseconds(finished),
-                        (unsigned long long)OSTicksToMicroseconds(picked), c[2]);
+                        (unsigned long long)OSTicksToMicroseconds(picked), c[2],
+                        (unsigned long long)OSTicksToMicroseconds(commands_done));
                 }
             }
 #endif

@@ -124,6 +124,10 @@ def trace_overlaps(text, start_frame=0, end_frame=None):
                 event['pickup_us'] = int(pickup[1])
                 event['queue_us'] = event['pickup_us'] - begin
                 event['list_work_us'] = end - event['pickup_us']
+                commands_done = re.search(r'\bcommands-done=(\d+)', detail)
+                if commands_done and event['pickup_us'] <= int(commands_done[1]) <= end:
+                    event['command_processing_us'] = int(commands_done[1]) - event['pickup_us']
+                    event['list_finish_us'] = end - int(commands_done[1])
         if kind == 'present-gap':
             frame_match = re.match(r'\s*(\d+) ', line)
             if frame_match:

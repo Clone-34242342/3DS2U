@@ -644,3 +644,29 @@ respective presentations end. The GSP span includes backend submission,
 command-list processing and `gx2_finish_list()`, including any surface
 writeback. Instrument those boundaries before treating this as measured
 GPU execution time or changing readback synchronization.
+
+### Opening cutscene recovery and retry
+
+On retail hardware the 03:07 runtime's safety report
+`0004000000055f00_0000000bad51c8f2.bin` records kind 2 at frame 42580
+(physical shader-cache I/O stalled). There was no native fatal exception.
+The last visible compilation, pixel shader `44b7e587678438f8`, completed in
+16 ms before presentation stopped. AI Installer then reported success
+(`00000000`) installing the v1 readback candidate to the USB base
+`000500001D055F00`. The new run reported the same key from cache, and the
+user confirmed that the cutscene completed. The log subsequently recorded a
+3,895-byte save write. This is a warm-cache pass. A cold-cache replay with
+the same runtime is still needed to determine whether the original I/O stall
+can recur and whether the readback experiment affected the result.
+
+The live `readback-aba-live.log` experiment during the later slow scene
+acknowledged deferred/eager/deferred readback changes. The full windows in
+all three intervals stayed near 21–23 presents/s. No layout or render-mode
+changes were issued. The earlier 27 FPS checkpoint was a different scene.
+With deferral enabled, the follow-up command-list trace measured 506 unique
+lists above the 8 ms logging threshold. Median queue, processing, and finish
+times were respectively 0.322 ms, 22.694 ms, and 0.022 ms. In the last 12
+traced late presents, processing occupied 47.5–48.1 ms out of 53.6–55.0 ms,
+while finishing took 41–45 microseconds across the overlapping lists.
+These are CPU-clock spans that can include waits inside command processing.
+They do not establish how much time the Wii U GPU spent executing draws.
