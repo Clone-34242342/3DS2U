@@ -1148,6 +1148,16 @@ static std::atomic<bool> converter_manual_pending{false};
 
 static std::atomic<u32> converter_launch_request{0};
 static u64 converter_next_wup;
+static std::mutex debugger_launch_mutex;
+static u64 debugger_launch_title;
+
+bool wiiu::queue_debugger_launch(u64 title) {
+    std::lock_guard<std::mutex> lock(debugger_launch_mutex);
+    if (!title || debugger_launch_title) return false;
+    debugger_launch_title = title;
+    return true;
+}
+
 static std::string converter_module_source = "fs:/vol/save/common/converter-module.rpl";
 static std::string converter_content = CONTENT_DIR;
 static constexpr char converter_boot_selection[] = "fs:/vol/save/common/converter-next-title";
@@ -1372,6 +1382,15 @@ void frontend_run() {
     while (WHBProcIsRunning() && !route_quit) {
         wiiu::dispatch_converter_pair();
 #ifdef RECOMP_MODULES
+        {
+            std::lock_guard<std::mutex> lock(debugger_launch_mutex);
+            if (debugger_launch_title) converter_next_wup = debugger_launch_title;
+        }
+        if (converter_next_wup) {
+            LOG("[net] draining graphics before debugger launch %016llx\n",
+                static_cast<unsigned long long>(converter_next_wup));
+            break;
+        }
         if (const u32 title = converter_launch_request.exchange(0)) {
             dispatch_converter_launch(title);
             if (converter_next_wup) break;

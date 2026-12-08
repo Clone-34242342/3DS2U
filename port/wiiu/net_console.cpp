@@ -357,8 +357,13 @@ bool run_command(int c, char *line) {
         LOG("[net] relaunch\n");
         SYSRelaunchTitle(0, nullptr);
     } else if (sscanf(line, "launch %llx", &title) == 1) {  // another installed title, this one quitting cleanly first
+#ifdef RECOMP_MODULES
+        const bool queued = wiiu::queue_debugger_launch(title);
+        LOG("[net] launch %016llx: %s\n", title, queued ? "queued" : "invalid or busy");
+#else
         LOG("[net] launch %016llx\n", title);
         SYSLaunchTitle(title);
+#endif
     } else if (!strncmp(line, "in ", 3)) {  // an input command as in services/hid.cpp, played after the ones before it
         kernel::live_feed(line + 3);
     } else if (!strcmp(word, "test")) {  // "test [flags]": once, on a save of its own

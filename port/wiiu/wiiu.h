@@ -102,6 +102,9 @@ void profile_stop();
 void profile_write();
 void profile_send();  // (net thread) "prof"
 void set_video_worker(bool enabled);
+#ifdef RECOMP_MODULES
+bool queue_debugger_launch(u64 title);
+#endif
 void set_diagnostics_level(u32 level);
 bool video_conversion_worker(void (*work)(void *), void *context);
 // GamePad touch position -> 3DS bottom-screen pixel, if the touch is on it
