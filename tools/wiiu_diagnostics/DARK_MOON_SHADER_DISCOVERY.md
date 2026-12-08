@@ -721,3 +721,12 @@ issued. Deferral produced no material improvement in either tested scene.
 Future builds keep eager synchronization by default and retain the live
 switch for expressly controlled experiments. The installed test build
 was restored to its original deferred setting at the end of the replay.
+
+AI WUP Installer GX2 scans visible package directories even when
+`ready.txt` names a particular package. On December 8 it installed both
+same-version Dark Moon diagnostics and the older GPU Window Test ended up
+active. Before launching the installer for a single update, move superseded
+entries outside the scan or give them hidden names, confirm the candidate is
+the only visible pending package, then publish `ready.txt` and launch the
+installer as part of the same staging operation. Verify the installed RPX
+hash because the title ID and update version are identical for these probes.
