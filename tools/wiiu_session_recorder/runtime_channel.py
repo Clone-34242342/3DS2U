@@ -17,7 +17,7 @@ def checked_command(command, allow_renderer=False):
         if 0 < size <= 4096 and address + size <= 0x100000000:
             return command
     if allow_renderer:
-        if command in {'quit', 'relaunch', 'shader-cache clear'}: return command
+        if command in {'quit', 'relaunch', 'shader-cache clear', 'backup save', 'backup restore'}: return command
         match = re.fullmatch(r'in (A|B|X|Y|L|R|ZL|ZR|START|SELECT|DUP|DDOWN|DLEFT|DRIGHT|CUP|CDOWN|CLEFT|CRIGHT|WAIT)(?:\+(A|B|X|Y|L|R|ZL|ZR|START|SELECT|DUP|DDOWN|DLEFT|DRIGHT|CUP|CDOWN|CLEFT|CRIGHT))* ([0-9]{1,3})', command)
         if match and 1 <= int(command.rsplit(' ', 1)[1]) <= 600: return command
         if re.fullmatch(r'set fbfast [0123]', command): return command

@@ -111,7 +111,6 @@ void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty);
 // the options menu
 void menu_input(u32 pressed, bool toggle);
 void menu_touch(int x, int y);
-void menu_enable_restart();
 bool menu_wants_restart();  // the GamePad's buttons (VPAD_BUTTON_*), from either controller
 bool menu_open();
 void menu_disable();  // a game built with the Builder's "In-game menu: Off" (content/no_menu)

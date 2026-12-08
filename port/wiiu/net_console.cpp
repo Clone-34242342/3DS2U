@@ -26,6 +26,7 @@
 #include "rt.h"
 #include "checkpoint.h"
 #include "shader_compile.h"
+#include "save_backup.h"
 #include "wiiu.h"
 
 namespace kernel {
@@ -349,6 +350,9 @@ bool run_command(int c, char *line) {
     } else if (!strcmp(word, "quit")) {  // to the Wii U Menu, the way HOME's Close goes
         LOG("[net] quit: leaving for the Wii U Menu\n");
         SYSLaunchMenu();
+    } else if (!strcmp(line, "backup save") || !strcmp(line, "backup restore")) {
+        const auto action = !strcmp(line, "backup save") ? wiiu::save_backup::Action::Export : wiiu::save_backup::Action::StageRestore;
+        LOG("[net] %s: %s\n", line, wiiu::save_backup::requests.request(action) ? "queued" : "busy");
     } else if (!strcmp(word, "relaunch")) {
         LOG("[net] relaunch\n");
         SYSRelaunchTitle(0, nullptr);

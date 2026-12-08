@@ -117,15 +117,14 @@ int main() {
 
     for (bool cap : {false, true})
         for (bool states : {false, true})
-            for (bool reload : {false, true}) {
-                const wiiu::overlay::Rows modern(cap, states, true, reload);
-                const wiiu::overlay::Rows classic(cap, states, false, reload);
-                CHECK(classic.count() == 10 + cap + 2 * states, "classic menu rows shifted");
+            for (bool home : {false, true}) {
+                const wiiu::overlay::Rows modern(cap, states, true, home);
+                const wiiu::overlay::Rows classic(cap, states, false, home);
+                CHECK(classic.count() == 10 + cap + 2 * states + home, "classic menu rows shifted");
                 CHECK(classic.smooth == -1 && modern.states == modern.smooth + 1,
                       "the actions do not follow the screen filter");
-                CHECK(modern.restore == modern.backup + 1 && modern.quit == modern.restore + 1 + reload,
-                      "backup, restore and quit rows overlap");
-                CHECK(modern.restart == (reload ? modern.quit - 1 : -1), "restart visibility is wrong");
+                CHECK(modern.quit == modern.network + 1 + home, "the remaining actions overlap");
+                CHECK(modern.home == (home ? modern.quit - 1 : -1), "HOME visibility is wrong");
                 CHECK(modern.network == modern.states + 2 * states, "checkpoint controls overlap another action");
                 for (int row = 0; row < modern.count(); ++row) {
                     const int middle = (int)(modern.top(row) + modern.height() / 2);

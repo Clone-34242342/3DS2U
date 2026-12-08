@@ -23,6 +23,8 @@ def function(source, signature):
 source = (ROOT / 'port' / 'wiiu' / 'gx2_backend.cpp').read_text()
 code = r'''
 #undef NDEBUG
+#define RECOMP_RESUMABLE
+namespace checkpoint { int requested; void request(int kind) { requested = kind; } }
 #include <cassert>
 #include <algorithm>
 #include <atomic>
@@ -53,9 +55,8 @@ struct { unsigned long long program_id; } g_game{};
 bool has_darkmoon_profile() { return false; }
 void apply_darkmoon_profile() {}
 static volatile bool menu_is_open, menu_quit;
-static std::atomic<int> menu_confirm{-1};
 static std::atomic<bool> screen_smooth{true};
-static bool menu_can_restart, menu_restart, menu_can_open_converter_home, menu_converter_home;
+static bool menu_can_open_converter_home, menu_converter_home;
 static volatile int menu_item, menu_speed=100, menu_volume=100;
 static bool menu_allowed=true, settings_due;
 static bool vc_enabled; static volatile bool vc_fresh, vc_options;  // the DS Virtual Console menu (off here)
@@ -84,7 +85,6 @@ int main(int argc, char **argv) {
     int checks = 0, failures = 0;
 #define CHECK(test) do { ++checks; if (!(test)) { ++failures; std::printf("FAIL line %d: %s\n", __LINE__, #test); } } while (0)
     using namespace wiiu;
-    using save_backup::Action;
 
     constexpr menu_shortcut::Button keys[] = {{"A", VPAD_BUTTON_A}, {"B", VPAD_BUTTON_B}};
     constexpr u32 ab = VPAD_BUTTON_A | VPAD_BUTTON_B;
@@ -106,9 +106,8 @@ int main(int argc, char **argv) {
     CHECK(!overlay_pressed(0, ab));
     menu_input(VPAD_BUTTON_B, overlay_pressed(VPAD_BUTTON_B, ab));
     CHECK(menu_is_open);
-    menu_confirm = menu_rows().restore;
     menu_input(VPAD_BUTTON_B, overlay_pressed(VPAD_BUTTON_B, ab));
-    CHECK(menu_confirm == -1 && !menu_is_open);
+    CHECK(!menu_is_open);
     menu_allowed = false;
     menu_input(VPAD_BUTTON_A, overlay_pressed(VPAD_BUTTON_A, ab));
     CHECK(!menu_is_open);
@@ -156,37 +155,24 @@ int main(int argc, char **argv) {
     for (int cap : {0,30}) {
         cap_game=cap; cap_fps=cap; menu_is_open=false; menu_quit=false;
         menu_input(0, true);
-        assert(menu_is_open && menu_confirm == -1);
-        assert(menu_rows().count() == (cap ? 14 : 13));
-        menu_item=menu_rows().restore;
-        menu_input(VPAD_BUTTON_A,0);
-        assert(menu_confirm == menu_rows().restore && !save_backup::requests.view().busy);
-        menu_input(VPAD_BUTTON_B,0);
-        assert(menu_confirm == -1 && menu_is_open);
-        menu_input(VPAD_BUTTON_A,0);
-        menu_input(VPAD_BUTTON_UP,0);
-        assert(menu_confirm == -1);
-        menu_item=menu_rows().restore;
-        menu_input(VPAD_BUTTON_A,0); menu_input(VPAD_BUTTON_A,0);
-        assert(save_backup::requests.take() == Action::StageRestore);
-        assert(menu_confirm == -1 && save_backup::requests.view().busy);
-        menu_input(VPAD_BUTTON_B,0);
-        assert(menu_is_open); // cannot unpause/quit during the snapshot
-        assert(!save_backup::requests.request(Action::Export));
-        save_backup::requests.complete("Restore pending");
-        menu_item=menu_rows().backup;
-        menu_input(VPAD_BUTTON_A,0);
-        assert(save_backup::requests.take() == Action::Export);
-        save_backup::requests.complete("Backup complete");
+        CHECK(menu_is_open);
+        const auto rows = menu_rows();
+        CHECK(rows.count() == (cap ? 14 : 13));
+        CHECK(rows.network == rows.states + 2 && rows.quit == rows.network + 1);
+        menu_item = rows.states; menu_input(VPAD_BUTTON_A, false);
+        CHECK(checkpoint::requested == 4 && !menu_is_open);
+        menu_input(0, true);
+        menu_item = rows.states + 1; menu_input(VPAD_BUTTON_A, false);
+        CHECK(checkpoint::requested == 2 && !menu_is_open);
+        menu_input(0, true);
         if (cap) {
             menu_item=8; menu_input(VPAD_BUTTON_A,0);
-            assert(!cap_fps && !save_backup::requests.view().busy);
+            CHECK(!cap_fps);
         }
         menu_item=menu_rows().quit; menu_input(VPAD_BUTTON_A,0);
         assert(menu_quit);
     }
     menu_quit = false;
-    menu_can_restart = true;
     const auto rows = menu_rows();
     auto tap = [&](int row) { menu_touch(700, (int)(rows.top(row) + rows.height() / 2)); };
     g_settings = Settings{};
@@ -200,14 +186,12 @@ int main(int argc, char **argv) {
 
     CHECK(rows.states == rows.smooth + 1);
 
-    tap(rows.restart);
-    CHECK(menu_item == rows.restart && menu_confirm == -1 && !menu_restart);
-    tap(rows.restart);
-    CHECK(menu_confirm == rows.restart && !menu_restart);
-    menu_input(VPAD_BUTTON_B, false);
-    CHECK(menu_confirm == -1 && menu_is_open && !menu_restart);
-    tap(rows.restart); tap(rows.restart);
-    CHECK(menu_confirm == -1 && menu_restart && !menu_quit);
+    checkpoint::requested = 0;
+    tap(rows.states);
+    CHECK(menu_item == rows.states && checkpoint::requested == 0);
+    tap(rows.states);
+    CHECK(checkpoint::requested == 4 && !menu_is_open);
+    CHECK(!save_backup::requests.view().busy);
 
     std::printf("overlay checks: %d, failures: %d\n", checks, failures);
     return failures ? 1 : 0;
@@ -221,4 +205,4 @@ cpp.write_text(code)
 subprocess.run(build3ds.HOST_CXX + ['-std=c++20', '-O1', '-static', '-I' + str(ROOT / 'port' / 'wiiu'), str(cpp), '-lpthread', '-o', str(exe)], check=True)
 with tempfile.TemporaryDirectory(prefix='3dii-resolution-') as folder:
     subprocess.run([str(exe), folder], check=True, timeout=10)
-print('backup menu: actual input confirmation, cancellation, queue and capped/uncapped rows passed')
+print('Save menu: state requests, touch and capped/uncapped rows passed')

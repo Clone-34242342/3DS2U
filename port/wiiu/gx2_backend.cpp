@@ -5852,7 +5852,7 @@ void gfx_vblank() { vblank_pending = true; }
 // ---- options menu state; the input thread changes it, the GPU thread draws it
 // A game that's held to a frame rate (cap_game) has a line to let it run free, between the volume and quitting: its cutscenes are timed for
 // that rate, the rest of it may look better without (the user, 2026-11-14)
-static bool menu_can_restart, menu_can_open_converter_home;
+static bool menu_can_open_converter_home;
 static bool menu_converter_home;
 void menu_enable_converter_home() { menu_can_open_converter_home = true; }
 bool menu_wants_converter_home() { return menu_converter_home; }
@@ -5868,7 +5868,7 @@ static overlay::Rows menu_rows() {
 #else
         true,
 #endif
-        menu_can_restart, menu_can_open_converter_home,
+        menu_can_open_converter_home,
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
         true);
 #else
@@ -5921,7 +5921,6 @@ void menu_disable() { menu_allowed = false; }
 int game_speed() { return menu_speed; }
 bool menu_wants_quit() { return menu_quit; }
 void menu_quit_now() { menu_quit = true; }
-void menu_enable_restart() { menu_can_restart = true; }
 static bool menu_restart;
 bool menu_wants_restart() { return menu_restart; }
 
@@ -6030,20 +6029,12 @@ static network_menu::View storage_view() {
 }
 #endif
 
-#ifndef RECOMP_CLASSIC_MENU
-static std::atomic<int> menu_confirm{-1};
-#endif
 void menu_input(u32 pressed, bool toggle) {
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     if (storage_open) { storage_buttons(pressed, toggle); return; }
 #endif
 #ifndef RECOMP_CLASSIC_MENU
     if (save_backup::requests.view().busy) return;
-    if (toggle || (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN | VPAD_BUTTON_LEFT | VPAD_BUTTON_RIGHT)))
-        menu_confirm = -1;
-    if (menu_is_open && (pressed & VPAD_BUTTON_B) && menu_confirm.exchange(-1) >= 0) {
-        return;
-    }
 #endif
     if (!menu_is_open) {
         if (menu_allowed && toggle) {
@@ -6124,16 +6115,6 @@ void menu_input(u32 pressed, bool toggle) {
             if (vc_enabled) vc_options = false;
             else menu_is_open = false;
         }
-#ifndef RECOMP_CLASSIC_MENU
-        if (menu_item == rows.backup) save_backup::requests.request(save_backup::Action::Export);
-        if (menu_item == rows.restore || menu_item == rows.restart) {
-            if (menu_confirm == menu_item) {
-                if (menu_item == rows.restore) save_backup::requests.request(save_backup::Action::StageRestore);
-                else menu_restart = true;
-                menu_confirm = -1;
-            } else menu_confirm = menu_item;
-        }
-#endif
         if (menu_item == rows.home) menu_converter_home = true;
         if (menu_item == rows.quit) menu_quit = true;
     }
@@ -6149,10 +6130,9 @@ void menu_touch(int x, int y) {
     const auto rows = menu_rows();
     const int row = rows.hit(x, y);
     if (row < 0) return;
-    // Select the row before activating it so a stray tap cannot quit or restore.
+    // Select the row before activating it so a stray tap cannot quit.
     if (row != menu_item) {
         menu_item = row;
-        menu_confirm = -1;
         audio::menu_click();
     } else {
         const bool adjustable = row > 0 && row < rows.states;
@@ -6278,7 +6258,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
                                                                   "Bottom Screen",   "Big Bottom + Small", "Top Screen (16:9 stretch)"};
     static const char *const k_pad_layouts[screens::kPadLayouts] = {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top Screen (16:9 stretch)"};
     const auto rows = menu_rows();
-    const int count = rows.count(), quit = rows.quit, confirm = menu_confirm;
+    const int count = rows.count(), quit = rows.quit;
     char speed[16], vol[16], res[16], cap[16];
     snprintf(speed, sizeof speed, "%d%%", menu_speed);
     snprintf(vol, sizeof vol, "%d%%", menu_volume);
@@ -6301,9 +6281,6 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     labels[rows.smooth] = "Screen Filter";
     values[rows.smooth] = screen_smooth.load(std::memory_order_relaxed) ? "Smooth" : "Sharp";
     labels[rows.network] = "Network Settings";
-    labels[rows.backup] = "Back Up Save to SD Card";
-    labels[rows.restore] = confirm == rows.restore ? "Confirm Restore Next Start" : "Restore Newest Backup Next Start";
-    if (rows.restart >= 0) labels[rows.restart] = confirm == rows.restart ? "Confirm Restart" : "Restart Game";
     if (rows.home >= 0) labels[rows.home] = "Close Game and Return to 3DS HOME";
     if (rows.storage >= 0) labels[rows.storage] = "Shared Storage";
     labels[quit] = "Return to Wii U Menu";
@@ -6334,12 +6311,10 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const float title_x = std::floor((W - text_w(title, 30)) / 2);
     text(title, title_x + at(2), at(11) + at(2), 30, 0.04f, 0.07f, 0.16f);
     text(title, title_x, at(11), 30, 1, 1, 1);
-    std::string status = save_backup::requests.view().message;
+    std::string status;
 #ifdef RECOMP_RESUMABLE
     if (const char *result = checkpoint::result_message(); status.empty() && result) status = result;
 #endif
-    if (confirm == rows.restore) status = "The newest SD backup will replace this save next start. A confirms. B cancels.";
-    if (confirm >= 0 && confirm == rows.restart) status = "Unsaved progress will be lost. A confirms. B cancels.";
     if (!status.empty()) {
         const bool shorten = text_w(status.c_str(), 11) > W - at(80);
         while (!status.empty() && text_w((status + (shorten ? "..." : "")).c_str(), 11) > W - at(80)) {
@@ -6650,9 +6625,6 @@ struct ConsoleHost : vcmenu::Host {
     void stop_sounds() override { audio::stop_menu_sounds(); }
     void manual() override {
         menu_item = 0;
-#ifndef RECOMP_CLASSIC_MENU
-        menu_confirm = -1;
-#endif
         vc_options = true;
     }
     void log(const char *line) override { LOG("%s\n", line); }

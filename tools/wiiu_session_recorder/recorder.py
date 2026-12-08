@@ -506,12 +506,13 @@ class Controller:
 
     def command(self, action, note=""):
         with self.lock:
-            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'frame-cap-bypass', 'fallback-rendering', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear'):
+            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'frame-cap-bypass', 'fallback-rendering', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear', 'backup-save', 'backup-restore'):
                 if not self.runtime_receiver or not self.runtime_receiver.is_alive() or not self.recorder.runtime_connected:
                     raise RuntimeError("Connect to the running game's debugger first.")
                 commands = {'state-save': 'state save', 'state-load': 'state load', 'state-status': 'state status',
                             'game-pause': 'set pause 1', 'game-resume': 'set pause 0',
-                            'shader-cache-clear': 'shader-cache clear', 'game-menu': 'quit', 'game-relaunch': 'relaunch'}
+                            'shader-cache-clear': 'shader-cache clear', 'game-menu': 'quit', 'game-relaunch': 'relaunch',
+                            'backup-save': 'backup save', 'backup-restore': 'backup restore'}
                 if action == 'game-speed': command = 'set speed ' + note
                 elif action == 'game-input': command = 'in ' + note
                 elif action == 'frame-cap-bypass':
@@ -746,7 +747,7 @@ class _display:
 def gui(controller, hotkey_enabled):
     import queue
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
 
     root = tk.Tk()
     root.title("Wii U Session Recorder")
@@ -867,6 +868,8 @@ def gui(controller, hotkey_enabled):
             result = controller.command(action)
             if action == "mark":
                 message.set(f"Graphics glitch marked ({result['markers']})")
+            elif action in ('game-relaunch', 'backup-save', 'backup-restore'):
+                message.set('Request queued. See the runtime log for the result.')
             elif action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume'):
                 message.set("Debug request queued; completion and state results appear in the runtime log.")
             elif action == "shader-cache-clear":
@@ -900,6 +903,17 @@ def gui(controller, hotkey_enabled):
         ttk.Button(debug_buttons, text=label, command=lambda a=action: act(a)).pack(side="left", padx=(0, 6))
     ttk.Button(panel, text="Clear cached shaders for this build",
                command=lambda: act("shader-cache-clear")).pack(anchor="w", pady=(0, 4))
+    save_tools = ttk.Frame(panel)
+    save_tools.pack(anchor="w", pady=(0, 4))
+    def confirm_save_tool(action, prompt):
+        if messagebox.askyesno("Wii U Session Recorder", prompt):
+            act(action)
+    ttk.Button(save_tools, text="Restart Game",
+               command=lambda: confirm_save_tool("game-relaunch", "Restart now? Unsaved progress will be lost.")).pack(side="left")
+    ttk.Button(save_tools, text="Back Up Save to SD Card",
+               command=lambda: act("backup-save")).pack(side="left", padx=6)
+    ttk.Button(save_tools, text="Restore Newest Backup Next Start",
+               command=lambda: confirm_save_tool("backup-restore", "Replace the current save with the newest SD backup on the next launch?")).pack(side="left")
     speed_choice = tk.StringVar(value="100")
     speed_box = ttk.Combobox(debug_buttons, textvariable=speed_choice, values=("100", "200", "400"), state="readonly", width=5)
     speed_box.pack(side="left")
@@ -1014,7 +1028,7 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_DIR)
     parser.add_argument("--no-hotkeys", action="store_true")
     parser.add_argument("--no-screenshots", action="store_true")
-    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "frame-cap-bypass", "fallback-rendering", "game-input", "game-menu", "game-relaunch", "shader-cache-clear"))
+    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "frame-cap-bypass", "fallback-rendering", "game-input", "game-menu", "game-relaunch", "shader-cache-clear", "backup-save", "backup-restore"))
     parser.add_argument("--note", default="")
     args = parser.parse_args()
     if args.control:

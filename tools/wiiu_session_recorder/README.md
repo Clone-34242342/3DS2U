@@ -53,6 +53,18 @@ The integrated runtime client accepts only status, thread-list and bounded memor
 
 Validation: real TCP integration tests cover both channels in one folder, markers with both offsets, start/stop and session rotation, runtime reconnect, persistent-owner snapshot requests, operation with an unavailable runtime channel, and disconnect after the Aroma receiver has stopped. A live Cemu test also captured native thread addresses/names and read the running build stamp through the integrated receiver.
 
+## Save tools
+
+**Back Up Save to SD Card** exports the game's ordinary save.
+**Restore Newest Backup Next Start** stages the replacement and applies it
+at the next launch. **Restart Game** relaunches the active Wii U title.
+The recorder asks for confirmation before staging a restore or restarting.
+The runtime log reports whether a backup request completed.
+
+Save State and Load State remain in the in-game menu for builds with a
+resumable runtime and matching game module. Save states capture execution
+and are separate from ordinary save backups.
+
 ## Bypass runtime FPS limiter
 
 Use **Bypass runtime FPS limiter (diagnostic)** or

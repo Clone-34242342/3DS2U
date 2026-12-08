@@ -1815,7 +1815,6 @@ int main(int argc, char **argv) {
     if (!wiiu::wup_update::menu_enabled(CONTENT_DIR, stat((std::string(CONTENT_DIR) + "/no_menu").c_str(), &no_menu) != 0)) wiiu::menu_disable();
     else {
         load_overlay_combo();
-        if (wiiu::wup_update::has_base_marker(CONTENT_DIR)) wiiu::menu_enable_restart();
     }
     rt_log_open(log_path());
     perf_trace = wiiu::debug_flag("perftrace");
