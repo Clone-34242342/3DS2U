@@ -1017,13 +1017,8 @@ void stage_remote_launcher_modules(std::uint64_t running_title) {
         const auto hash = field(payload, "sha256");
         if (!size.is_number_unsigned() || size == 0 || size > (64u << 20) || !hex_string(hash, 64)) continue;
 
-        OSDynLoad_Module save;
-        if (OSDynLoad_Acquire("nn_save.rpl", &save) != OS_DYNLOAD_OK) continue;
-        decltype(&SAVEGetSharedSaveDataPath) lookup = nullptr;
-        OSDynLoad_FindExport(save, OS_DYNLOAD_EXPORT_FUNC, "SAVEGetSharedSaveDataPath", reinterpret_cast<void **>(&lookup));
         char path[256] = "fs:";
-        const bool located = lookup && lookup(title, "converter-modules", path + 3, sizeof path - 3) == SAVE_STATUS_OK;
-        OSDynLoad_Release(save);
+        const bool located = shared_save_path(title, "converter-modules", path + 3, sizeof path - 3);
         const auto expected_save = "fs:" + volume + "/usr/save/00050000/" + low_id + "/user/common/converter-modules";
         if (!located || std::string_view(path, strnlen(path, sizeof path)) != expected_save) {
             OSReport("[converter] deferred replacement for %s: the target save is not accessible on its install device\n",

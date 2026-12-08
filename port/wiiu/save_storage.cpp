@@ -6,6 +6,7 @@
 #include <coreinit/dynload.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/time.h>
+#include <nn/save/save.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/stat.h>
@@ -41,6 +42,7 @@ struct SaveFile {
 namespace {
 constexpr u8 COMMON = 0xFF;  // as an account number, this means /vol/save/common
 FSStatus (*flush_quota)(FSClient *, FSCmdBlock *, u8, FSErrorFlag);
+decltype(&SAVEGetSharedSaveDataPath) lookup_shared_save;
 alignas(64) FSClient client;
 alignas(64) FSCmdBlock block;
 bool save_client_ready;
@@ -188,6 +190,10 @@ bool write_out_all() {
 }  // namespace
 
 namespace wiiu {
+bool shared_save_path(u64 title, const char *relative, char *path, size_t size) {
+    return lookup_shared_save && lookup_shared_save(title, relative, path, size) == SAVE_STATUS_OK;
+}
+
 void save_mount() {
     OSDynLoad_Module m;
     const int loaded = OSDynLoad_Acquire("nn_save.rpl", &m);
@@ -196,6 +202,10 @@ void save_mount() {
         return;
     }
     int (*init)() = nullptr, (*init_dir)(u8) = nullptr, (*init_common)() = nullptr;
+    // Keep lookups on the same nn_save reference as the mounted save volume.
+    // Reacquiring and releasing an HLE export in Cemu can unload nn_save.
+    OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "SAVEGetSharedSaveDataPath",
+                        reinterpret_cast<void **>(&lookup_shared_save));
     OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "SAVEInit", (void **)&init);
     OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "SAVEInitSaveDir", (void **)&init_dir);
     OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "SAVEInitCommonSaveDir", (void **)&init_common);

@@ -1117,27 +1117,21 @@ static bool read_mii_maker(FILE *f) {
 static void read_console_mii_maker() {
     // Resolve the shared path as FFL does. save_mount() has already initialized nn_save.
     const u64 maker = _SYSGetSystemApplicationTitleId(SYSTEM_APP_ID_MII_MAKER);
-    OSDynLoad_Module save;
-    if (!maker || OSDynLoad_Acquire("nn_save.rpl", &save) != OS_DYNLOAD_OK) return;
-    decltype(&SAVEGetSharedSaveDataPath) shared_path = nullptr;
-    OSDynLoad_FindExport(save, OS_DYNLOAD_EXPORT_FUNC, "SAVEGetSharedSaveDataPath", (void **)&shared_path);
-    if (shared_path) {
-        for (const char *name : {"db/FFL_ODB.dat", "db/FFL_ODB_OLD.dat"}) {
-            char path[256] = "fs:";
-            if (shared_path(maker, name, path + 3, sizeof path - 3) != SAVE_STATUS_OK || path[3] != '/') continue;
-            if (FILE *f = fopen(path, "rb")) {
-                const size_t before = kernel::g_host_miis.size();
-                const bool valid = read_mii_maker(f);
-                fclose(f);
-                if (valid) {
-                    LOG("[wiiu] %s: %zu Mii(s) read\n", name, kernel::g_host_miis.size() - before);
-                    break;
-                }
-                LOG("[wiiu] %s: invalid Mii database\n", name);
+    if (!maker) return;
+    for (const char *name : {"db/FFL_ODB.dat", "db/FFL_ODB_OLD.dat"}) {
+        char path[256] = "fs:";
+        if (!wiiu::shared_save_path(maker, name, path + 3, sizeof path - 3) || path[3] != '/') continue;
+        if (FILE *f = fopen(path, "rb")) {
+            const size_t before = kernel::g_host_miis.size();
+            const bool valid = read_mii_maker(f);
+            fclose(f);
+            if (valid) {
+                LOG("[wiiu] %s: %zu Mii(s) read\n", name, kernel::g_host_miis.size() - before);
+                break;
             }
+            LOG("[wiiu] %s: invalid Mii database\n", name);
         }
     }
-    OSDynLoad_Release(save);
 }
 
 #ifdef RECOMP_MODULES
