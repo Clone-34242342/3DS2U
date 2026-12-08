@@ -814,3 +814,14 @@ to confirm the toggle operates, then compare guest swaps and host presents
 in uncapped Fast mode. Direct scanout is a separate, opt-in timing control.
 It retains normal copying for the recorder's chat and save overlays, but
 Aroma may write overlays directly onto the source, so the default stays off.
+
+The Frame Cap Diagnostic v1 RPX was verified on USB (SHA-256
+`1479bd1ae0b3693a77faa4b248bd63fa6cdc3008f1fd737d904b1e286752494b`).
+The user's recorder checkbox emitted and the console acknowledged a
+bypass with the configured cap at zero. In
+`runtime-cap-bypass-control.log`, a temporary 15 FPS cap produced exactly
+30 frames per two seconds, bypassing it produced 61 per about two seconds
+without changing the configured 15 FPS, and re-enabling the cap again
+produced 30 per two seconds. The original uncapped setting and the user's
+enabled checkbox were restored. This validates the runtime control on
+hardware, independent of any original-game frame scheduling.
