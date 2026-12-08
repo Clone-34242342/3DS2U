@@ -682,3 +682,12 @@ target stayed the same size. This narrows the slowdown to work remaining
 after the expected scale change. The earlier 41.5 FPS capture was not
 reproduced. A newer GPU stamp aggregate contained an impossible clear
 duration and cannot support a GPU cost attribution.
+
+In the later E. Gadd room lighting replay (`egadd-lightguard-aba.log`),
+the live runtime acknowledged on/off/on without a relaunch. Discarding
+windows crossing each toggle, enabled measured approximately 24.7 FPS,
+disabled 20.4 FPS, and restored 24.7 FPS. The installed candidate defaults
+to enabled for the observed US Dark Moon program ID, and the test ended
+enabled. The fork still carries the lighting optimization and it remains
+effective here. It does not account for the remaining gap to the older
+lower-scale capture.
