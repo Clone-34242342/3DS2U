@@ -67,6 +67,12 @@ For an individual disputed fix, compare `git show --remerge-diff <merge>` with `
 - The baseline surface-retirement harness lacked a stub for `wiiu::menu_open()`. After restoring that coverage, the test passes both retention while the menu is open and 10,000 full-overwrite cycles. This is a host test, not a diagnosis of any hardware crash.
 - The saved-base hashes matched the six native titles on USB. Their original shader contracts differ from the current contract, so Builder refused binary-only updates. The installed 3DS HOME uses a legacy 3D title ID outside the normal native update path. The seven-title batch was set aside during this audit and nothing was installed.
 
+## Mario Kart 7 combined hardware candidate
+
+Build inputs are the US `0004000000030800` base, original update `0004000E00030800` revision 3152 (1.2.1), and no DLC. Use the canonical Wii U base title ID `000500001D030800` at v0. The test output uses the common runtime with the save-service lifecycle fix, a classic factory module, newly precompiled SD shader input, generated course-music ranges, per-file read-ahead and an opt-in A/V timing marker.
+
+For a hardware comparison, run the same track through lap three with the same output resolution, save/backend and timing flags. First run with wireless disabled and record the worst frame intervals, late audio callbacks and normal/final stream read results. Then repeat with a controlled room session and confirm the Wii U logs room worker priority 14 and remains connected from kart selection through race start and lap three. A fresh base install is needed on the tested Wii U, where the canonical Mario Kart 7 base was absent from both the NAND and USB listings.
+
 ## Follow-through
 
 1. Review confirmed losses first and decide which to restore. Keep the version reset isolated from unrelated firmware state and prove it on a disposable title before distributing it.
