@@ -2708,7 +2708,7 @@ void set_state(const DrawState &ds) {
 }
 
 // Opt-in globally; enabled by the measured Dark Moon title policy below.
-std::atomic<bool> light_guard_experiment{false};
+std::atomic<unsigned> light_guard_experiment{0};
 
 struct PsUni {
     u32 depth[4];
@@ -2833,7 +2833,7 @@ void set_fragment(const DrawState &ds, bool uber) {
         const LutSel *sels[7] = {&l.d0, &l.d1, &l.sp, &l.fr, &l.rb, &l.rg, &l.rr};
         for (u32 k = 0; k < 4; k++) u->lscale0[k] = swap_float(sels[k]->scale);
         for (u32 k = 0; k < 3; k++) u->lscale1[k] = swap_float(sels[k + 4]->scale);
-        u->lscale1[3] = swap_float(light_guard_experiment.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
+        u->lscale1[3] = swap_float((float)light_guard_experiment.load(std::memory_order_relaxed));
         put3(u->ambient, l.global_ambient);
         for (u32 k = 0; k < lights; k++) {
             const LightState &s = l.lights[k];
@@ -5769,7 +5769,7 @@ void gfx_thread_init() {
         LOG("[gx2] Pokémon X: vertex cache bypass enabled\n");
     }
     if (has_darkmoon_profile()) {
-        light_guard_experiment.store(true, std::memory_order_relaxed);
+        light_guard_experiment.store(1, std::memory_order_relaxed);
         copy_rect_experiment.store(true, std::memory_order_relaxed);
         apply_darkmoon_profile();
         LOG("[gx2] Dark Moon render mode %d: limit %u, selected scale %.2f\n",
@@ -7511,7 +7511,7 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "materialframe") && v <= 1) capture_materials.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "shaderfocus")) shader_timing_filter.store(v, std::memory_order_relaxed);
     else if (!strcmp(name, "gpushaders") && v <= 1) shader_gpu_timing.store(v != 0, std::memory_order_relaxed);
-    else if (!strcmp(name, "lightguard") && v <= 1) light_guard_experiment.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "lightguard") && v <= 2) light_guard_experiment.store(v, std::memory_order_relaxed);
     else if (!strcmp(name, "cputime") && v <= 1) g_cpu_timing.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "gputime")) {  // the GPU's own time per pass (gt_mark), in the [prof] lines
         if (v && !live_gpu_timing.load(std::memory_order_relaxed))

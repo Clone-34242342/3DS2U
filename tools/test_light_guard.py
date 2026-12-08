@@ -17,6 +17,16 @@ int main(){
  s=gpu::gen_fs_glsl(ds);assert(guards(s)==7);assert(s.find("ssum.a = fr;")!=std::string::npos);
  ds.light.secondary_alpha=false;assert(guards(gpu::gen_fs_glsl(ds))==8);
  ds.light.fr.enabled=false;ds.light.primary_alpha=true;assert(guards(gpu::gen_fs_glsl(ds))==8);
+ ds.light.sp.enabled=true;ds.light.sp.input=4;
+ ds.light.fr.enabled=true;ds.light.primary_alpha=true;
+ s=gpu::gen_fs_glsl(ds);
+ const auto early=s.find("if (uLscale1.w < 2.0 || dist * spot != 0.0)");
+ assert(early<s.find("float hl = length(hv)"));
+ last=s.substr(s.find("// light 7"));
+ assert(last.find("dist * spot != 0.0")==std::string::npos);
+ assert(last.find("dsum.a = fr;")!=std::string::npos);
+ ds.light.sp.input=0;
+ assert(gpu::gen_fs_glsl(ds).find("dist * spot != 0.0")==std::string::npos);
  for(auto &l:ds.light.lights)l.dist_atten=false;
  assert(guards(gpu::gen_fs_glsl(ds))==0);
 }

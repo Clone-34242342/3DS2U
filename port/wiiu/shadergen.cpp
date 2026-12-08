@@ -141,10 +141,19 @@ void gen_lighting(Gen &g, const LightingState &l) {
         // Distance attenuation multiplies every RGB contribution, including
         // ambient. A zero light can skip the remaining LUTs and vector work.
         // The final light's Fresnel alpha is independent of attenuation.
-        const bool guard_zero_distance = lt.dist_atten &&
-            !(li == l.num_lights - 1 && l.fr.enabled && (l.primary_alpha || l.secondary_alpha));
+        const bool attenuation_independent_alpha =
+            li == l.num_lights - 1 && l.fr.enabled && (l.primary_alpha || l.secondary_alpha);
+        const bool guard_zero_distance = lt.dist_atten && !attenuation_independent_alpha;
+        const bool early_spot = l.sp.enabled && l.sp.input == 4 && !attenuation_independent_alpha;
         if (guard_zero_distance)
             g.f("      if (uLscale1.w == 0.0 || dist != 0.0) {\n");
+        // A spotlight LUT driven by its light vector does not need the
+        // half vector. On request, skip the remaining RGB work when its
+        // combined attenuation is exactly zero.
+        if (early_spot)
+            g.f("      float spot = uLights[%u].att.z != 0.0 ? uLscale0.z * lutv(%u, dot(lv, uLights[%u].spot.xyz), %s, %s) : 1.0;\n"
+                "      if (uLscale1.w < 2.0 || dist * spot != 0.0) {\n",
+                li, 8 + lt.num, li, l.sp.abs ? "true" : "false", lt.two_sided ? "true" : "false");
         g.f("      float hl = length(hv); vec3 nh = hl > 0.0 ? hv * (1.0 / hl) : hv;\n"
             "      float lin0 = dot(normal, nh), lin1 = dot(nv, nh), lin2 = dot(normal, nv), lin3 = dot(lv, normal), lin4 = dot(lv, uLights[%u].spot.xyz);\n",
             li);
@@ -163,9 +172,9 @@ void gen_lighting(Gen &g, const LightingState &l) {
         // Spotlight enables change independently during a scene. Keep the
         // LUT identity specialized, but read the enable from the draw uniform
         // instead of multiplying shader variants by every light's on/off bit.
-        if (l.sp.enabled)
+        if (l.sp.enabled && !early_spot)
             g.f("      float spot = uLights[%u].att.z != 0.0 ? %s : 1.0;\n", li, lv(2, 8 + lt.num).c_str());
-        else
+        else if (!l.sp.enabled)
             g.f("      float spot = 1.0;\n");
         g.f("      float d0 = %s;\n", l.d0.enabled ? lv(0, 0).c_str() : "1.0");
         g.f("      vec3 refl; refl.x = %s;\n", l.rr.enabled ? lv(6, 6).c_str() : "1.0");
@@ -189,6 +198,7 @@ void gen_lighting(Gen &g, const LightingState &l) {
             "      dsum.rgb += (uLights[%u].diffuse.rgb * dp%s + uLights[%u].ambient.rgb) * att;\n"
             "      ssum.rgb += (s0 + s1) * clamp_h * att%s;\n",
             li, li, li, shp ? " * shadow.rgb" : "", li, shs ? " * shadow.rgb" : "");
+        if (early_spot) g.f("      }\n");
         if (guard_zero_distance) g.f("      }\n");
         g.f("    }\n");
     }
