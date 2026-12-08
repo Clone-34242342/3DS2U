@@ -1008,7 +1008,10 @@ static void recovery_write_report(u32 kind) {
     strncpy((char*)recovery_bytes + 64, g_build_stamp, 63);
     const char *reason = kind == 1 ? "SYNTHETIC fault requested by debugger" :
                          kind == 2 ? "physical shader-cache I/O stalled" : "CPU exception; native dump handler follows";
-    strncpy((char*)recovery_bytes + 128, reason, 159);
+    if (kind == 2)
+        snprintf((char*)recovery_bytes + 128, 160, "%s during %s", reason, gpu::shader_cache_io_step());
+    else
+        strncpy((char*)recovery_bytes + 128, reason, 159);
     words[72] = sizeof(OSContext);
     unsigned contexts = 0;
     if (kind == 3) {

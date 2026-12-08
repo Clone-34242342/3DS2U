@@ -17,6 +17,7 @@ struct CompileDone {
 void shader_compile_init();                                                     // (GPU thread, after the shipped set) starts the compiler thread and queues the cache
 bool request_shader_cache_clear();
 bool shader_cache_io_stalled(OSTime timeout);
+const char *shader_cache_io_step();
 bool shader_compile_on();                                                       // whether it did: on unless a "noglslcompile" file is in the data folder
 void shader_compile_request(bool vs, u64 key, std::string glsl, u32 inputs);  // (GPU thread) a miss: compile this in the background
 bool shader_compile_take(CompileDone &out);                                     // (GPU thread) one finished shader, if any

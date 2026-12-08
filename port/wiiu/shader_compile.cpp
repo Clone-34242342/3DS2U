@@ -53,6 +53,8 @@ constexpr u32 STACK = 4 << 20;  // the compiler recurses
 OSThread *compiler;
 volatile OSTime busy_since;  // when the compile in progress began, 0 between compiles
 std::atomic<u32> cache_io_since_ms{0};
+enum class CacheIO { Open, Stat, Write, Close };
+std::atomic<CacheIO> cache_io_step{CacheIO::Open};
 volatile u32 watched;        // reports written about the compile in progress
 
 // How many of a generated vertex shader's inputs (v0 to v15) its code reads: named again after being declared
@@ -98,16 +100,18 @@ const u32 kCacheHead[2] = {0x53484443, kShaderGenRevision};  // 'SHDC'
 
 // u8 vs, u8 pad[3], u32 inputs, u64 key, u32 length, the GLSL: this console's own bytes, nobody else reads it
 void cache_append(const Job &j) {
+    cache_io_step.store(CacheIO::Open, std::memory_order_relaxed);
     cache_io_since_ms.store((u32)OSTicksToMilliseconds(OSGetSystemTime()) + 1, std::memory_order_release);
-    {
-        wiiu::PhysicalFile f;
-        if (f.open(cache_path(), "a")) {
-            const u32 head[5] = {(u32)j.vs << 24, j.inputs, (u32)(j.key >> 32), (u32)j.key, (u32)j.glsl.size()};
-            if ((!f.empty() || f.write(kCacheHead, sizeof kCacheHead)) && f.write(head, sizeof head))
-                f.write(j.glsl.data(), (unsigned)j.glsl.size());
-        }
-        // A missing cache device disables persistence, never falls back to Aroma's
-        // redirected fopen path. The compiled shader remains usable in memory.
+    wiiu::PhysicalFile f;
+    if (f.open(cache_path(), "a")) {
+        const u32 head[5] = {(u32)j.vs << 24, j.inputs, (u32)(j.key >> 32), (u32)j.key, (u32)j.glsl.size()};
+        cache_io_step.store(CacheIO::Stat, std::memory_order_relaxed);
+        const bool empty = f.empty();
+        cache_io_step.store(CacheIO::Write, std::memory_order_relaxed);
+        if ((!empty || f.write(kCacheHead, sizeof kCacheHead)) && f.write(head, sizeof head))
+            f.write(j.glsl.data(), (unsigned)j.glsl.size());
+        cache_io_step.store(CacheIO::Close, std::memory_order_relaxed);
+        f.close();
     }
     cache_io_since_ms.store(0, std::memory_order_release);
 }
@@ -141,7 +145,7 @@ void cache_load(bool vertex_enabled) {
         LOG("[glsl-cache] Invalid cache header or record; %s\n",
             reset ? "rebuilding generated cache" : "could not reset generated cache");
     }
-    LOG("[glsl] %u shaders from physical SD cache; redirected cache I/O disabled\n", n);
+    LOG("[glsl] %u shaders from physical cache %s; redirected cache I/O disabled\n", n, cache_path().c_str());
 }
 
 int compile_thread(int vertex_enabled, void *) {
@@ -255,10 +259,10 @@ int compile_thread(int vertex_enabled, void *) {
         }
         resources = (resources & ~0xFFu) | registers;
         LOG("[glsl] %s %016llx requires %u ordinary registers\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, registers);
-        if (persist && (!j.cached || j.restore_cache)) cache_append(j);
         OSLockMutex(&mutex);
         done.push_back(d);
         OSUnlockMutex(&mutex);
+        if (persist && (!j.cached || j.restore_cache)) cache_append(j);
     }
     return 0;
 }
@@ -267,6 +271,16 @@ int compile_thread(int vertex_enabled, void *) {
 bool shader_cache_io_stalled(OSTime timeout) {
     const u32 start = cache_io_since_ms.load(std::memory_order_acquire);
     return start && (u32)((u32)OSTicksToMilliseconds(OSGetSystemTime()) - (start - 1)) > (u32)OSTicksToMilliseconds(timeout);
+}
+
+const char *shader_cache_io_step() {
+    switch (cache_io_step.load(std::memory_order_relaxed)) {
+        case CacheIO::Open: return "open or create parent directories";
+        case CacheIO::Stat: return "stat";
+        case CacheIO::Write: return "write";
+        case CacheIO::Close: return "close";
+    }
+    return "unknown operation";
 }
 
 bool request_shader_cache_clear() {
