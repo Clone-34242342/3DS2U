@@ -702,3 +702,13 @@ stopping and restarting capture reported 625 flips in a ten-second capture
 and retained durations from before the current window. Do not rank passes
 from that aggregate. Fresh captures must discard pending samples from the
 previous enable interval.
+
+The warm-cache control was backed up from NAND through FTP at
+`/storage_mlc/usr/3DS2U shaders/cache/0004000000055f00/shader_cache_3910e31ad19fb44c.bin`.
+SHA-256 `37bfa8436620a72057c7afa0aabe05886169fb88678fb810d1d8ba8be4b22cce`.
+It contains 18 complete records, including pixel key
+`44b7e587678438f8` with its 2,394-byte source. The live log's “physical SD
+cache” wording is hard-coded and does not identify the device. The recovery
+report establishes physical cache I/O, but does not identify which volume or
+which file operation stalled. The warm control and the console copy were
+left intact for a later reversible cold run.
