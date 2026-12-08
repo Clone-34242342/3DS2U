@@ -46,6 +46,13 @@ For an individual disputed fix, compare `git show --remerge-diff <merge>` with `
 | Multiplayer identity and scheduling | `049c75d` and `11ced0c` record the identity and worker-priority changes. The room service still calls `cfg_console_id()`. Recheck distinct identities on two Wii Us and a Cemu-hosted replay at 250 ms, with game-level traffic measured after joining. |
 | Managed save storage | `d9f0de8` adds the managed-save work. The user saw both native entries, and Configs migrated byte-for-byte in the observed test. Check clean installs, interrupted moves, and boots without SD separately. Fast Open remains experimental and has no verified hardware speedup. |
 
+## Source-to-package findings
+
+- **Mario Kart 7 streaming is a confirmed packaging gap.** Commit `29b5ebe` added the runtime workers and a standalone hint generator. Both survived PR #54. The Builder has no call to the generator in this baseline. Its ordinary output consequently does not generate the course ranges or enable the optional per-file reader. The manually staged hardware test supplied those inputs. Close the gap by generating hints against the exact packaged RomFS, then verify the startup reports indexed tracks and the tested race queues both normal and final-lap music. See [the streaming architecture notes](../../ARCHITECTURE.md#optional-wii-u-romfs-streaming-hints).
+- **The Wii U room priority survived.** The incoming PR #54 revision, the merge result, and the current fork all set the room worker to priority 14 when its existing priority is lower. The same three versions enable early delivery of eligible frames for the tested MH4U title. Preserve both behaviors and look for the priority line in hardware logs.
+- **PR #54 selected a different vertex cache implementation.** It kept the upstream first-use streaming path and retained hit/miss counters, replacing the incoming hash-on-hit branch. The current fork preserves that choice and also retains the Pokémon X cache bypass. Keep this as a matched performance comparison before changing either cache policy.
+- **PR #16 merged without a manual conflict delta.** Its incoming commit `92040a8` adds compressed CRO loading and preserves static-only CRS metadata. This establishes the source integration. A current Mario Party package boot is a separate check.
+
 ## Checks on this baseline
 
 - The PICA IF-stack regression passed. False and ELSE paths consume no IF slot, and a genuine ninth push remains rejected.
