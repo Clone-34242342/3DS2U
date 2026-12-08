@@ -598,3 +598,25 @@ replacement allocation; allocation failure keeps the normal scan. It defaults
 off until the hardware A/B comparison. Host sanitizer tests cover modified
 interior indices, replayed bytes, cache collisions, empty/oversized records and
 storage limits. This has not yet demonstrated an FPS improvement.
+
+## 2026-12-08 retail Wii U pacing baseline
+
+The USB-installed Dark Moon session that passed the first-save check also
+showed a sustained 27 FPS stretch. The recorder session
+`2026-12-08_03-25-35-524618/runtime.log` records 55 presents per
+2.002–2.029 seconds before level 2 diagnostics (frames 9745–10832).
+Most gaps fell between 35 and 50 ms, with several windows having a maximum
+near 38 ms. At frame 10153, 49.862 ms passed before presentation and
+presentation took 0.371 ms. The shader counters in neighboring status samples
+stayed at `00000009 00000a8d`. The later diagnostic windows reported
+18.3–19.2 ms maximum GPU work under the existing instrumentation. These
+measurements establish sustained slower presentation in this scene. The
+capture contains no matching uncapped sample or per-frame limiter sleep
+duration, and the earlier reduced-resolution runs used different conditions.
+
+To isolate the limiter at the next repeatable checkpoint, capture 10 seconds
+with the 30 FPS cap, 10 seconds with the cap disabled while holding the same
+render scale and layout, then 10 seconds after restoring the cap. Compare
+present intervals and timing before presentation. Use the runtime's
+`set capfps` command so the render profile remains fixed. Obtain game-thread
+wait and GX-list timings if the uncapped sample still sits near 27 FPS.
