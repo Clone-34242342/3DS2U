@@ -755,3 +755,20 @@ incorrect because that source is cleared and reused on the next pass.
 The 7 ms aggregate covers GPU-stage intervals, so an isolated transfer
 measurement is needed to distinguish conversion cost from waiting for
 preceding GPU work.
+
+The indoor comparison used the photographed “Where to, Luigi?” prompt.
+With the lower level held, vertex cache on/off/on measured about
+28.7/25.1/28.8 presents/s. Keep vertex caching enabled here. Reducing the
+lower scale from two thirds to 60% did not materially improve the 28–29
+FPS rate, while switching back to automatic full targets fell near 25 FPS.
+The 720-row Fast policy already forces level 1 in source. A live automatic
+override is therefore not equivalent to the shipped Fast policy.
+
+The split LCD-copy diagnostic shifted the earlier 7 ms transfer attribution
+out of those transfer labels and into the following interval. Its
+individual copy draws did not enter the twelve most expensive pass rows
+in the settled capture. The unclipped follow-up around material
+`62ccd601db210701` measured 52 invocations and 8.19 ms attributed per flip.
+This figure can include waits at the pass boundaries and profiling overhead.
+The key is already in the older checked-in Dark Moon fragment observations.
+Use the recorded material to inspect exact lighting and combiner semantics.
