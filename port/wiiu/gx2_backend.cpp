@@ -150,8 +150,8 @@ ShaderLoadTiming shipped_vs_load, shipped_ps_load, fallback_ps_load;
 // A pass is the draws into one target, a clear, a copy, or the present. Each starts with two stamps from the GPU's clock: the cycle its command processor
 // reached it (top of the pipe) and the cycle everything before it had finished (bottom). A pass took from the later of its own two to the next pass's
 // bottom, which leaves out time the GPU sat waiting for commands. Read back three flips later, when the GPU is done with them.
-enum { GT_DRAW, GT_FILL, GT_TRANSFER, GT_COPY, GT_LCD, GT_PRESENT, GT_SHADER, GT_DECODE, GT_OTHER, GT_END, GT_KINDS };
-const char *const gt_kind_name[GT_KINDS] = {"draw", "clear", "transfer", "copy", "lcd", "present", "shader", "decode", "other", "end"};
+enum { GT_DRAW, GT_FILL, GT_TRANSFER, GT_COPY, GT_LCD, GT_PRESENT, GT_SHADER, GT_DECODE, GT_OTHER, GT_LCD_COPY, GT_END, GT_KINDS };
+const char *const gt_kind_name[GT_KINDS] = {"draw", "clear", "transfer", "copy", "lcd", "present", "shader", "decode", "other", "lcd-copy", "end"};
 constexpr u32 GT_FRAMES = 4, GT_MARKS = 512, GT_SUMS = 256;
 struct GtFrame {
     u64 *top = nullptr, *bot = nullptr;  // in memory the GPU writes
@@ -4777,7 +4777,11 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     GX2SetAttribBuffer(0, sizeof data, 16, q);
     GX2SetPixelTexture(src->depth ? &depth_tex : &src->tex, 0);
     GX2SetPixelSampler(src->depth ? &lut_sampler : &blit_sampler, 0);
+    // A requested destination is the packed GamePad LCD path. Sample the
+    // copy draw separately from target preparation and surrounding passes.
+    if (copied) gt_mark(GT_LCD_COPY, out_paddr);
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
+    if (copied) gt_mark(GT_OTHER, 0);
     state_lost = true;
     dst->gpu_newer = true;
     dst->drawn = ++gpu_writes;
