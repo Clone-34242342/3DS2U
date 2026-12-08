@@ -158,6 +158,7 @@ struct GtFrame {
     u64 tag[GT_MARKS];
     u8 kind[GT_MARKS];
     u32 n = 0;
+    OSTime submitted = 0;
     bool clipped = false;
 };
 GtFrame gt[GT_FRAMES];
@@ -174,7 +175,7 @@ struct GtSum {
     u32 count;
 };
 GtSum gt_sum[GT_SUMS];  // since the last report: written by the GPU thread, read by the report's (a stat, so a torn read now and then doesn't matter)
-volatile u32 gt_nsum, gt_frames, gt_clipped_frames;
+volatile u32 gt_nsum, gt_frames, gt_clipped_frames, gt_rejected_frames;
 volatile u64 gt_busy, gt_span;
 volatile bool gt_reset;
 OSTime gt_last_end;
@@ -198,6 +199,7 @@ void gt_mark(u8 kind, u64 tag) {
         return;
     }
     if (f.n >= GT_MARKS) return;
+    if (!f.n) f.submitted = OSGetSystemTime();
     GX2SampleTopGPUCycle(&f.top[f.n]);
     GX2SampleBottomGPUCycle(&f.bot[f.n]);
     f.kind[f.n] = kind;
@@ -229,29 +231,43 @@ void gt_flip(u32 first_target) {
         gt_nsum = 0;
         gt_frames = 0;
         gt_clipped_frames = 0;
+        gt_rejected_frames = 0;
+        gt_last_end = 0;
         gt_busy = gt_span = 0;
         gt_reset = false;
     }
     if (f.n >= 2 && f.top) {
         DCInvalidateRange(f.top, GT_MARKS * 16);
+        OSTime bottom[GT_MARKS];
         bool ok = true;
-        for (u32 i = 0; i < f.n; i++)
-            if (!f.top[i] || !f.bot[i]) ok = false;  // not written: the GPU isn't done after all
+        for (u32 i = 0; i < f.n; i++) {
+            if (!f.top[i] || !f.bot[i]) { ok = false; break; }
+            bottom[i] = (OSTime)GX2GPUTimeToCPUTime(f.bot[i]);
+            if (!bottom[i] || (i && bottom[i] < bottom[i - 1])) { ok = false; break; }
+        }
+        const auto elapsed = OSGetSystemTime() - f.submitted;
+        // The GPU cannot have spent longer than the lifetime of this sample.
+        // Reject corrupt or mixed stamps before they reach any pass totals.
+        if (ok && bottom[f.n - 1] - bottom[0] > elapsed + OSMillisecondsToTicks(1)) ok = false;
         if (ok) {
             u64 busy = 0;
             for (u32 i = 0; i + 1 < f.n; i++) {
-                const OSTime from = (OSTime)GX2GPUTimeToCPUTime(std::max(f.top[i], f.bot[i]));
-                const OSTime to = (OSTime)GX2GPUTimeToCPUTime(f.bot[i + 1]);
-                const u64 t = to > from ? (u64)(to - from) : 0;
+                const OSTime top = (OSTime)GX2GPUTimeToCPUTime(f.top[i]);
+                const OSTime from = std::max(top, bottom[i]);
+                const u64 t = bottom[i + 1] > from ? (u64)(bottom[i + 1] - from) : 0;
                 busy += t;
                 if (!f.clipped || i + 2 < f.n) gt_add(f.kind[i], f.tag[i], t);
             }
-            const OSTime end = (OSTime)GX2GPUTimeToCPUTime(f.bot[f.n - 1]);
-            if (gt_last_end && end > gt_last_end) gt_span = gt_span + (u64)(end - gt_last_end);
+            const OSTime end = bottom[f.n - 1];
+            if (gt_last_end && end > gt_last_end && end - gt_last_end <= elapsed + OSMillisecondsToTicks(1))
+                gt_span = gt_span + (u64)(end - gt_last_end);
             gt_last_end = end;
             gt_busy = gt_busy + busy;
             gt_frames = gt_frames + 1;
             if (f.clipped) gt_clipped_frames = gt_clipped_frames + 1;
+        } else {
+            gt_rejected_frames = gt_rejected_frames + 1;
+            gt_last_end = 0;
         }
         memset(f.top, 0, GT_MARKS * 16);
         DCFlushRange(f.top, GT_MARKS * 16);
@@ -7637,8 +7653,8 @@ static void write_report() {
         for (u32 i = 0; i < k && i < 12 && w < 360; i++) {
             w += snprintf(line + w, sizeof line - w, " | %s %08llx %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], (unsigned long long)sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
         }
-        LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips (%u clipped)%s\n",
-            ms(gt_busy), ms(gt_span), (u32)gt_frames, (u32)gt_clipped_frames, line);
+        LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips (%u clipped, %u rejected)%s\n",
+            ms(gt_busy), ms(gt_span), (u32)gt_frames, (u32)gt_clipped_frames, (u32)gt_rejected_frames, line);
         gt_reset = true;
     } else if (gt_broken) LOG("[prof] GPU per flip: no memory for its stamps\n");
     LOG("[gx2] %u read backs, %u gpu copies, last upload %08x %ux%u fmt %u levels %u dirty %d\n", st_readbacks, st_gpu_copies, last_reupload.addr, last_reupload.w, last_reupload.h, last_reupload.fmt,
