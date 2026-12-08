@@ -54,11 +54,11 @@ class UpdateTests(unittest.TestCase):
    for _ in range(5):self.assertEqual(u.update_build_info(date)[0],1)
   with self.assertRaises(ValueError):u.update_build_info(dates[0].replace(tzinfo=None))
 
- def fixture(self, root, inputs=None):
+ def fixture(self, root, inputs=None, base_id=0x000500001d054500):
   base=root/'base'
   for folder in ('code','meta','content'): (base/folder).mkdir(parents=True)
-  (base/'code/app.xml').write_text('<app><title_id type="hexBinary">000500001D054500</title_id><title_version type="hexBinary">0000</title_version><group_id type="hexBinary">00003344</group_id><os_version type="hexBinary">000500101000400A</os_version><app_type type="hexBinary">80000000</app_type></app>')
-  (base/'meta/meta.xml').write_text('<menu><title_id type="hexBinary">000500001D054500</title_id><title_version>0</title_version></menu>')
+  (base/'code/app.xml').write_text(f'<app><title_id type="hexBinary">{base_id:016X}</title_id><title_version type="hexBinary">0000</title_version><group_id type="hexBinary">00003344</group_id><os_version type="hexBinary">000500101000400A</os_version><app_type type="hexBinary">80000000</app_type></app>')
+  (base/'meta/meta.xml').write_text(f'<menu><title_id type="hexBinary">{base_id:016X}</title_id><title_version>0</title_version></menu>')
   (base/'code/game.rpx').write_bytes(b'updated executable')
   (base/'code/cos.xml').write_text('<app/>')
   for name in ('bootMovie.h264','bootLogoTex.tga','iconTex.tga'): (base/'meta'/name).write_bytes(b'synthetic art')
@@ -67,12 +67,43 @@ class UpdateTests(unittest.TestCase):
   (base/'content/no_menu').touch()
   (base/'content/menu_shortcut.txt').write_text('L+R\n')
   manifest=root/'base.base.json'
-  u.remember_base(manifest,base,0x000500001d054500,inputs=inputs,contract='a'*64)
+  u.remember_base(manifest,base,base_id,inputs=inputs,contract='a'*64)
   embedded=base/'content'/u.EMBEDDED_BASE_MANIFEST
   self.assertEqual(embedded.read_bytes(),manifest.read_bytes())
-  recovered=u.read_manifest(embedded,0x000500001d054500)
+  recovered=u.read_manifest(embedded,base_id)
   self.assertNotIn(u.EMBEDDED_BASE_MANIFEST,recovered['content'])
   return base,manifest
+
+ def test_mk7_update_adds_hints_to_old_base_and_reuses_rom(self):
+  import json
+  with tempfile.TemporaryDirectory() as d:
+   root = Path(d)
+   base, manifest = self.fixture(root, base_id=u.MK7_US_BASE)
+   rom = base/'content/romfs.bin'
+   original = rom.read_bytes()
+   out = root/'update'
+
+   def generate(content, *, read_ahead, romfs):
+    self.assertTrue(read_ahead)
+    self.assertEqual(romfs, rom)
+    (content/'course-music-ranges.txt').write_bytes(b'100 20 200 40 300 40\n')
+    (content/'per-file-read-ahead').touch()
+    return 1
+
+   with patch('mk7_romfs_hints.write_hints', side_effect=generate) as writer:
+    u.make_update(base, out, 'binary', base_manifest=manifest, contract='a'*64)
+    self.assertEqual(writer.call_count, 1)
+    self.assertTrue((out/'content/course-music-ranges.txt').is_file())
+    self.assertTrue((out/'content/per-file-read-ahead').is_file())
+    self.assertFalse((out/'content/romfs.bin').exists())
+    links = json.loads((out/'.3dii-base-links.json').read_text())['files']
+    self.assertEqual(links['romfs.bin'], len(original))
+    self.assertNotIn('course-music-ranges.txt', links)
+    self.assertNotIn('per-file-read-ahead', links)
+    rom.write_bytes(b'a different ROM')
+    with self.assertRaisesRegex(ValueError, 'romfs.bin'):
+     u.make_update(base, root/'wrong-update', 'binary', base_manifest=manifest, contract='a'*64)
+    self.assertEqual(writer.call_count, 1)
 
  def test_update_payload_settings_links_and_roundtrip(self):
   import json,subprocess
