@@ -743,3 +743,15 @@ material-timing run at the “Where to, Luigi?” prompt
 clipped report is insufficient to rank all shaders. Profile that key in
 isolation and start with the two transfer destinations for optimization.
 GPU and detailed diagnostic switches were restored to off.
+
+Three bounded live transfer traces on the combined build
+(`combined-transfer-trace.log`) show `18068000` and `1808d800` alternating
+as the GamePad LCD buffers. Both receive a 240×320 transfer from
+`18000000` with flags `00002000` through `gpu_copy_transfer`, then the
+selected buffer is presented. The nearby hardware summaries report zero
+GPU-to-CPU readbacks. These transfers preserve the two distinct GamePad
+buffers; replacing them with a pointer to the shared source would be
+incorrect because that source is cleared and reused on the next pass.
+The 7 ms aggregate covers GPU-stage intervals, so an isolated transfer
+measurement is needed to distinguish conversion cost from waiting for
+preceding GPU work.
