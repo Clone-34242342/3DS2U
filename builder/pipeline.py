@@ -1117,7 +1117,8 @@ def build(a):
             exefs = Path(game_dir) / 'exefs'
             try:
                 homebrew.publish_home_catalog_assets(Path(a.card or a.out) / '3DS2U' / 'wup-icons',
-                                                     f'{native_id & 0xffffffff:08x}', exefs / 'icon.bin', exefs)
+                                                     f'{native_id & 0xffffffff:08x}',
+                                                     Path(title) / 'content' / 'exefs_icon.bin', exefs)
             except OSError as error:
                 fail(f'Could not write the 3DS HOME catalog assets: {error}. The WUP is in {where}.')
     if a.card and not a.out:
