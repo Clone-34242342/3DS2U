@@ -9,6 +9,8 @@ import os
 import shutil
 import xml.etree.ElementTree as ET
 
+MK7_US_BASE = 0x000500001D030800
+
 # Manual WUP reinstalls with changed content IDs were verified on hardware
 # while keeping native version 5. Timestamps label builds, never order updates.
 BASE_VERSION = 0
@@ -187,10 +189,12 @@ OLD_CONFIG_METADATA = frozenset(
 
 
 def verify_base(title, record, parts, *, inputs=None, contract=None):
+    from mk7_romfs_hints import HINT_FILES
     if inputs is not None and inputs != record['inputs']:
         raise ValueError('The game/update/DLC selection differs from the base build. Choose its matching inputs or make a new full WUP base.')
     current = _content(title)
-    assets = lambda files: {n:v for n,v in files.items() if n not in SHADER_FILES and n not in SHARED_SAVE_METADATA and n not in OLD_CONFIG_METADATA and not n.startswith('save_import/')}
+    generated = HINT_FILES if int(record['base_title_id'], 16) == MK7_US_BASE else ()
+    assets = lambda files: {n:v for n,v in files.items() if n not in generated and n not in SHADER_FILES and n not in SHARED_SAVE_METADATA and n not in OLD_CONFIG_METADATA and not n.startswith('save_import/')}
     expected, actual = assets(record['content']), assets(current)
     differences = sorted(n for n in expected.keys()|actual.keys() if expected.get(n)!=actual.get(n))
     if differences:
@@ -292,6 +296,16 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
             for name in ('shaders.gsh','shaders.idx','fallback-shaders.bin'):
                 file=source/'content'/name
                 if file.is_file(): shutil.copy2(file,out/'content'/name)
+        if base == MK7_US_BASE:
+            from mk7_romfs_hints import HINT_FILES, write_hints
+            try:
+                count = write_hints(out/'content', read_ahead=True, romfs=source/'content/romfs.bin')
+            except (OSError, ValueError) as error:
+                for name in HINT_FILES:
+                    (out/'content'/name).unlink(missing_ok=True)
+                print(f'Mario Kart 7 update streaming hints skipped: {error}', flush=True)
+            else:
+                print(f'Indexed {count} Mario Kart 7 courses for background music reads', flush=True)
         for name in sorted(SHARED_SAVE_METADATA):
             file = source / 'content' / name
             if file.is_file():

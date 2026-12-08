@@ -94,17 +94,20 @@ def music_rows(files):
     return sorted(rows)
 
 
-def write_hints(content, *, read_ahead=False):
+HINT_FILES = ("course-music-ranges.txt", "per-file-read-ahead")
+
+
+def write_hints(content, *, read_ahead=False, romfs=None):
     try:
-        rows = music_rows(index_romfs(content / "romfs.bin"))
+        rows = music_rows(index_romfs(romfs if romfs is not None else content / "romfs.bin"))
     except (struct.error, RecursionError) as error:
         raise ValueError("invalid Mario Kart 7 RomFS metadata") from error
-    (content / "course-music-ranges.txt").write_text(
+    (content / HINT_FILES[0]).write_text(
         "".join(" ".join(f"{value:x}" for value in row) + "\n" for row in rows),
         encoding="ascii", newline="\n",
     )
     if read_ahead:
-        (content / "per-file-read-ahead").touch()
+        (content / HINT_FILES[1]).touch()
     return len(rows)
 
 
