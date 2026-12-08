@@ -825,3 +825,11 @@ without changing the configured 15 FPS, and re-enabling the cap again
 produced 30 per two seconds. The original uncapped setting and the user's
 enabled checkbox were restored. This validates the runtime control on
 hardware, independent of any original-game frame scheduling.
+
+The live indoor scanout comparison (`indoor-direct-scan.log`) measured
+29.27 FPS with normal copies, 29.48 with TV direct, 29.25 with GamePad
+direct, 29.55 with both direct, and 29.02 after restoring normal copies.
+These rates exclude windows that straddled each switch. Maximum gaps
+stayed around 49 ms. The gain is within the observed spread and does not
+justify bypassing Aroma's disposable scanout buffers. Direct scanout was
+restored to off. No visual-equivalence claim is made for the experiment.
