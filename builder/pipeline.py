@@ -985,6 +985,18 @@ def build(a):
         title_shot = covers.title_screen(game.product, [game.name] + covers.other_names(game.product, a.tdb), a.tdb)
     make_title(game_dir, out, info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, a.boot_sound, title_shot,
                language=a.language, include_shaders=need_shaders and not sd_first, embed_system_archives=not a.shared_archive_probe)
+    if game.title_id == 0x0004000000030800 and not is_update:
+        content = Path(out) / 'title' / 'content'
+        for name in ('course-music-ranges.txt', 'per-file-read-ahead'):
+            (content / name).unlink(missing_ok=True)
+        try:
+            courses = tool('mk7_romfs_hints').write_hints(content, read_ahead=True)
+        except (OSError, ValueError) as error:
+            for name in ('course-music-ranges.txt', 'per-file-read-ahead'):
+                (content / name).unlink(missing_ok=True)
+            print(f'Mario Kart 7 streaming hints skipped: {error}', flush=True)
+        else:
+            print(f'Indexed {courses} Mario Kart 7 courses for background music reads', flush=True)
     if module_base:
         shutil.copyfile(module, Path(out) / 'title' / 'content' / 'converter-factory.rpl')
         shutil.copyfile(module, Path(out) / 'title' / 'code' / 'converter-factory.rpl')
