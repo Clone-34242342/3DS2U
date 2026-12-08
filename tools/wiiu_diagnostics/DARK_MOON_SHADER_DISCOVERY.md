@@ -691,3 +691,14 @@ to enabled for the observed US Dark Moon program ID, and the test ended
 enabled. The fork still carries the lighting optimization and it remains
 effective here. It does not account for the remaining gap to the older
 lower-scale capture.
+
+On the GPU Trace v1 build (installed executable SHA-256
+`24fb0e59f5b369b4f642da6a83dc42e7a5cefaa7f8433b0a7641b97dcf129438`),
+the GamePad capture identifies the later checkpoint as E. Gadd's
+“Where to, Luigi?” prompt. At frames 5304–5665, each complete pace window
+had 57 presents in about 2.01 seconds, or 28.3 FPS. This is distinct from
+the earlier 24.7/20.4/24.7 lighting replay. The initial GPU profile after
+stopping and restarting capture reported 625 flips in a ten-second capture
+and retained durations from before the current window. Do not rank passes
+from that aggregate. Fresh captures must discard pending samples from the
+previous enable interval.

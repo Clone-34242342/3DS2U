@@ -159,6 +159,7 @@ struct GtFrame {
     u8 kind[GT_MARKS];
     u32 n = 0;
     OSTime submitted = 0;
+    u32 capture = 0;
     bool clipped = false;
 };
 GtFrame gt[GT_FRAMES];
@@ -168,6 +169,8 @@ std::atomic<bool> shader_gpu_timing{false};
 std::atomic<u32> shader_timing_filter{0};  // low word of the target state key
 u64 focused_shader_key;  // GPU thread only
 std::atomic<bool> live_gpu_timing{false};  // opt-in GPU timestamps in a release build; no alarm-based CPU sampler
+std::atomic<u32> gt_capture{0};
+u32 gt_active_capture;  // GPU thread only
 struct GtSum {
     u64 tag;
     u8 kind;
@@ -199,7 +202,10 @@ void gt_mark(u8 kind, u64 tag) {
         return;
     }
     if (f.n >= GT_MARKS) return;
-    if (!f.n) f.submitted = OSGetSystemTime();
+    if (!f.n) {
+        f.submitted = OSGetSystemTime();
+        f.capture = gt_capture.load(std::memory_order_relaxed);
+    }
     GX2SampleTopGPUCycle(&f.top[f.n]);
     GX2SampleBottomGPUCycle(&f.bot[f.n]);
     f.kind[f.n] = kind;
@@ -227,7 +233,9 @@ void gt_flip(u32 first_target) {
     gt_mark(GT_END, 0);
     gt_cur = (gt_cur + 1) % GT_FRAMES;
     GtFrame &f = gt[gt_cur];
-    if (gt_reset) {
+    const u32 capture = gt_capture.load(std::memory_order_relaxed);
+    if (gt_reset || capture != gt_active_capture) {
+        gt_active_capture = capture;
         gt_nsum = 0;
         gt_frames = 0;
         gt_clipped_frames = 0;
@@ -239,8 +247,8 @@ void gt_flip(u32 first_target) {
     if (f.n >= 2 && f.top) {
         DCInvalidateRange(f.top, GT_MARKS * 16);
         OSTime bottom[GT_MARKS];
-        bool ok = true;
-        for (u32 i = 0; i < f.n; i++) {
+        bool ok = f.capture == capture;
+        for (u32 i = 0; ok && i < f.n; i++) {
             if (!f.top[i] || !f.bot[i]) { ok = false; break; }
             bottom[i] = (OSTime)GX2GPUTimeToCPUTime(f.bot[i]);
             if (!bottom[i] || (i && bottom[i] < bottom[i - 1])) { ok = false; break; }
@@ -265,7 +273,7 @@ void gt_flip(u32 first_target) {
             gt_busy = gt_busy + busy;
             gt_frames = gt_frames + 1;
             if (f.clipped) gt_clipped_frames = gt_clipped_frames + 1;
-        } else {
+        } else if (f.capture == capture) {
             gt_rejected_frames = gt_rejected_frames + 1;
             gt_last_end = 0;
         }
@@ -7497,6 +7505,8 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "lightguard") && v <= 1) light_guard_experiment.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "cputime") && v <= 1) g_cpu_timing.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "gputime")) {  // the GPU's own time per pass (gt_mark), in the [prof] lines
+        if (v && !live_gpu_timing.load(std::memory_order_relaxed))
+            gt_capture.fetch_add(1, std::memory_order_relaxed);
         gt_on = v;
         live_gpu_timing.store(v != 0, std::memory_order_relaxed);
     }
@@ -7641,7 +7651,7 @@ static void write_report() {
     }
     memset(ds_churn, 0, sizeof ds_churn);
     ds_built = 0;
-    if (gt_frames && !gt_reset) {  // the GPU's own time per flip, the costliest passes first
+    if (gt_frames && !gt_reset && gt_active_capture == gt_capture.load(std::memory_order_relaxed)) {  // the GPU's own time per flip, the costliest passes first
         const float n = (float)gt_frames;
         auto ms = [&](u64 t) { return (float)OSTicksToMicroseconds(t) / 1000.0f / n; };
         GtSum sum[GT_SUMS];
