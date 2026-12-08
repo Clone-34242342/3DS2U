@@ -787,3 +787,13 @@ driven by the light vector, without skipping attenuation-independent
 Fresnel alpha. Compare mode 1/2/1 on the same installed candidate to
 separate this change from the restored material coverage. No hardware
 speed or image-equivalence result is claimed for this candidate yet.
+
+The installed Indoor Lighting Test loaded 7,785 fragment keys. A live
+draw trace at frame 6369 mapped `62ccd601db210701` to `0x1087`, equal
+to specialized program index 4231. The focused mode 2/1/2 capture
+(`indoor-spot-focused-aba.log`) measured 7.08/8.67/7.09 ms in the
+tagged material intervals and 35.8/35.9/35.9 ms for the overall GPU
+interval. None of the three captures clipped or rejected samples.
+The local timing changed with the switch, but the change moved time
+into neighboring markers and did not improve presentation in that
+replay. Mode 2 was left enabled for the user's live visual check.
