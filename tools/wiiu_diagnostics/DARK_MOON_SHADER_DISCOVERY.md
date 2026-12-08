@@ -772,3 +772,18 @@ in the settled capture. The unclipped follow-up around material
 This figure can include waits at the pass boundaries and profiling overhead.
 The key is already in the older checked-in Dark Moon fragment observations.
 Use the recorded material to inspect exact lighting and combiner semantics.
+
+### Indoor spotlight diagnostic candidate
+
+The shipped index in the LCD-copy test did not contain the exact
+`62ccd601db210701` lookup key. The observed GLSL catalog has historical
+source for it, but the build rejected that catalog on fingerprint mismatch.
+A fresh live material record at frame 28622 supplied the binary state for
+regeneration. The candidate's index maps it to specialized pixel program
+4231, and that program's generated source contains eight early spotlight
+guards. The runtime uses mode 1 by default for Dark Moon (the prior
+distance guard). Mode 2 adds the exact-zero spotlight branch for LUTs
+driven by the light vector, without skipping attenuation-independent
+Fresnel alpha. Compare mode 1/2/1 on the same installed candidate to
+separate this change from the restored material coverage. No hardware
+speed or image-equivalence result is claimed for this candidate yet.
