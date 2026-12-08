@@ -506,7 +506,7 @@ class Controller:
 
     def command(self, action, note=""):
         with self.lock:
-            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'fallback-rendering', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear'):
+            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'frame-cap-bypass', 'fallback-rendering', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear'):
                 if not self.runtime_receiver or not self.runtime_receiver.is_alive() or not self.recorder.runtime_connected:
                     raise RuntimeError("Connect to the running game's debugger first.")
                 commands = {'state-save': 'state save', 'state-load': 'state load', 'state-status': 'state status',
@@ -514,6 +514,9 @@ class Controller:
                             'shader-cache-clear': 'shader-cache clear', 'game-menu': 'quit', 'game-relaunch': 'relaunch'}
                 if action == 'game-speed': command = 'set speed ' + note
                 elif action == 'game-input': command = 'in ' + note
+                elif action == 'frame-cap-bypass':
+                    if note not in ('on', 'off'): raise ValueError('Use frame-cap-bypass on or off')
+                    command = 'set capbypass ' + ('1' if note == 'on' else '0')
                 elif action == 'fallback-rendering':
                     if note not in ('on', 'off'): raise ValueError('Use fallback-rendering on or off')
                     command = 'set uberall ' + ('1' if note == 'on' else '0')
@@ -905,6 +908,17 @@ def gui(controller, hotkey_enabled):
         try: controller.command('game-speed', speed_choice.get()); message.set('Game speed request queued; see runtime log.')
         except (OSError, ValueError, RuntimeError) as exc: message.set(str(exc))
     speed_box.bind("<<ComboboxSelected>>", change_speed)
+    cap_probe = tk.BooleanVar(value=False)
+    def toggle_cap_probe():
+        requested = cap_probe.get()
+        try:
+            controller.command('frame-cap-bypass', 'on' if requested else 'off')
+            message.set('Frame limiter request queued. Check the runtime log for confirmation.')
+        except (OSError, ValueError, RuntimeError) as exc:
+            cap_probe.set(not requested)
+            message.set(str(exc))
+    ttk.Checkbutton(panel, text='Bypass runtime FPS limiter (diagnostic)',
+                    variable=cap_probe, command=toggle_cap_probe).pack(anchor='w', pady=(0, 4))
     fallback_choice = tk.BooleanVar(value=False)
     def toggle_fallback():
         requested = fallback_choice.get()
@@ -1000,7 +1014,7 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_DIR)
     parser.add_argument("--no-hotkeys", action="store_true")
     parser.add_argument("--no-screenshots", action="store_true")
-    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "fallback-rendering", "game-input", "game-menu", "game-relaunch", "shader-cache-clear"))
+    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "frame-cap-bypass", "fallback-rendering", "game-input", "game-menu", "game-relaunch", "shader-cache-clear"))
     parser.add_argument("--note", default="")
     args = parser.parse_args()
     if args.control:

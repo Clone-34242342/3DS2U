@@ -31,6 +31,7 @@ def checked_command(command, allow_renderer=False):
         match = re.fullmatch(r'set nudge ([0-9]{1,3})', command)
         if match and (int(match[1]) <= 50 or int(match[1]) == 100): return command
 
+        if re.fullmatch(r'set capbypass [01]|set directscan [0-3]', command): return command
         if re.fullmatch(r'set diag [0-3]', command): return command
         match = re.fullmatch(r'set diagthread ([0-9]{1,5})', command)
         if match and int(match[1]) <= 65535: return command

@@ -53,6 +53,15 @@ The integrated runtime client accepts only status, thread-list and bounded memor
 
 Validation: real TCP integration tests cover both channels in one folder, markers with both offsets, start/stop and session rotation, runtime reconnect, persistent-owner snapshot requests, operation with an unavailable runtime channel, and disconnect after the Aroma receiver has stopped. A live Cemu test also captured native thread addresses/names and read the running build stamp through the integrated receiver.
 
+## Bypass runtime FPS limiter
+
+Use **Bypass runtime FPS limiter (diagnostic)** or
+`--control frame-cap-bypass --note on` on a compatible runtime. Turn it off
+to restore the ordinary limiter. The debugger output reports the configured
+limit and confirms the change. This bypass leaves game speed and the saved
+render profile alone. Compare `[pace]` presentation counts with
+`[prof]` guest LCD swaps when investigating original game pacing.
+
 ## Force fallback rendering
 
 The unchecked-by-default **Force fallback rendering** checkbox routes fragment draws through the generic fallback for visual comparisons. It is a temporary diagnostic switch, can be very slow, and does not persist as a preference. It does not enable screenshots. Compare the same scene with the switch on and off; restore it to off after testing. A queued request is not proof that the console applied it: confirm the runtime acknowledgement.

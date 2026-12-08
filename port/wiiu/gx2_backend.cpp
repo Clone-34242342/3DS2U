@@ -4166,7 +4166,20 @@ void dyn_res_update() {
 // What goes to a screen is a copy. Aroma draws its notifications, and its plugins their overlays, onto the buffer it is handed on its way
 // to the screen, and the buffers here are kept from frame to frame and only redrawn where and when the game draws: what was written beside
 // the picture stayed for good, letters of a notification in the corner of both screens (four testers, 2026-11-12).
+static std::atomic<unsigned> direct_scan_experiment{0};
 void to_screen(GX2ColorBuffer *from, GX2ScanTarget target) {
+#ifdef RECOMP_RESUMABLE
+    const bool saving_overlay = checkpoint::saving_to_disk() || wiiu::state_loading_visible();
+#else
+    const bool saving_overlay = false;
+#endif
+    const bool chat_overlay = target == GX2_SCAN_TARGET_DRC && wiiu::chat_visible();
+    const bool overlay = saving_overlay || chat_overlay;
+    const unsigned mask = target == GX2_SCAN_TARGET_DRC ? 2 : 1;
+    if (!overlay && (direct_scan_experiment.load(std::memory_order_relaxed) & mask)) {
+        GX2CopyColorBufferToScanBuffer(from, target);
+        return;
+    }
     static GX2ColorBuffer copies[2];
     GX2ColorBuffer &to = copies[target == GX2_SCAN_TARGET_DRC];
     if (to.surface.width != from->surface.width || to.surface.height != from->surface.height || to.surface.format != from->surface.format) {
@@ -4177,13 +4190,6 @@ void to_screen(GX2ColorBuffer *from, GX2ScanTarget target) {
         else GX2InitColorBufferRegs(&to);
     }
     if (to.surface.image) GX2CopySurface(&from->surface, 0, 0, &to.surface, 0, 0);
-#ifdef RECOMP_RESUMABLE
-    const bool saving_overlay = checkpoint::saving_to_disk() || wiiu::state_loading_visible();
-#else
-    const bool saving_overlay = false;
-#endif
-    const bool chat_overlay = target == GX2_SCAN_TARGET_DRC && wiiu::chat_visible();
-    const bool overlay = saving_overlay || chat_overlay;
     static bool visible[2];
     const unsigned screen = target == GX2_SCAN_TARGET_DRC;
     if (overlay != visible[screen]) {
@@ -4387,8 +4393,9 @@ void apply_darkmoon_profile() {
     dyn_low = p.scale;
     dyn_force = p.force;
 }
+static std::atomic<bool> bypass_frame_cap{false};
 void frame_cap_wait() {
-    if (!cap_fps) return;
+    if (!cap_fps || bypass_frame_cap.load(std::memory_order_relaxed)) return;
     static OSTime next;
     const OSTime period = (OSTime)OSSecondsToTicks(1) / cap_fps, now = OSGetSystemTime();
     if (next > now && next - now <= period) {
@@ -7471,6 +7478,7 @@ bool gfx_set(const char *name, u32 v) {
         screen_slice_experiment.store(v != 0, std::memory_order_relaxed);
         LOG("[gx2] screen-slice experiment %s; relaunch to restore already resized targets\n", v ? "enabled" : "disabled");
     }
+    else if (!strcmp(name, "directscan") && v <= 3) direct_scan_experiment.store(v, std::memory_order_relaxed);
     else if (!strcmp(name, "fbuv") && v <= 1) fallback_uv_select.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "fbextra") && v <= 1) { material_extension.store(v != 0, std::memory_order_relaxed); forget_ps = true; }
     else if (!strcmp(name, "fbfast") && v <= 3) {
@@ -7503,6 +7511,11 @@ bool gfx_set(const char *name, u32 v) {
         vc_press_frames = 6;
     } else if (!strcmp(name, "halfss")) half_ss = v;  // a target its transfer scales down is drawn at the smaller size (note_downscaled); from the next one made
     else if (!strcmp(name, "darkreadback") && v <= 1) darkmoon_defer_readback.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "capbypass") && v <= 1) {
+        bypass_frame_cap.store(v != 0, std::memory_order_relaxed);
+        LOG("[pace] runtime limiter %s (configured %u FPS)\n",
+            v ? "bypassed" : "restored", cap_fps);
+    }
     else if (!strcmp(name, "capfps")) cap_fps = v;  // the game's frames a second (frame_cap_wait); 0 for as fast as it goes
     else if (!strcmp(name, "gsshared")) g_gs_shared = v;  // geometry shader runs on two threads (vertex.cpp: gs_run_shared)
     else if (!strcmp(name, "indexcache") && v <= 3) index_range_experiment.store(v, std::memory_order_relaxed);

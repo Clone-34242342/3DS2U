@@ -797,3 +797,20 @@ interval. None of the three captures clipped or rejected samples.
 The local timing changed with the switch, but the change moved time
 into neighboring markers and did not improve presentation in that
 replay. Mode 2 was left enabled for the user's live visual check.
+
+### Runtime limiter experiment
+
+With the runtime cap explicitly set to zero at the indoor prompt, the
+current-scale trace measured 28.6 guest LCD swaps/s and 28.6 compositions/s.
+A temporary 33% render-scale probe did not provide a lower-load test:
+transfer intervals to `18300000` rose to about 70 ms per flip and presentation
+fell to roughly 9 FPS. Restore the previous scale before comparing pacing.
+The probe does not establish Dark Moon's original frame limit.
+
+The recorder's frame-cap bypass diagnostic independently skips the runtime
+limiter without changing the configured cap, guest clock or render mode.
+For the next hardware comparison, select a deliberately low runtime cap
+to confirm the toggle operates, then compare guest swaps and host presents
+in uncapped Fast mode. Direct scanout is a separate, opt-in timing control.
+It retains normal copying for the recorder's chat and save overlays, but
+Aroma may write overlays directly onto the source, so the default stays off.
