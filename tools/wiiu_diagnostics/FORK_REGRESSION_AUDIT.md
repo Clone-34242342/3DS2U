@@ -71,6 +71,8 @@ For an individual disputed fix, compare `git show --remerge-diff <merge>` with `
 
 Build inputs are the US `0004000000030800` base, original update `0004000E00030800` revision 3152 (1.2.1), and no DLC. Use the canonical Wii U base title ID `000500001D030800` at v0. The test output uses the common runtime with the save-service lifecycle fix, a classic factory module, newly precompiled SD shader input, generated course-music ranges, per-file read-ahead and an opt-in A/V timing marker.
 
+The runtime linked for this candidate contains the Wii U room worker, the console identity provider, and room registration. Source inspection confirms priority 14, per-console identity and the original game name in the room list. Mario Kart 7 also retains recent-beacon passive discovery. MH4U’s early-game receive override remains scoped to MH4U. Offline UDS IPC, room wire encoding, and Wii U UDP adapter tests passed on the host. A two-player race start still requires a console replay.
+
 For a hardware comparison, run the same track through lap three with the same output resolution, save/backend and timing flags. First run with wireless disabled and record the worst frame intervals, late audio callbacks and normal/final stream read results. Then repeat with a controlled room session and confirm the Wii U logs room worker priority 14 and remains connected from kart selection through race start and lap three. A fresh base install is needed on the tested Wii U, where the canonical Mario Kart 7 base was absent from both the NAND and USB listings.
 
 ## Follow-through
