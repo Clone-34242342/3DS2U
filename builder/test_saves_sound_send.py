@@ -22,6 +22,7 @@ def array_of(data):
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, HERE)
+sys.path.insert(0, str(Path(HERE).parent / "tools"))
 
 import covers  # noqa: E402
 import jingle  # noqa: E402
@@ -208,12 +209,15 @@ try:
                 raise ftplib.error_perm('550 exists')
             self.tree[path] = None
 
-        def storbinary(self, cmd, f, blocksize, callback):
+        def storbinary(self, cmd, f, blocksize=8192, callback=lambda data: None):
             data = f.read()
             self.tree[cmd[5:]] = data
             if self.fail_transfer:
                 raise OSError('connection lost during transfer')
             callback(data)
+
+        def nlst(self, path):
+            return [name for name, _ in self.mlsd(path)]
 
         def mlsd(self, path):
             if path not in self.tree:
@@ -319,6 +323,27 @@ try:
     FakeFTP.fail_transfer = False
     assert wiiu_ftp.send(shaders, '10.0.0.2', shader_inbox=True) == inbox + '/shaders-test'
     assert FakeFTP.tree[inbox + '/shaders-test/manifest.json'] == b'{}'
+
+    # A native update carries only its own title's preview assets.
+    catalog = Path(wup).parent / '3DS2U/wup-icons'
+    catalog.mkdir(parents=True)
+    icon = b'SMDH' + bytes(0x36c0 - 4)
+    (catalog / '1d055f00.smdh').write_bytes(icon)
+    (catalog / '1d055f00.banner.bin').write_bytes(b'CBMD example')
+    (catalog / '1d030800.smdh').write_bytes(icon)
+    tmd = bytearray(0xb04 + 0x30)
+    struct.pack_into('>I', tmd, 0, 0x10004)
+    struct.pack_into('>Q', tmd, 0x18c, 0x0005000E1D055F00)
+    struct.pack_into('>H', tmd, 0x1de, 1)
+    (Path(wup) / 'title.tmd').write_bytes(tmd)
+    assert wiiu_ftp.send(wup, '10.0.0.2') == final
+    remote = '/fs/vol/external01/3DS2U/wup-icons/'
+    assert FakeFTP.tree[remote + '1d055f00.smdh'] == icon
+    assert FakeFTP.tree[remote + '1d055f00.banner.bin'] == b'CBMD example'
+    assert remote + '1d030800.smdh' not in FakeFTP.tree
+    (catalog / '1d055f00.banner.bin').write_bytes(b'CBMD replaced')
+    assert wiiu_ftp.send(wup, '10.0.0.2') == final
+    assert FakeFTP.tree[remote + '1d055f00.banner.bin'] == b'CBMD replaced'
 
     assert wiiu_ftp.check('10.0.0.2').startswith('The Wii U answers')
     try:

@@ -4,6 +4,7 @@ card's install folder, where WUP Installer GX2 finds it, and a copy there alread
 import ftplib
 import os
 import posixpath
+from pathlib import Path
 from uuid import uuid4
 
 ROOTS = ('/fs/vol/external01', '/sd')  # where an FTP server on the Wii U puts its SD card
@@ -62,6 +63,54 @@ def clear_staging(ftp, path):
         ftp.rename(path, posixpath.join(parent, f'.{name.lstrip(".")}.stale-{uuid4().hex[:12]}'))
 
 
+def publish_home_catalog(ftp, root, folder):
+    """Send the packaged title's HOME assets before exposing its installer."""
+    catalog = Path(folder).parent / '3DS2U' / 'wup-icons'
+    if not catalog.is_dir():
+        return
+    from wup_safety import wup_title_id
+    try:
+        title = wup_title_id(folder)
+    except ValueError as error:
+        raise SendError(str(error)) from None
+    if title >> 32 not in (0x00050000, 0x0005000e) or (title >> 24) & 0xff not in (0x1d, 0x1e):
+        return
+    stem = f'{title & 0xffffffff:08x}'
+    icon = catalog / (stem + '.smdh')
+    if not icon.is_file():
+        return
+    with icon.open('rb') as stream:
+        if icon.stat().st_size != 0x36c0 or stream.read(4) != b'SMDH':
+            raise SendError('The 3DS HOME icon is invalid.')
+
+    parent = root
+    for segment in ('3DS2U', 'wup-icons'):
+        parent = posixpath.join(parent, segment)
+        if not directory_exists(ftp, parent):
+            ftp.mkd(parent)
+    existing = {posixpath.basename(name) for name in ftp.nlst(parent)}
+    for extension in ('.banner.bin', '.logo.bin', '.smdh'):
+        source = catalog / (stem + extension)
+        if not source.is_file():
+            continue
+        target = posixpath.join(parent, source.name)
+        scratch = posixpath.join(parent, '.' + source.name + '-' + uuid4().hex[:12])
+        previous = scratch + '.previous'
+        with source.open('rb') as stream:
+            ftp.storbinary('STOR ' + scratch, stream)
+        replacing = source.name in existing
+        if replacing:
+            ftp.rename(target, previous)
+        try:
+            ftp.rename(scratch, target)
+        except FTP_ERRORS:
+            if replacing:
+                ftp.rename(previous, target)
+            raise
+        if replacing:
+            ftp.delete(previous)
+
+
 def send(folder, host, progress=None, cancelled=None, *, shader_inbox=False):
     """Publish a WUP or its separately staged shader package on the console SD card."""
     files = []
@@ -116,6 +165,8 @@ def send(folder, host, progress=None, cancelled=None, *, shader_inbox=False):
                 ftp.storbinary('STOR ' + target, f, blocksize=256 * 1024, callback=sent)
         if cancelled and cancelled():
             raise SendError('Stopped.')
+        if not shader_inbox:
+            publish_home_catalog(ftp, root, folder)
         replacing = directory_exists(ftp, final)
         ftp.cwd(install)
         if replacing:

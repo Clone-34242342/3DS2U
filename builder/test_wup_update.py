@@ -105,6 +105,20 @@ class UpdateTests(unittest.TestCase):
      u.make_update(base, root/'wrong-update', 'binary', base_manifest=manifest, contract='a'*64)
     self.assertEqual(writer.call_count, 1)
 
+ def test_update_can_recover_art_missing_from_installed_base(self):
+  with tempfile.TemporaryDirectory() as d:
+   root = Path(d)
+   base, manifest = self.fixture(root)
+   banner = base/'content/exefs_banner.bin'
+   banner.write_bytes(b'CBMD artwork')
+   out = root/'art-update'
+   u.make_update(base, out, 'binary', base_manifest=manifest, contract='a'*64)
+   self.assertEqual((out/'content'/banner.name).read_bytes(), banner.read_bytes())
+   u.remember_base(manifest, base, 0x000500001d054500, contract='a'*64)
+   banner.write_bytes(b'changed artwork')
+   with self.assertRaisesRegex(ValueError, 'exefs_banner.bin'):
+    u.make_update(base, root/'changed-art', 'binary', base_manifest=manifest, contract='a'*64)
+
  def test_update_payload_settings_links_and_roundtrip(self):
   import json,subprocess
   with tempfile.TemporaryDirectory() as d:
