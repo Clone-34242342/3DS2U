@@ -5731,7 +5731,7 @@ static bool gx2_persist(checkpoint::Image &im) {
             restore_context(); draw_done(); DCInvalidateRange(linear.image,size);
             a.raw(linear.image,size); free(linear.image); linear.image=nullptr;
         } else {
-            auto pixels = im.copy_bytes(nullptr,size);
+            auto pixels = im.copy_bytes(nullptr,size,linear.alignment);
             if (!pixels) return false;
             a.raw(pixels->data,size);
             if (!a.ok) return false;
@@ -5741,12 +5741,11 @@ static bool gx2_persist(checkpoint::Image &im) {
                 const u32 pins = p->checkpoint_pins;
                 *p = *metadata; p->checkpoint_pins = pins;
                 GX2Surface from = linear;
-                from.image = memalign(from.alignment,from.imageSize);
-                if (!from.image) FATAL("no memory for restored GPU upload\n");
-                memcpy(from.image,pixels->data,from.imageSize); DCFlushRange(from.image,from.imageSize);
+                from.image = pixels->data;
+                DCFlushRange(from.image,from.imageSize);
                 GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,from.image,from.imageSize);
                 GX2CopySurface(&from,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
-                restore_context(); draw_done(); free(from.image);
+                restore_context(); draw_done();
             };
             upload(); // Allocate/upload before any guest state is changed.
             im.restore.push_back(upload);

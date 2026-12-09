@@ -409,6 +409,12 @@ void pump() {
             audio::checkpoint_clear_output();
             g_3dii_state_status = from_file ? 5 : 2;
             OSReport("[state] LOADED session checkpoint: %u bytes\n", g_3dii_state_bytes);
+            if (from_file) {
+                // The file is the persistent slot. Keeping its reconstructed
+                // RAM/GPU image after commit blocks the next save on MEM2.
+                slot.reset();
+                slot_available.store(false, std::memory_order_release);
+            }
         }
     }
     check_shared_heap("after checkpoint operation");

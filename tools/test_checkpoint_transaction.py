@@ -174,6 +174,7 @@ int main(int argc, char **argv) {
  hold_writer=false;checkpoint::finish_pending_write();
  cpu=987;gpu=654;ram[3]=19;
  checkpoint::pump();assert(g_3dii_state_status==5&&cpu==123&&gpu==456&&ram[3]==71);
+ assert(checkpoint::Image::Bytes::live==0); // published file state must release reconstruction buffers
  command(3);
  FILE*f=fopen((g_save_base+"/checkpoint.bin").c_str(),"r+b");assert(f);fseek(f,-1,SEEK_END);int ch=fgetc(f);fseek(f,-1,SEEK_END);fputc(ch^1,f);fclose(f);
  cpu=111;gpu=222;ram[3]=33;command(5);
