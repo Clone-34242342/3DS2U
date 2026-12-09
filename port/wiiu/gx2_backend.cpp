@@ -5805,11 +5805,6 @@ static bool gx2_persist(checkpoint::Image &im) {
         });
     }
     if (!a.ok) return false;
-    if (!a.reading) {
-        auto *stream=im.archive;im.archive=nullptr;
-        const bool result=gx2_checkpoint(im);im.archive=stream;
-        return result;
-    }
     return im.ok;
 }
 

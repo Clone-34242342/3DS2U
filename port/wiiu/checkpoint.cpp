@@ -155,7 +155,7 @@ void finish_pending_write() {
     // Called explicitly before filesystem/log shutdown; _exit skips destructors.
     if(disk_worker.joinable())disk_worker.join();
 }
-static std::unique_ptr<Image> save_persistent() {
+static bool save_persistent() {
     if (disk_worker.joinable()) disk_worker.join();
 #ifdef __WIIU__
     wiiu::save_flush(true);
@@ -164,7 +164,8 @@ static std::unique_ptr<Image> save_persistent() {
     Archive stream(nullptr,false);im->archive=&stream;
     const bool captured=persistent_capture(*im);
     detach_archive(*im);
-    if (!captured || !stream.ok || !im->ok) return {};
+    if (!captured || !stream.ok || !im->ok) return false;
+    g_3dii_state_bytes=static_cast<u32>(stream.bytes);
     auto h=state_header();h.size=stream.bytes;
     auto path=state_path();
 #ifdef __WIIU__
@@ -227,7 +228,7 @@ static std::unique_ptr<Image> save_persistent() {
         disk_result.store(ok ? 1 : disk_cancel.load(std::memory_order_acquire) ? 2 : -1,std::memory_order_release);
         disk_writing.store(false,std::memory_order_release);
     });
-    return im;
+    return true;
 }
 static std::unique_ptr<Image> load_persistent() {
     const auto started=std::chrono::steady_clock::now();
@@ -251,11 +252,11 @@ static std::unique_ptr<Image> load_persistent() {
 bool has_state() { return slot_available.load(std::memory_order_acquire) || disk_available.load(std::memory_order_acquire); }
 const char *result_message() {
     if (saving_to_disk()) return "SAVING TO STORAGE...";
-    if (disk_result.load()==-1) return "STORAGE SAVE FAILED; RAM STATE RETAINED";
+    if (disk_result.load()==-1) return "STORAGE SAVE FAILED; GAME UNCHANGED";
     switch (g_3dii_state_status) {
     case 1: return "SESSION STATE SAVED";
     case 2: return "SESSION STATE LOADED";
-    case 4: return disk_result.load()==1 ? "STATE SAVED TO STORAGE AND RAM" : "STATE CAPTURED IN RAM";
+    case 4: return disk_result.load()==1 ? "STATE SAVED TO STORAGE" : "SAVING TO STORAGE...";
     case 5: return "STATE LOADED FROM FILE";
     case 0x80000006: return "STATE FILE FAILED: SEE DIAGNOSTIC LOG";
     case 0x80000002: return "SAVE FAILED: UNSUPPORTED SERVICE OR APPLET";
@@ -354,10 +355,8 @@ void pump() {
 #endif
     if (command == 4) {
         slot.reset();slot_available.store(false,std::memory_order_release);g_3dii_state_bytes=0;
-        slot=save_persistent();
-        slot_available.store(bool(slot),std::memory_order_release);
-        g_3dii_state_status=slot ? 4 : 0x80000006;
-        if(slot)g_3dii_state_bytes=slot->bytes;
+        const bool captured=save_persistent();
+        g_3dii_state_status=captured ? 4 : 0x80000006;
     } else if (command == 1) {
         disk_result=0;
         // One physical RAM slot. Keeping the old 153 MiB image while building

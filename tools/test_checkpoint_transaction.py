@@ -166,13 +166,14 @@ int main(int argc, char **argv) {
  hold_writer=true;writer_entered=false;
  command(4);assert(g_3dii_state_status==4);wait_true(writer_entered);
  assert(checkpoint::saving_to_disk());
+ assert(checkpoint::Image::Bytes::live==0); // file capture does not retain a GPU/RAM slot
  cpu=987;gpu=654;ram[3]=19;command(2);
- assert(g_3dii_state_status==2&&cpu==123&&gpu==456&&ram[3]==71);
- assert(checkpoint::saving_to_disk()); // restore didn't wait for the deliberately blocked writer
+ assert(checkpoint::saving_to_disk()&&cpu==987&&gpu==654&&ram[3]==19);
+ // A file load waits until publication instead of restoring from a duplicate RAM image.
  cpu=888;ram[3]=27; // changing live RAM must not alter the pending file
- hold_writer=false;checkpoint::finish_pending_write();command(3); // discard all RAM checkpoint ownership
+ hold_writer=false;checkpoint::finish_pending_write();
  cpu=987;gpu=654;ram[3]=19;
- command(5);assert(g_3dii_state_status==5&&cpu==123&&gpu==456&&ram[3]==71);
+ checkpoint::pump();assert(g_3dii_state_status==5&&cpu==123&&gpu==456&&ram[3]==71);
  command(3);
  FILE*f=fopen((g_save_base+"/checkpoint.bin").c_str(),"r+b");assert(f);fseek(f,-1,SEEK_END);int ch=fgetc(f);fseek(f,-1,SEEK_END);fputc(ch^1,f);fclose(f);
  cpu=111;gpu=222;ram[3]=33;command(5);
@@ -187,12 +188,12 @@ int main(int argc, char **argv) {
  cpu=111;gpu=222;ram[3]=33;command(5);
  assert((g_3dii_state_status&0x80000000)&&cpu==111&&gpu==222&&ram[3]==33); // corrupt file never partially restores
 
- // A failed storage write must retain a usable RAM checkpoint.
+ // A failed storage write must not expose a partial state or crash.
  g_save_base += "/missing-folder";cpu=432;gpu=876;ram[3]=54;
  command(4);checkpoint::finish_pending_write();
- assert(std::string(checkpoint::result_message()).find("RAM STATE RETAINED")!=std::string::npos);
+ assert(std::string(checkpoint::result_message()).find("STORAGE SAVE FAILED")!=std::string::npos);
  cpu=1;gpu=2;ram[3]=3;command(2);
- assert(g_3dii_state_status==2&&cpu==432&&gpu==876&&ram[3]==54);
+ assert((g_3dii_state_status&0x80000000)&&cpu==1&&gpu==2&&ram[3]==3);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='checkpoint-transaction-') as tmp:
@@ -205,4 +206,4 @@ with tempfile.TemporaryDirectory(prefix='checkpoint-transaction-') as tmp:
                     '-I'+str(p),'-I'+str(RUNTIME),str(p/'test.cpp'),
                     str(ROOT/'port/wiiu/checkpoint.cpp'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test'),str(p)],check=True)
-print('PASS: CPU/RAM/GPU rollback, pinned handle identity, preflight rejection, 20 replacement saves/loads without overlapping payloads, memory-budget rejection, chunked restore, discard and non-Kirby title availability')
+print('PASS: RAM rollback, persistent file restore without duplicate RAM slot, preflight rejection, memory budget, and corrupt-file protection')

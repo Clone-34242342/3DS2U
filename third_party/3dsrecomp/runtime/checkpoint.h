@@ -55,6 +55,13 @@ struct Image {
     Image() { restore.reserve(4096); validate.reserve(512); }
     template<class T> void take(T &value) {
         if (!ok) return;
+        // A persistent save is restored from its file. Retaining a second RAM
+        // copy here can exhaust MEM2 before the GPU surfaces are serialized.
+        if (archive && archive->buffering()) {
+            archive->io(value);
+            ok = archive->ok;
+            return;
+        }
         if (archive) {
             auto saved = std::make_shared<T>(value);
             archive->io(*saved);
@@ -88,13 +95,7 @@ struct Image {
                 size_t part=std::min<size_t>(size-at,64u<<10);
                 archive->raw((u8*)ptr+at,part);
                 if (!archive->ok) { ok=false; return; }
-                auto saved=archive->staged.back();bytes+=part;
-                restore.push_back([target=(u8*)ptr+at,saved,part] {
-                    memcpy(target,saved->data(),part);
-#ifdef __WIIU__
-                    DCFlushRange(target,part);
-#endif
-                });
+                bytes+=part;
                 at+=part;
             }
             return;
