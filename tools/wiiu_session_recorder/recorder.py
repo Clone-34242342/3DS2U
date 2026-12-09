@@ -94,6 +94,7 @@ class Recorder:
         self.runtime_frame = None
         self.runtime_frame_observed_at = None
         self.runtime_pending = ""
+        self.shader_capture = None
         self.lock = threading.Lock()
         self.connected = False
         self.last_data = None
@@ -169,6 +170,7 @@ class Recorder:
                 self.runtime_last_data = None
                 self.runtime_frame = self.runtime_frame_observed_at = None
                 self.runtime_pending = ""
+                self.shader_capture = None
 
     def receive_runtime(self, data):
         if not data:
@@ -179,6 +181,9 @@ class Recorder:
             lines = self.runtime_pending.split("\n")
             self.runtime_pending = lines.pop()[-4096:]
             for line in lines:
+                if line.startswith(("MISSB ", "MISS ", "MISSE")):
+                    self.receive_shader_capture(line)
+                    continue
                 match = re.search(r'\[st\] frame (\d+)', line)
                 if match:
                     self.runtime_frame = int(match[1])
@@ -187,6 +192,33 @@ class Recorder:
                 self.runtime_log.write(data)
                 self.runtime_log.flush()
                 self.runtime_bytes += len(data)
+
+    def receive_shader_capture(self, line):
+        # Only commit complete batches. A dropped connection cannot leave a half record on disk.
+        header = re.fullmatch(r"MISSB ([0-9a-f]{16}) ([0-9]{1,7})", line)
+        if header:
+            program, size = header.group(1), int(header.group(2))
+            self.shader_capture = (program, size, bytearray()) if self.runtime_log and 0 < size <= 2 * 1024 * 1024 else None
+            return
+        if self.shader_capture is None:
+            return
+        program, size, capture = self.shader_capture
+        if line == "MISSE":
+            self.shader_capture = None
+            if len(capture) == size and self.runtime_log:
+                folder = self.session / "shader-reports" / program
+                folder.mkdir(parents=True, exist_ok=True)
+                with (folder / "shader_misses.bin").open("ab") as target:
+                    target.write(capture)
+                self.event("shader_capture", program=program, bytes=size)
+            return
+        payload = line.removeprefix("MISS ")
+        if not re.fullmatch(r"(?:[0-9a-f]{2}){1,512}", payload):
+            self.shader_capture = None
+            return
+        capture.extend(bytes.fromhex(payload))
+        if len(capture) > size:
+            self.shader_capture = None
 
     def flush(self):
         with self.lock:
@@ -225,6 +257,7 @@ class Recorder:
             (path / name).chmod(0o600)
 
     def _stop(self):
+        self.shader_capture = None
         self.event("stopped")
         self.log.close()
         self.runtime_log.close()

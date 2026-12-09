@@ -519,5 +519,8 @@
   "Move down": "아래로",
   "Move the mod up": "모드를 위로 이동",
   "Move the mod down": "모드를 아래로 이동",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "모드는 위에서 아래로 적용됩니다. 두 모드가 같은 파일을 바꾸면 아래에 있는 모드가 우선합니다."
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "모드는 위에서 아래로 적용됩니다. 두 모드가 같은 파일을 바꾸면 아래에 있는 모드가 우선합니다.",
+  "Wii U shader report": "Wii U 셰이더 보고서",
+  "Import a capture from a slow scene": "느려지는 장면의 캡처 가져오기",
+  "Clear": "지우기"
 }

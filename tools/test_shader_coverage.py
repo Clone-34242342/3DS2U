@@ -1,7 +1,7 @@
 """Missing input states fail even when a shader pack still has programs."""
 from pathlib import Path
 import json,struct,tempfile,unittest
-from shader_coverage import check,fnv64
+from shader_coverage import check, fnv64, write_geometry_report
 
 class CoverageTests(unittest.TestCase):
     def fixture(self,root,states,entries):
@@ -36,5 +36,27 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'coverage regression'):check(logs,out,p)
             p.write_bytes(bytes(8)+struct.pack('<I',8))
             with self.assertRaisesRegex(ValueError,'pipeline fragment'):check(logs,out,p)
+
+    def test_geometry_report_uses_final_index_and_ranks_hardware_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            index = struct.pack('>8I', 0x53484458, 1, 0, 1, 0, 0, 0, 0)
+            (output / 'shaders.idx').write_bytes(index + struct.pack('>QII', 1, 0, 0))
+            (output / 'geometry-translation.tsv').write_text(
+                'key\tcpu_ms\tvertices\tdraws\ttranslation\n'
+                '0000000000000001\t5.5\t90\t1\tgenerated\n'
+                '0000000000000002\t20.0\t120\t2\tgenerated\n'
+                '0000000000000003\t80.0\t300\t3\tuncaptured\n')
+            trace = output / 'runtime.log'
+            trace.write_text(
+                '38 [geometry-gpu] key 0000000000000001 draws 2 instances 40\n'
+                '60 [geometry-gpu] key 0000000000000001 draws 3 instances 80\n'
+                '60 [geometry-gpu] key 0000000000000004 draws 1 instances 10\n')
+            report = write_geometry_report(output, trace)
+            rows = report['variants']
+            self.assertEqual(rows[-1]['recorded_gpu_instances'], 120)
+            self.assertEqual(report['runtime_gpu_submissions'][-1]['draws'], 1)
+            self.assertEqual([row['outcome'] for row in rows],
+                             ['uncaptured', 'removed_during_pack_validation', 'packed'])
 
 if __name__=='__main__':unittest.main()

@@ -977,6 +977,17 @@ static void preload_romfs_warm_ranges() {
         (unsigned long long)((real_ns() - started) / 1000000));
 }
 
+static std::atomic<bool> romfs_warm_enabled{true};
+static std::atomic<u32> romfs_warm_hits{0}, romfs_warm_bypasses{0};
+
+void set_romfs_warm_enabled(bool enabled) {
+    romfs_warm_enabled.store(enabled, std::memory_order_relaxed);
+    LOG("[romfs-warm] %s; previous interval: %u hits, %u bypassed matches\n",
+        enabled ? "enabled" : "bypassed",
+        romfs_warm_hits.exchange(0, std::memory_order_relaxed),
+        romfs_warm_bypasses.exchange(0, std::memory_order_relaxed));
+}
+
 static bool read_romfs_warm_range(void* dst, u64 offset, u32 size) {
     if (romfs_warm_ranges.empty()) return false;
     auto it = std::upper_bound(romfs_warm_ranges.begin(), romfs_warm_ranges.end(), offset,
@@ -1027,6 +1038,11 @@ static bool read_track_music_header(void *dst, u64 offset, u32 size) {
     --it;
     const u64 inside = offset - it->offset;
     if (inside > it->bytes.size() - size) return false;
+    if (!romfs_warm_enabled.load(std::memory_order_relaxed)) {
+        romfs_warm_bypasses.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    romfs_warm_hits.fetch_add(1, std::memory_order_relaxed);
     memcpy(dst, it->bytes.data() + inside, size);
     return true;
 }
@@ -1301,6 +1317,7 @@ struct FileSession : Service {
 #endif
             bool cached = false;
             run_blocked(*ipc.lk, [&] {
+            const GuestWriteScope writing(dst, len);
             auto io_began = std::chrono::steady_clock::now();
             if (romfs) {
 #ifdef ROMFS_WIIU_WORKERS
@@ -1496,7 +1513,7 @@ struct DirSession : Service {
             while (n < count && pos < entries.size()) {
                 auto &e = entries[pos++];
                 u32 a = dst + n * 0x228;
-                memset(gptr(a), 0, 0x228);
+                guest_memset(a, 0, 0x228);
                 std::string name = e.path().filename().string();
                 for (size_t i = 0; i < name.size() && i < 0x105; i++) w16(a + 2 * (u32)i, (u8)name[i]);
                 std::string stem = e.path().stem().string(), ext = e.path().extension().string();
@@ -2289,7 +2306,7 @@ struct FsUser : Service {
             break;
         case 0x082E:  // GetProductInfo(process id)
             ipc.ok(6);
-            memset(gptr(ipc.buf + 8), 0, 16);
+            guest_memset(ipc.buf + 8, 0, 16);
             break;
         case 0x082F:  // GetProgramLaunchInfo
             ipc.ok(5);

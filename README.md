@@ -89,6 +89,22 @@ a custom Wii U Menu icon still takes precedence.
 
 [creeper88-boy](https://github.com/creeper88-boy) created the [Builder redesign, Dutch localization and desktop features](https://github.com/J-Glitch2502/3dii-u/pull/110). [Clone-34242342 (Little_mac)](https://github.com/Clone-34242342) contributed the [Wii U networking, rendering, native update and Proton work](https://github.com/J-Glitch2502/3dii-u/pull/54).
 
+## Reporting slow graphics on Wii U
+
+If you hit a slow scene, please share the folder for that game under
+`SD:/3DS2U/shader-reports/`. It contains `shader_misses.bin` when the
+runtime discovers missing shaders and `shader_profile.log` with the game and
+build IDs, shader-pack ID, and rendering counters. Include the game region,
+the scene, and how to reproduce the slowdown. Give the game about ten seconds
+to flush the capture, or return to the Wii U Menu normally.
+
+With the Wii U Session Recorder running, share the corresponding recording
+instead. The runtime connection collects shader misses automatically alongside
+the timing log. For a public issue, describe the slowdown first and share raw
+shader captures privately with a developer because they can contain game shader
+programs.
+
+
 ## Working on it
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) explains how a dump becomes a WUP, and what each part of the code does.

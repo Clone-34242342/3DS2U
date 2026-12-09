@@ -519,5 +519,8 @@
   "Move down": "Nach unten",
   "Move the mod up": "Mod nach oben verschieben",
   "Move the mod down": "Mod nach unten verschieben",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mods werden von oben nach unten angewendet: Ändern zwei dieselbe Datei, gewinnt der untere."
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mods werden von oben nach unten angewendet: Ändern zwei dieselbe Datei, gewinnt der untere.",
+  "Wii U shader report": "Wii-U-Shaderbericht",
+  "Import a capture from a slow scene": "Eine Aufnahme aus einer langsamen Szene importieren",
+  "Clear": "Leeren"
 }

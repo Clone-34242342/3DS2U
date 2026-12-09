@@ -929,6 +929,7 @@ class App(QObject):
     outputFormat, homebrewParts = _p(str, 'outputFormat'), _p(str, 'homebrewParts')
     launcherShaderStorage = _p(str, 'launcherShaderStorage')
     compileShaderMisses = _p(bool, 'compileShaderMisses')
+    shaderReport = _p(str, 'shaderReport')
     wupUpdateParts = _p(str, 'wupUpdateParts')
     wupBaseVersion = _p(int, 'wupBaseVersion')
     wupUpdateVersion = _p(int, 'wupUpdateVersion')
@@ -969,6 +970,7 @@ class App(QObject):
         if not self.st.get('keys'):
             self.st['keys'] = decrypt.KEYS_DEFAULT
         decrypt.use_keys(self.st['keys'])
+        self._shader_reports = {}
         self.game = self.update = self.dlc = self.art = self.icon_art = None  # the banner art and the icon art are paths
         self.mod_list = []  # the game's mods, in the order they go on: dict(path, on, what)
         self.bezel = None  # the GamePad's picture beside the screens, a path
@@ -1002,7 +1004,7 @@ class App(QObject):
                        note='Pick one of your 3DS games to start. The builder reads its name and icon, and asks about its update and DLC.',
                        updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, mods=[], artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        launcherShaderStorage=self.st.get('launcher_shader_storage') if self.st.get('launcher_shader_storage') in pipeline.launcher_shaders.DEVICES else pipeline.launcher_shaders.DEFAULT_DEVICE,
-                       compileShaderMisses=self.st.get('compile_shader_misses', True),
+                       compileShaderMisses=self.st.get('compile_shader_misses', True), shaderReport='',
                        otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew','launcher-shaders','launcher-module','launcher-both') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
                        buildName='', queueItems=[], queuePending=0, queueRunning=False,
@@ -1488,7 +1490,7 @@ class App(QObject):
             output_format = 'wup'
         elif self.homeMenu:
             output_format = self.st.get('output_format', 'wup')
-        self.set(hasGame=True, homeMenu=home, outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
+        self.set(hasGame=True, homeMenu=home, shaderReport=self._shader_reports.get(d.title_id, ''), outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form', coverChoices=[], coverState='')
         self.restoring = True  # cleared and filled again from what's remembered, which stays as it is
         try:
@@ -2636,6 +2638,29 @@ class App(QObject):
             self.st['otp'] = p
             self.refresh_files()
 
+    @Slot()
+    def chooseShaderReport(self):
+        if not self.game or self._s['building']:
+            return
+        title = f'{self.game.title_id:016x}'
+        card = self.st.get('card', '')
+        start = os.path.join(card, '3DS2U', 'shader-reports') if card else ''
+        selected = QFileDialog.getExistingDirectory(None, f'Choose shader report folder {title}', self.shaderReport or start)
+        if not selected:
+            return
+        folder = os.path.normpath(selected)
+        if os.path.basename(folder).lower() != title:
+            self.tell('Choose the matching shader report', f'Select the shader-report folder named {title}.', 'warn')
+            return
+        self._shader_reports[self.game.title_id] = folder
+        self.set(shaderReport=folder)
+
+    @Slot()
+    def clearShaderReport(self):
+        if self.game and not self._s['building']:
+            self._shader_reports.pop(self.game.title_id, None)
+            self.set(shaderReport='')
+
     @Slot(str)
     def setLauncherShaderStorage(self, value):
         if value in pipeline.launcher_shaders.DEVICES:
@@ -3057,6 +3082,8 @@ class App(QObject):
         card = self._s['target'] == 'card'
         argv += ['--game', self.game.path, '--output-format', self._s['outputFormat'],
                  '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys']]
+        if self.shaderReport:
+            argv += ['--runtime-shader-report', self.shaderReport]
         if self._s['outputFormat'] in ('wup', 'wup-update'): argv += ['--otp', self.st['otp']]
         if self._s['outputFormat'] == 'wup' or (self._s['outputFormat'] == 'homebrew' and not partial):
             argv += ['--sd-first-shaders', '--launcher-shader-storage', self._s['launcherShaderStorage']]

@@ -144,6 +144,9 @@ static void detach_archive(Image &im) {
 static std::atomic<bool> disk_writing{false};
 static std::atomic<int> disk_result{0};
 static std::atomic<bool> disk_cancel{false};
+#ifdef __WIIU__
+static std::atomic<bool> preparing_save_storage{false};
+#endif
 bool saving_to_disk() { return disk_writing.load(std::memory_order_acquire); }
 static std::thread disk_worker;
 struct JoinDiskWorker { ~JoinDiskWorker() { if(disk_worker.joinable())disk_worker.join(); } };
@@ -164,6 +167,9 @@ static std::unique_ptr<Image> save_persistent() {
     if (!captured || !stream.ok || !im->ok) return {};
     auto h=state_header();h.size=stream.bytes;
     auto path=state_path();
+#ifdef __WIIU__
+    preparing_save_storage.store(true, std::memory_order_release);
+#endif
     disk_cancel=false;disk_result=0;disk_writing.store(true,std::memory_order_release);
     disk_worker=std::thread([chunks=std::move(stream.staged),path,h]() mutable {
 #ifdef CHECKPOINT_TEST_WORKER_GATE
@@ -176,7 +182,9 @@ static std::unique_ptr<Image> save_persistent() {
         const auto temporary=path+".new",backup=path+".bak";
         const char *phase="open";u64 written=0,flushed=0;int io_error=0;
 #ifdef __WIIU__
-        if(!wiiu::ensure_save_capacity(temporary,sizeof h+h.size)) {
+        const bool capacity_ready = wiiu::ensure_save_capacity(temporary, sizeof h + h.size);
+        preparing_save_storage.store(false, std::memory_order_release);
+        if (!capacity_ready) {
             LOG("[state-file] save storage could not grow for %llu bytes; current state retained\n",(unsigned long long)(sizeof h+h.size));
             disk_result.store(-1,std::memory_order_release);disk_writing.store(false,std::memory_order_release);return;
         }
@@ -308,7 +316,13 @@ void pump() {
 #endif
     // A RAM restore only reads immutable snapshot buffers shared with the writer.
     // Disk reconstruction and replacement captures still wait for publication.
-    if (saving_to_disk() && !(command==2 && slot)) {
+    bool can_restore_in_memory = command == 2 && slot;
+#ifdef __WIIU__
+    // Native quota preparation can monopolize FSA while the card thread holds
+    // a shared checkpoint gate. Wait to request exclusive access until it ends.
+    can_restore_in_memory &= !preparing_save_storage.load(std::memory_order_acquire);
+#endif
+    if (saving_to_disk() && !can_restore_in_memory) {
         if (command==4) {
             disk_cancel.store(true,std::memory_order_release);
             unsigned empty=0;

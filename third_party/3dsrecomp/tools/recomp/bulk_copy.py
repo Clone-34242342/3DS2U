@@ -32,7 +32,13 @@ def copy32_fastpath(start, writes_vf=True):
     if (r0 <= 0xffffffffu - bytes && r1 <= 0xffffffffu - bytes &&
         (r0 + bytes <= r1 || r1 + bytes <= r0) &&
         (r0 + bytes <= r13 || (r13 <= 0xffffffdfu && r0 >= r13 + 32u))) {
+#ifdef RECOMP_VRAM_PROBE
+      probe_vram_write(r0, bytes, 1);
+#endif
       __builtin_memcpy(M + r0, M + r1, bytes);
+#ifdef RECOMP_VRAM_PROBE
+      probe_vram_write(r0, bytes, 0);
+#endif
       r3 = RD32(r1 + bytes - 32u);
       r0 += bytes; r1 += bytes; r2 -= bytes;
       cf = 0; %s

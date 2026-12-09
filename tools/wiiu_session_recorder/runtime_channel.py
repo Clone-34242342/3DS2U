@@ -117,6 +117,7 @@ class RuntimeReceiver(threading.Thread):
                             last_poll = now
                         if now - last_threads >= 30:
                             send('ps')
+                            send('misses report')
                             last_threads = now
                     elif now - last_poll >= 10:
                         client.sendall(b'\n')  # Keep connected without requesting unsaved snapshots.

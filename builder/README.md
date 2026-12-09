@@ -261,6 +261,12 @@ Windows 10 or 11 for now (Linux is planned):
   - On Linux, place `builder/proton.sh` beside the packaged executable and run it with Bash. It uses Steam Proton 11 and a separate `~/.local/share/3dii-u-builder/proton` prefix, and aliases Proton's own ICU implementation to the `icuuc.dll` name Qt imports. Set `THREEDII_PROTON` for a different Steam library. `test_proton_gui.py` checks real window rendering, navigation and output choices; pass its path to the executable to run it against the frozen application.
   - It leaves out the parts of Qt the window never loads.
   - It puts the engine beside the app, in this repository's own layout. That includes what runs of the games learned: where their code starts, and the render states they met.
+  - To use a private Wii U shader report in a new build, choose **Wii U shader
+    report** under **Output**, or pass
+    `--runtime-shader-report <shader-reports/<3DS title ID>>`. Builder imports
+    the capture for that title and uses its timing log to prioritize costly
+    geometry draws. With a Session Recorder report, keep the surrounding
+    recording folder available so Builder can also read its `runtime.log`.
   - None of the games' code goes in. A run's shader log keeps each vertex record's whole shader memory, which is the game's own code. So `shaderlogs.py` ships each record as a fingerprint of the program of the game's DVLB it ran, beside the log in a `.vsf` file, and a build finds the program in the user's own dump again (dvlb.bin). Checked on the nine games: the shader generator makes the same shaders from these as from the full logs, except that it declares fewer unused inputs.
   - A capture can also ship as a recipe (`.vsr`) made of offsets in the game's own files or in programs discovered in those files. The scanner finds shader binaries in LZ11-compressed GARC entries as well as plain files. For a capture assembled from several programs, the recipe records the source of every word and the build checks the fingerprint of the completed memory.
     - The Mario & Luigi engine keeps a shader as plain words in its `code.bin` and loads a romfs program after it. That's 115 records the app used to leave out, and all of them come back now.

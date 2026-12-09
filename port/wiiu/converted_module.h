@@ -7,6 +7,7 @@
 #define CONVERTER_MODULE_ABI 1u
 #define CONVERTER_MENU_3DS2U 1u
 #define CONVERTER_MENU_CHATGPT 2u
+#define CONVERTER_TRACKS_VRAM 1u
 
 struct ConverterHost {
     u32 size, abi;
@@ -20,6 +21,8 @@ struct ConverterHost {
     void *(*copy)(void *, const void *, size_t);
     float (*sqrt_float)(float);
     double (*sqrt_double)(double);
+    void (*probe_vram_write)(u32 address, u32 size);
+    void (*track_vram_write)(u32 address, u32 size, int beginning);
 };
 
 struct ConverterModule {
@@ -35,6 +38,7 @@ struct ConverterModule {
     u32 geometry_count;
     // Explicit alignment puts this field beyond the ABI 1 descriptor’s tail padding.
     u32 menu_brand __attribute__((aligned(8)));
+    u32 capabilities __attribute__((aligned(8)));
 };
 
 typedef const struct ConverterModule *(*ConverterBind)(const struct ConverterHost *);

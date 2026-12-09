@@ -17,6 +17,48 @@ be represented as gameplay observations. In particular, Planet Robobot's
 `preserved_fs.bin` retains the union used to audit its older pack and the
 November 25 update; it does not claim every state was exercised by Kirby.
 
+## Geometry draw observations
+
+Static discovery finds vertex and geometry programs. Captured draw state can
+supply the stage pairing, register mappings, and other state needed to compile
+a combined program. Export matching draws from a hardware miss capture with
+`python3 builder/shaderlogs.py --export-geometry <dvlb.bin> <capture.bin> <output.vsf>`.
+Keep the dump-generated `dvlb.gsl` beside `dvlb.bin`. The export keeps unique
+observations with both program fingerprints and reports how many draws it
+could not match. Review generated code and GX2 compiler results before adding
+an observation to the title catalog and updating the manifest.
+
+Dark Moon's Front Yard rain is one such observation. Builder reconstructs its
+geometry draw from the user's dump before compiling a shader pack. When either
+program fingerprint is absent, Builder skips the observation and the runtime
+can still draw through its CPU geometry path. The Kid Icarus USA catalog
+also includes four translated draws reconstructed from a hardware capture. Three other captured draws
+still require fallback. One reads temporary registers before the current
+invocation writes them. Two end a branch with an emit. Testing relaxed
+branch parsing exposed a later unwritten temporary or a triangle whose
+other slots were not written in the current invocation. The available draw
+records do not establish that each invocation can execute independently.
+Builder uses these compatible catalog observations by default, with the
+existing exclusions for modified and deliberately cold builds.
+
+When Builder receives a Wii U geometry profile, `geometry-coverage-report.json`
+ranks draw keys by measured CPU time, vertices, and draw count. It distinguishes
+profiled keys with no captured draw, translator rejections, programs removed
+during pack validation, and variants present in the final GX2 index. Use the
+same hardware route and sampling window when comparing cost across builds.
+With runtime timing enabled, `[geometry-gpu]` records the draw keys actually
+submitted to GX2. The report keeps those recorded submissions alongside the
+current pack status so a compiled lookup can be distinguished from a draw
+that was exercised on the Wii U.
+
+Builder also attempts up to 64 previously unseen one-bit changes
+to the boolean uniforms read by successfully translated draws, in hardware
+cost order. It preserves the captured input layout and loop uniforms and
+reports successful predictions separately from captured draws. If compilation
+fails with predictions, Builder retries with captured variants. Set
+`THREEDII_GEOMETRY_NEIGHBORS=0` to disable predictions for comparisons. Use fresh Wii U
+traces to determine whether any predicted keys are exercised and save time.
+
 ## Checks
 
 `observation_catalog.validate(root)` verifies every inventoried file's size and

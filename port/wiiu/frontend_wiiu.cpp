@@ -1,3 +1,4 @@
+#include "vram_write_tracking.h"
 // The Wii U frontend: guest threads share core 1 (the 2 MB L2), the GPU work runs on core 2, input and audio on core 0.
 // VBlank timing mirrors runtime/frontend.cpp. Files: the game in the title's content, saves in the title's save storage on the console (save_storage.cpp); the log goes to the PC over the network (net_console.cpp).
 #include "launcher_shader_store.h"
@@ -932,18 +933,22 @@ static int card_thread(int, void *) {
         wiiu::save_flush(false);
         // Diagnostic runs need periodic reports even if the title hangs before quitting.
         const bool periodic_log = (kMeasure || cpu_summary) && pass % 50 == 0;
-        if (want_log_sync || periodic_log || (kernel::g_live_path && pass % 150 == 0)) {
-            const bool leaving = want_log_sync;
-            want_log_sync = false;
+        const bool leaving = want_log_sync;
+        const bool sync_log = leaving || periodic_log || (kernel::g_live_path && pass % 150 == 0);
+        if (sync_log) {
+            if (leaving) want_log_sync = false;
             wiiu::fs_begin(0xC001);
             rt_log_sync();
             wiiu::fs_end();
+        }
+        if (leaving || pass % 50 == 0) {
+            wiiu::gfx_report();
             wiiu::fs_begin(0xC004);
             wiiu::gfx_write_misses();
             wiiu::fs_end();
-            if (leaving) wiiu::save_flush(true);
-            card_passes = card_passes + 1;
         }
+        if (leaving) wiiu::save_flush(true);
+        if (sync_log) card_passes = card_passes + 1;
         if (pass % 300 == 0) {
             wiiu::fs_begin(0xC005);
             wiiu::profile_write();
@@ -1587,13 +1592,39 @@ static std::string stage_converted_module(const std::string &source, const char 
     return std::string("~/") + relative;
 }
 
+static std::atomic<u32> guest_vram_write_calls{0}, guest_vram_write_bytes{0};
+
+static void probe_converted_vram_write(u32 address, u32 size) {
+    // Diagnostic only. These counters are not sufficient for cache invalidation.
+    const u32 start = std::max(address, mem::VRAM_BASE);
+    const u32 end = std::min<u64>(u64(address) + size, mem::VRAM_BASE + mem::VRAM_SIZE);
+    if (start >= end) return;
+    guest_vram_write_calls.fetch_add(1, std::memory_order_relaxed);
+    guest_vram_write_bytes.fetch_add(end - start, std::memory_order_relaxed);
+}
+
+static void track_converted_vram_write(u32 address, u32 size, int beginning) {
+    if (beginning) {
+        wiiu::vram_writes.begin();
+    } else {
+        wiiu::vram_writes.end(address, size);
+        probe_converted_vram_write(address, size);
+    }
+}
+
+void wiiu::report_guest_vram_writes() {
+    LOG("[guest-vram] %u translated writes, %u bytes\n",
+        guest_vram_write_calls.exchange(0, std::memory_order_relaxed),
+        guest_vram_write_bytes.exchange(0, std::memory_order_relaxed));
+}
+
 static void bind_converted_game() {
     // Single-game startup probe. The handle lives for the process lifetime because
     // the runtime holds pointers into the module until all guest threads exit.
     static const ConverterHost services = {
         sizeof(services), CONVERTER_MODULE_ABI, &g_mem, &rt_preempt_flag,
         &rt_checkpoint_requested, &rt_bulk_copy_enabled, rt_dispatch, rt_svc,
-        rt_preempt, rt_undefined, memcpy, sqrtf, sqrt,
+        rt_preempt, rt_undefined, memcpy, sqrtf, sqrt, probe_converted_vram_write, track_converted_vram_write,
     };
     const auto try_bind = [&](const std::string &source, const char *suffix,
                               bool installed_code = false) -> const ConverterModule * {
@@ -1663,7 +1694,10 @@ static void bind_converted_game() {
         if (module) wiiu::launcher_factory_bound();
     }
     if (!module) FATAL("No compatible converted game module could be loaded.\n");
-    if (module->size >= sizeof(*module)) {
+    const bool tracks_vram = module->size >= offsetof(ConverterModule, capabilities) + sizeof(module->capabilities) &&
+                             (module->capabilities & CONVERTER_TRACKS_VRAM);
+    wiiu::gfx_enable_tracked_vertex_reuse(tracks_vram);
+    if (module->size >= offsetof(ConverterModule, menu_brand) + sizeof(module->menu_brand)) {
         const char *title = nullptr;
         switch (module->menu_brand) {
         case CONVERTER_MENU_3DS2U: title = "3DS2U Menu"; break;

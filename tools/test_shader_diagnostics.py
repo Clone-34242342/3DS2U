@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.String
     issue = (folder/'report-shader-issue.txt').read_text().splitlines()[0]
     query = parse_qs(urlparse(issue).query)
     assert '/private' not in issue and 'game' in query['body'][0]
-    assert urlparse(issue).netloc == 'github.com'
+    assert urlparse(issue).path == '/Clone-34242342/3DS2U/issues/new'
     (folder/'shader-diagnostics.tsv').write_text(header)
     assert json.loads(write_report(folder, 'game').read_text())['failures'] == []
     assert not (folder/'report-shader-issue.txt').exists()

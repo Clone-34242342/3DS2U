@@ -1,6 +1,7 @@
 #include "converted_module.h"
 
 #include <coreinit/dynload.h>
+#include <stddef.h>
 
 extern const GuestEntry guest_entries[];
 extern const u32 guest_entry_count;
@@ -24,11 +25,19 @@ void rt_undefined(CPU *cpu, u32 address, u32 word) { host->undefined_instruction
 void *memcpy(void *out, const void *in, size_t size) { return host->copy(out, in, size); }
 float sqrtf(float x) { return host->sqrt_float(x); }
 double sqrt(double x) { return host->sqrt_double(x); }
+#ifdef RECOMP_VRAM_PROBE
+void rt_probe_vram_write(u32 address, u32 size, int beginning) {
+    if (host->size >= sizeof(*host) && host->track_vram_write)
+        host->track_vram_write(address, size, beginning);
+    else if (!beginning && host->size >= offsetof(struct ConverterHost, track_vram_write) && host->probe_vram_write)
+        host->probe_vram_write(address, size);
+}
+#endif
 
 const struct ConverterModule *converter_bind(const struct ConverterHost *services)
 {
     static struct ConverterModule module;
-    if (!services || services->size < sizeof(*services) || services->abi != CONVERTER_MODULE_ABI ||
+    if (!services || services->size < offsetof(struct ConverterHost, probe_vram_write) || services->abi != CONVERTER_MODULE_ABI ||
         !services->memory || !services->preempt || !services->checkpoint || !services->bulk_copy ||
         !services->dispatch || !services->svc || !services->yield_to_guest ||
         !services->undefined_instruction || !services->copy || !services->sqrt_float || !services->sqrt_double)
@@ -51,6 +60,10 @@ const struct ConverterModule *converter_bind(const struct ConverterHost *service
         CONVERTER_MENU_3DS2U,
 #endif
     };
+#ifdef RECOMP_VRAM_PROBE
+    if (host->size >= sizeof(*host) && host->track_vram_write)
+        module.capabilities = CONVERTER_TRACKS_VRAM;
+#endif
     return &module;
 }
 

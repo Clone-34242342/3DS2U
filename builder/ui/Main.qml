@@ -1347,6 +1347,13 @@ ApplicationWindow {
                                         }
                                     }
                                     SRow {
+                                        visible: app.hasGame
+                                        title: tr("Wii U shader report")
+                                        sub: app.shaderReport || tr("Import a capture from a slow scene")
+                                        Btn { compact: true; text: tr("Choose"); accessibleName: "Choose Wii U shader report"; enabled: !app.building; onClicked: app.chooseShaderReport() }
+                                        Btn { compact: true; tone: "ghost"; text: tr("Clear"); accessibleName: "Clear Wii U shader report"; visible: app.shaderReport !== ""; enabled: !app.building; onClicked: app.clearShaderReport() }
+                                    }
+                                    SRow {
                                         visible: app.outputFormat === "wup-update"
                                         title: tr("WUP update contents")
                                         ComboBox {

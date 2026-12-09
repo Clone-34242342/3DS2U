@@ -290,6 +290,9 @@ volatile bool gx_hold;
 
 // (GPU thread) executes queued GX commands
 void gsp_process_gx() {
+#ifdef __WIIU__
+    const OSTime batch_started = OSGetSystemTime();
+#endif
     for (;;) {
         std::array<u32, 8> c;
 #ifdef __WIIU__
@@ -325,7 +328,7 @@ void gsp_process_gx() {
         }
         switch (c[0] & 0xFF) {
         case 0x00:  // RequestDma(src, dst, size)
-            memmove(gptr(c[2]), gptr(c[1]), c[3]);
+            guest_memmove(c[2], gptr(c[1]), c[3]);
             if (u32 pa = va2pa(c[2])) gpu::dma_written(pa, c[3]);
             irqs.push_back(DMA);
             break;
@@ -408,6 +411,12 @@ void gsp_process_gx() {
             gsp.busy--;
         }
         schedule_async();
+#ifdef __WIIU__
+        // Return to the frontend regularly even when the game keeps the GX
+        // queue nonempty. Its next step checks VBlank and presents the latest
+        // screen; draining indefinitely can leave several top frames unseen.
+        if (OSGetSystemTime() - batch_started >= OSMillisecondsToTicks(8)) return;
+#endif
     }
 }
 

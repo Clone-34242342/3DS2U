@@ -398,7 +398,7 @@ def split(d, progs, srcs=None, cache=None, unpacked=(), *, covered=()):
 
     def program(entry, code, swz):  # the game's program a shader memory starts with, the longest if several
         found = [p for p in progs if entry < len(p[0]) // 4 and code.startswith(p[0]) and swz.startswith(p[1])]
-        return max(found, key=lambda p: len(p[0])) if found else None
+        return max(found, key=lambda p: (len(p[0]), len(p[1]))) if found else None
 
     for r in records(d):
         if r[0] == 'fs':
@@ -438,6 +438,54 @@ def fingerprint_records(d):
             break
         yield d[p:p + size]
         p += size
+
+
+def stage_runtime_report(report, program_id, logs):
+    """Import a title's SD or recorder report for this build."""
+    from pathlib import Path
+    import shutil
+
+    report, logs = Path(report), Path(logs)
+    if not report.is_dir() or report.name.lower() != f'{program_id:016x}':
+        raise ValueError(f'Choose the shader report folder named {program_id:016x}.')
+    capture = report / 'shader_misses.bin'
+    profile = report / 'shader_profile.log'
+    if not profile.is_file() and report.parent.name == 'shader-reports':
+        profile = report.parent.parent / 'runtime.log'
+    has_profile = profile.is_file()
+    data = capture.read_bytes() if capture.is_file() else b''
+    if not data and not has_profile:
+        raise ValueError('The shader report has neither a shader capture nor a timing log.')
+    count = 0
+    if data:
+        end = 0
+        for tag, start, end in _dvlb_tool().log_spans(data):
+            if data[start:start + 4] != tag:
+                raise ValueError('The runtime shader capture contains an invalid record tag.')
+            count += 1
+        if end != len(data):
+            raise ValueError('The runtime shader capture ends in an incomplete record.')
+    logs.mkdir(parents=True, exist_ok=True)
+    if count:
+        (logs / 'runtime-capture.bin').write_bytes(data)
+    if has_profile:
+        shutil.copyfile(profile, logs / 'runtime-geometry-profile.log')
+    return count, has_profile
+
+
+def export_geometry_observations(dvlb, capture, output):
+    """Export unique geometry draw observations resolvable against this dump."""
+    from pathlib import Path
+
+    data = Path(capture).read_bytes()
+    count = sum(kind == 'gsx' for kind, *_ in records(data))
+    _, fingerprints, _, _ = split(data, programs(dvlb))
+    matched = [record for record in fingerprint_records(fingerprints) if record.startswith(b'GSF ')]
+    unique = dict.fromkeys(matched)
+    if not unique:
+        raise ValueError(f'No portable geometry observations in {capture} ({count} geometry draws)')
+    Path(output).write_bytes(b''.join(unique))
+    return len(unique), count - len(matched)
 
 
 def _restore_fingerprints(logs):
@@ -589,6 +637,13 @@ if __name__ == '__main__':
         print(f'{made} vertex records as recipes, {left} left out')
     elif len(sys.argv) == 4 and sys.argv[1] == '--confirm':
         print(f'{confirm(sys.argv[2], sys.argv[3])} fragment states confirmed')
+    elif len(sys.argv) == 5 and sys.argv[1] == '--export-geometry':
+        try:
+            made, left = export_geometry_observations(*sys.argv[2:])
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc))
+        print(f'{made} unique portable geometry observations, {left} geometry draws without matching programs')
     else:
-        raise SystemExit('shaderlogs.py --recipes <folder with the game\'s code.bin and romfs.bin> <its games/<slug>/shader_logs>\n'
+        raise SystemExit('shaderlogs.py --export-geometry <dvlb.bin with dvlb.gsl beside it> <capture.bin> <output.vsf>\n'
+                         'shaderlogs.py --recipes <folder with the game\'s code.bin and romfs.bin> <its games/<slug>/shader_logs>\n'
                          'shaderlogs.py --confirm <the shader_logs of the build confirmed finished> <the game\'s games/<slug>/shader_logs>')

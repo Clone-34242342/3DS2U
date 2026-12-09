@@ -553,7 +553,7 @@ struct AptService : Service {
             ipc.set(4, n);
             ipc.handles(5, {p.object}, true);
             u32 dst = ipc.static_buffer(0);
-            if (n) memcpy(gptr(dst), p.buffer.data(), n);
+            if (n) guest_memcpy(dst, p.buffer.data(), n);
             ipc.static_desc(7, 0, n);
             break;
         }
@@ -583,7 +583,7 @@ struct AptService : Service {
         case 0x004B: {  // AppletUtility(cmd, in_size, out_size, in static buffer)
             u32 out_size = ipc[3];
             u32 dst = ipc.static_buffer(0);
-            if (out_size) memset(gptr(dst), 0, out_size);
+            if (out_size) guest_memset(dst, 0, out_size);
             if (ipc[1] == 6 && out_size) w8(dst, 1);  // TryLockTransition: allowed
             ipc.ok(2, 2);
             ipc.set(2, 0);
@@ -601,7 +601,7 @@ struct AptService : Service {
         case 0x004D: {  // GetStartupArgument(size, type)
             u32 size = ipc[1];
             u32 dst = ipc.static_buffer(0);
-            if (size) memset(gptr(dst), 0, std::min<u32>(size, 0x1000));
+            if (size) guest_memset(dst, 0, std::min<u32>(size, 0x1000));
             ipc.ok(2, 2);
             ipc.set(2, 0);
             ipc.static_desc(3, 0, std::min<u32>(size, 0x1000));
@@ -649,6 +649,7 @@ struct AptService : Service {
                 ipc.result(error);
                 return;
             }
+            const GuestWriteScope writing(out, out_size);
             wrap_reply(ipc, apt_mii_qr::convert(seal, gptr(in), gptr(out)) ? 0 : 0xC9010401);
             return;
         }

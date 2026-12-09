@@ -362,10 +362,21 @@ int main(int argc, char **argv) {
         const GsxRecord *record;
         DecodedShader vs, gs;
         u64 key;
+        u32 vbm, gbm;
         GeometryCost cost;
     };
+    std::map<u64, std::string> geometry_outcomes;
     const auto costs = geometry_profile(fsys::path(logs) / "runtime-geometry-profile.log");
     std::vector<GeometryJob> geometry_jobs;
+    auto geometry_key = [](const GsxRecord &r, const ShaderProgram *vs, const ShaderProgram *gs, u32 vbm, u32 gbm) {
+        bool vb[16], gb[16];
+        for (u32 i = 0; i < 16; i++) {
+            vb[i] = (vbm >> i) & 1;
+            gb[i] = (gbm >> i) & 1;
+        }
+        return gsx_variant_key(vs, r.vs.entry, vb, gs, r.gs.entry, gb, (const u8 (*)[4])r.gs.iu,
+                               r.vs_outmask, r.gs_in, r.gs_perm, r.gs.slots, r.turns);
+    };
     for (const GsxRecord &r : gsx_records) {
         auto decode = [](const VsRecord &v) {
             std::vector<u32> code = v.code, swz = v.swz;
@@ -375,50 +386,88 @@ int main(int argc, char **argv) {
             return DecodedShader(shader_decode(code.data(), nc, swz.data()), shader_free);
         };
         auto vs = decode(r.vs), gs = decode(r.gs);
-        bool vb[16], gb[16];
-        for (u32 i = 0; i < 16; i++) {
-            vb[i] = r.vs.b[i];
-            gb[i] = r.gs.b[i];
-        }
-        const u64 key = gsx_variant_key(vs.get(), r.vs.entry, vb, gs.get(), r.gs.entry, gb, (const u8 (*)[4])r.gs.iu,
-                                        r.vs_outmask, r.gs_in, r.gs_perm, r.gs.slots, r.turns);
-        const auto cost = costs.find(key);
-        geometry_jobs.push_back({&r, std::move(vs), std::move(gs), key, cost == costs.end() ? GeometryCost{} : cost->second});
-    }
-    std::stable_sort(geometry_jobs.begin(), geometry_jobs.end(),
-                     [](const GeometryJob &a, const GeometryJob &b) { return a.cost > b.cost; });
-    for (const auto &[record, vs, gs, key, cost] : geometry_jobs) {
-        const GsxRecord &r = *record;
         u32 vbm = 0, gbm = 0;
         for (u32 i = 0; i < 16; i++) {
             vbm |= (u32)(r.vs.b[i] != 0) << i;
             gbm |= (u32)(r.gs.b[i] != 0) << i;
         }
-        if (cost != GeometryCost{})
-            printf("geometry priority %016llx: %.3f ms, %llu vertices, %llu draws\n",
-                   (unsigned long long)key, std::get<0>(cost),
-                   (unsigned long long)std::get<1>(cost), (unsigned long long)std::get<2>(cost));
+        const u64 key = geometry_key(r, vs.get(), gs.get(), vbm, gbm);
+        const auto cost = costs.find(key);
+        geometry_jobs.push_back({&r, std::move(vs), std::move(gs), key, vbm, gbm, cost == costs.end() ? GeometryCost{} : cost->second});
+    }
+    std::stable_sort(geometry_jobs.begin(), geometry_jobs.end(),
+                     [](const GeometryJob &a, const GeometryJob &b) { return a.cost > b.cost; });
+    auto translate_geometry = [&](const GeometryJob &job, u64 key, u32 vbm, u32 gbm, bool predicted) {
+        const auto &r = *job.record;
+        const auto &vs = job.vs;
+        const auto &gs = job.gs;
         u32 inputs = 0, tris = 0;
         const char *rejection = "translation_rejected";
         const std::string src = gen_gsx_glsl(vs.get(), r.vs.entry, vbm, (const u8 (*)[4])r.vs.iu, gs.get(), r.gs.entry, gbm, (const u8 (*)[4])r.gs.iu, r.vs_outmask, r.gs_in,
                                              r.gs_perm, r.gs.slots, r.turns, &inputs, &tris, &rejection);
         if (src.empty() || tris > 0xffff) {
+            if (predicted) return;
             u64 geometry_id;
             u32 geometry_bools, geometry_loops;
             shader_entry_info(gs.get(), r.gs.entry, &geometry_id, &geometry_bools, &geometry_loops);
             diagnostic("geometry_pipeline", geometry_id, r.gs.entry, gbm,
                        gpu::shader_glsl_fail_at, gpu::shader_glsl_fail_line,
                        src.empty() ? rejection : "triangle_count_limit");
+            geometry_outcomes[key] = src.empty() ? rejection : "triangle_count_limit";
             printf("geometry %016llx rejected: %s\n", (unsigned long long)key,
                    src.empty() ? rejection : "triangle_count_limit");
             failed++;
-            continue;
+            return;
         }
         const u32 i = add_vs(src);
         vs_index[key] = {i, (inputs & 0xffff) | tris << 16};
+        geometry_outcomes[key] = predicted ? "predicted_generated" : "generated";
         gsx_shaders.insert(i);
         gsx++;
+    };
+    for (const auto &job : geometry_jobs) {
+        if (geometry_outcomes.count(job.key) && geometry_outcomes.at(job.key) == "generated") continue;
+        const auto [ms, vertices, draws] = job.cost;
+        if (job.cost != GeometryCost{})
+            printf("geometry priority %016llx: %.3f ms, %llu vertices, %llu draws\n",
+                   (unsigned long long)job.key, ms, (unsigned long long)vertices, (unsigned long long)draws);
+        translate_geometry(job, job.key, job.vbm, job.gbm, false);
     }
+    // A one-bit neighbor preserves the recorded layout and loop uniforms.
+    // Keep a switch for controlled comparisons against captured coverage.
+    if (const char *predict = std::getenv("THREEDII_GEOMETRY_NEIGHBORS"); !predict || std::strcmp(predict, "0") != 0) {
+        constexpr size_t max_attempts = 64;
+        std::set<u64> attempted;
+        for (const auto &job : geometry_jobs) {
+            if (geometry_outcomes.at(job.key) != "generated" || attempted.size() >= max_attempts) continue;
+            const auto &r = *job.record;
+            u64 identity;
+            u32 vs_mask, gs_mask, loops;
+            shader_entry_info(job.vs.get(), r.vs.entry, &identity, &vs_mask, &loops);
+            shader_entry_info(job.gs.get(), r.gs.entry, &identity, &gs_mask, &loops);
+            for (u32 bit = 0; bit < 32 && attempted.size() < max_attempts; bit++) {
+                const u32 flip = 1u << (bit % 16);
+                if (!(flip & (bit < 16 ? vs_mask : gs_mask))) continue;
+                const u32 vbm = bit < 16 ? job.vbm ^ flip : job.vbm;
+                const u32 gbm = bit < 16 ? job.gbm : job.gbm ^ flip;
+                const u64 key = geometry_key(r, job.vs.get(), job.gs.get(), vbm, gbm);
+                if (geometry_outcomes.count(key) || !attempted.insert(key).second) continue;
+                translate_geometry(job, key, vbm, gbm, true);
+            }
+        }
+    }
+    std::string geometry_report = "key\tcpu_ms\tvertices\tdraws\ttranslation\n";
+    for (const auto &[key, cost] : costs) geometry_outcomes.try_emplace(key, "uncaptured");
+    for (const auto &[key, outcome] : geometry_outcomes) {
+        const auto it = costs.find(key);
+        const auto [ms, vertices, draws] = it == costs.end() ? GeometryCost{} : it->second;
+        char row[192];
+        std::snprintf(row, sizeof(row), "%016llx\t%.6f\t%llu\t%llu\t%s\n",
+                      (unsigned long long)key, ms, (unsigned long long)vertices,
+                      (unsigned long long)draws, outcome.c_str());
+        geometry_report += row;
+    }
+    write_file(out + "/geometry-translation.tsv", geometry_report);
     std::string listed;
     for (u32 i : gsx_shaders) listed += std::to_string(i) + "\n";
     write_file(glsl + "/gsx.txt", listed);

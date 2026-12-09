@@ -39,7 +39,9 @@ def main():
         production += '\n#define CONSTANT_VERTEX_REUSE\n'
         production += source[source.index('float *ring_constant;'):source.index('void ring_next_segment()')]
         production += function(source, 'const float *constant_vertex(')
-    production += '\n' + cache + '\n' + function(source, 'void gx2_finish_list()')
+    production += '\n' + cache + '\n' + function(source, 'void gx2_finish_list()').replace(
+        '    const bool defer = darkmoon_defer_readback.load(std::memory_order_relaxed) && has_darkmoon_profile();',
+        '    constexpr bool defer = false;')
     if 'vtx_cache.try_emplace' in cache:
         production = '#define VTX_REUSE_ADMISSION\n' + production
     if 'u32 vtx_list;' in cache:

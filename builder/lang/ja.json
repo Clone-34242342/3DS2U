@@ -519,5 +519,8 @@
   "Move down": "下へ",
   "Move the mod up": "Mod を上へ移動",
   "Move the mod down": "Mod を下へ移動",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mod は上から順に適用されます。2 つが同じファイルを変更する場合は、下にある方が優先されます。"
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Mod は上から順に適用されます。2 つが同じファイルを変更する場合は、下にある方が優先されます。",
+  "Wii U shader report": "Wii U シェーダーレポート",
+  "Import a capture from a slow scene": "処理が遅いシーンのキャプチャーを読み込む",
+  "Clear": "解除"
 }

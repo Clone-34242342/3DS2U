@@ -5,6 +5,9 @@
 #include <array>
 
 #include "gpu/pica.h"
+#ifdef __WIIU__
+#include "wiiu.h"
+#endif
 
 namespace gpu {
 #ifdef __WIIU__
@@ -617,9 +620,14 @@ void vtx_report_hotspots() {
     std::sort(fallback_hotspots.begin(),fallback_hotspots.begin()+fallback_hotspot_count,[](const auto &a,const auto &b){return a.task_ms>b.task_ms;});
     for(u32 i=0;i<std::min<u32>(fallback_hotspot_count,6);++i){const auto &h=fallback_hotspots[i];
         if (h.draws) {
-            LOG("[geometry-hot] key %016llx entry %u reason %u vertices %llu draws %llu elapsed-ms %.3f max-draw-ms %.3f\n",
-                (unsigned long long)h.key, h.entry, (u32)h.why, (unsigned long long)h.vertices,
-                (unsigned long long)h.draws, h.task_ms, h.max_task_ms);
+            char line[256];
+            snprintf(line, sizeof line, "[geometry-hot] key %016llx entry %u reason %u vertices %llu draws %llu elapsed-ms %.3f max-draw-ms %.3f\n",
+                     (unsigned long long)h.key, h.entry, (u32)h.why,
+                     (unsigned long long)h.vertices, (unsigned long long)h.draws, h.task_ms, h.max_task_ms);
+            LOG("%s", line);
+#ifdef __WIIU__
+            wiiu::gfx_shader_profile(line);
+#endif
             continue;
         }
         LOG("[fallback-hot] key %016llx entry %u reason %u vertices %llu tasks %llu summed-task-ms %.2f max-task-ms %.2f\n",(unsigned long long)h.key,h.entry,(u32)h.why,(unsigned long long)h.vertices,(unsigned long long)h.tasks,h.task_ms,h.max_task_ms);
@@ -1207,7 +1215,7 @@ void vtx_draw(bool indexed) {
         VtxCpuTimer timed{VCPU_GEOMETRY};
 #ifdef __WIIU__
         GeometryFallbackTimer geometry_timing{geometry_key, regs[R::GS + R::SH_ENTRY] & 0xffff, n,
-            geometry_reason, cpu_timing_enabled() ? now_ms() : 0};
+            geometry_reason, geometry_key || cpu_timing_enabled() ? now_ms() : 0};
 #endif
         gs_mapped_ok = 0;  // the output map may be another draw's
         vtx_cpu.draws[VCPU_GEOMETRY]++;

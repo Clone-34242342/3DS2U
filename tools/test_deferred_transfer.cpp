@@ -13,7 +13,7 @@ using u64 = uint64_t;
 struct Surface { u32 addr = 0x1000; u32 bytes() const { return 32; } };
 static std::array<u8, 64> memory;
 static bool fail_allocate, fail_read, fail_destination;
-static unsigned readbacks, conversions, flushes;
+static unsigned readbacks, conversions, flushes, invalidations;
 static void *replay_malloc(size_t n) { return fail_allocate ? nullptr : std::malloc(n); }
 static bool read_back_pixels(Surface &, u8 *pixels) {
     ++readbacks;
@@ -31,6 +31,10 @@ static void transfer_convert(const u8 *src, u8 *dst, u32, u32, u32) {
     memcpy(dst, src, 32);
 }
 static void DCFlushRange(u8 *, u32) { ++flushes; }
+static void vtx_invalidate(u32 address, u32 bytes) {
+    assert((address == 0x2000 || address == 0x2020) && bytes == 32);
+    ++invalidations;
+}
 static void metal_guest_read(u32, u32) {}
 static struct Fills { void forget(u32, u32) {} } memory_fills;
 #define malloc replay_malloc
@@ -44,13 +48,13 @@ int main() {
         last_transfer[0] = {&source, 0x1000, 0x2000, 4 | 2 << 16, 4 | 2 << 16, 0, 32};
         memory.fill(0);
         fail_allocate = fail_read = fail_destination = false;
-        readbacks = conversions = flushes = 0;
+        readbacks = conversions = flushes = invalidations = 0;
     };
     reset();
     gx2_cpu_will_read(0x3000, 1);
     assert(last_transfer[0].src == &source && !readbacks);
     gx2_cpu_will_read(0x2004, 1); // A tiny request materializes the complete transfer.
-    assert(readbacks == 1 && conversions == 1 && flushes == 1);
+    assert(readbacks == 1 && conversions == 1 && flushes == 1 && invalidations == 1);
     for (unsigned i = 0; i < 64; ++i) assert(memory[i] == (i < 32 ? 7 : 0));
     memset(memory.data(), 9, 16); // A later smaller transfer/CPU write must survive.
     gx2_cpu_will_read(0x2000, 32);
@@ -63,7 +67,7 @@ int main() {
         if (failure == 2) fail_destination = true;
         if (failure == 3) last_transfer[0].in_paddr += 4;
         gx2_cpu_will_read(0x2000, 1);
-        assert(last_transfer[0].src == &source && !conversions && !flushes);
+        assert(last_transfer[0].src == &source && !conversions && !flushes && !invalidations);
         fail_allocate = fail_read = fail_destination = false;
         last_transfer[0].in_paddr = 0x1000;
         gx2_cpu_will_read(0x2000, 1);

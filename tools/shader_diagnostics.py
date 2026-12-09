@@ -8,10 +8,11 @@ import json
 from pathlib import Path
 from urllib.parse import urlencode
 
-ISSUES = 'https://github.com/J-Glitch2502/3dii-u/issues/new'
+ISSUES = 'https://github.com/Clone-34242342/3DS2U/issues/new'
 STAGES = {'vertex', 'vertex_open_bools', 'geometry_pipeline'}
 FEATURES = {
     'translation_rejected', 'vertex_translation_rejected', 'geometry_translation_rejected',
+    'geometry_read_before_write', 'geometry_branch_boundary', 'geometry_emission_unproven', 'geometry_no_triangles',
     'geometry_input_layout_limit', 'gx2_vertex_attribute_limit', 'triangle_count_limit',
 }
 

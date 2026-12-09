@@ -519,5 +519,8 @@
   "Move down": "Descendre",
   "Move the mod up": "Monter le mod",
   "Move the mod down": "Descendre le mod",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Les mods s'appliquent de haut en bas : si deux modifient le même fichier, celui du bas l'emporte."
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Les mods s'appliquent de haut en bas : si deux modifient le même fichier, celui du bas l'emporte.",
+  "Wii U shader report": "Rapport de shaders Wii U",
+  "Import a capture from a slow scene": "Importer une capture d’une scène lente",
+  "Clear": "Effacer"
 }

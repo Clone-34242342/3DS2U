@@ -753,8 +753,16 @@ try:
             # and progress stages after the user changes the form back to WUP.
             state.setOutputFormat('homebrew')
             state.setHomebrewParts('both')
+            report = os.path.join(base, f'{state.game.title_id:016x}')
+            os.makedirs(report, exist_ok=True)
+            with mock.patch.object(gui.QFileDialog, 'getExistingDirectory', return_value=report):
+                state.chooseShaderReport()
+            assert state.shaderReport == report
             enqueue('Homebrew update')
             job = state.jobs[0]
+            state.clearShaderReport()
+            assert not state.shaderReport
+            assert job.argv[job.argv.index('--runtime-shader-report') + 1] == report
             state.setOutputFormat('wup')
             assert job.output_format == 'homebrew' and job.homebrew_parts == 'both'
             assert '--otp' not in job.argv and job.argv[job.argv.index('--homebrew-parts') + 1] == 'both'

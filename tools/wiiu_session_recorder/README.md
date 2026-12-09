@@ -4,7 +4,14 @@ Open **Wii U Session Recorder** from the KDE application menu or run `python3 re
 
 **F8** starts or stops recording. **F9** marks a graphics glitch. Both shortcuts work while the window is unfocused in KDE on X11. The buttons work without global shortcuts. Run with `--no-hotkeys` to leave those keys available to other apps.
 
-Sessions default to `~/Wii U/Logs`; select a different location with `--output` or `WIIU_LOG_DIR`. Each session contains `console.log` for the raw Aroma stream and `events.jsonl` for start, stop, reconnect, and graphics markers. Markers have a PC timestamp and a byte offset into the log. Aroma can resend its retained startup log when reconnecting. A graphics marker records the moment you pressed the key. With the recorder build of ScreenshotWUPS active in debug Aroma and FTPiiU enabled, it requests the next available GamePad frame and saves a PNG in the same session folder. The PNG name includes the marker number and local time. The `graphics_glitch` event contains the marker timestamp, byte offset and PNG filename. The paired `graphics_screenshot` event reports success or failure and adds the PC completion time. A missing frame or FTP connection leaves the original marker intact. Closely spaced requests are processed in order and may capture later frames.
+Sessions default to `~/Wii U/Logs`; select a different location with `--output` or `WIIU_LOG_DIR`. Each session contains `console.log` for the raw Aroma stream and `events.jsonl` for start, stop, reconnect, and graphics markers. Markers have a PC timestamp and a byte offset into the log. Aroma can resend its retained startup log when reconnecting. A graphics marker records the moment you pressed the key. With the recorder build of ScreenshotWUPS active in debug Aroma and FTPiiU enabled, it requests the next available GamePad frame and saves a PNG in the same session folder. The PNG name includes the marker number and local time. The `graphics_glitch` event contains the marker timestamp, byte offset and PNG filename. The paired `graphics_screenshot` event reports success or failure and adds the PC completion time. A missing frame or FTP connection leaves the original marker intact.
+
+While recording a compatible 3DS2U runtime, the recorder automatically
+requests newly observed shader misses over the runtime connection. Complete
+batches are stored under `shader-reports/<3DS title ID>/shader_misses.bin`
+in the recording folder. Timing and geometry submissions go to
+`runtime.log`. The Wii U's independent SD capture remains available if
+the wireless connection drops. Closely spaced requests are processed in order and may capture later frames.
 
 The recorder uses FTPiiU to create a request under `sd:/wiiu/screenshots/recorder/` and fetch the finished PNG. The console writes a temporary file and renames it after encoding so the PC only downloads completed PNGs. A frozen game may stop producing new frames. Run with `--no-screenshots` to record markers and logs without requesting images.
 
@@ -49,7 +56,10 @@ python3 recorder.py --control stop
 python3 recorder.py --control disconnect
 ```
 
-The integrated runtime client accepts only status, thread-list and bounded memory-read commands. It does not send input, renderer modifications, restart commands, filesystem probes or save-reset commands. The game must be rebuilt with the lightweight opt-in console support and have SD marker wiiu/3dii-u/debug/console-enable. Heavy RECOMP_MEASURE profiling is not required.
+Automatic runtime polling requests status, thread lists, bounded memory reads,
+and queued shader misses. To enable the lightweight runtime console in a
+compatible game build, place an empty `console-enable` file in
+`SD:/3DS2U/debug/`. Heavy `RECOMP_MEASURE` profiling is optional.
 
 Validation: real TCP integration tests cover both channels in one folder, markers with both offsets, start/stop and session rotation, runtime reconnect, persistent-owner snapshot requests, operation with an unavailable runtime channel, and disconnect after the Aroma receiver has stopped. A live Cemu test also captured native thread addresses/names and read the running build stamp through the integrated receiver.
 

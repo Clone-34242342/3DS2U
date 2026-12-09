@@ -1,5 +1,8 @@
+#include "../port/wiiu/vram_write_tracking.h"
 // Exercise the cache and list boundary extracted from gx2_backend.cpp, not a model of them.
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -46,6 +49,16 @@ void write_back(Surface &, int) {}
 void mark_textures(u32, u32, bool) {}
 void GX2Flush() {}
 
+namespace mem {
+constexpr u32 VRAM_PADDR = 0x18000000;
+constexpr u32 VRAM_BASE = wiiu::VramWriteTracking::guest_base;
+constexpr u32 VRAM_SIZE = 6u << 20;
+}
+using OSTime = uint64_t;
+constexpr OSTime prof_now() { return 0; }
+constexpr OSTime OSGetSystemTime() { return 0; }
+[[maybe_unused]] void GX2SetAttribBuffer(u32, u32, u32, const void *) {}
+[[maybe_unused]] void LOG(const char *, ...) {}
 #include "vertex_cache_production.inc"
 
 void clear() {
@@ -64,6 +77,18 @@ const u8 *copy(u32 addr, const u8 *src, u32 count = 4, u32 stride = 16) {
 }
 
 int main(int argc, char **) {
+    {
+        // The alternate full-byte hash must notice writes at every byte offset.
+        std::array<u8, 8192> bytes{};
+        vertex_hash_experiment.store(1);
+        const u64 original = vertex_hash_bytes(bytes.data(), bytes.size());
+        for (size_t offset = 0; offset < bytes.size(); ++offset) {
+            bytes[offset] = 1;
+            assert(vertex_hash_bytes(bytes.data(), bytes.size()) != original);
+            bytes[offset] = 0;
+        }
+        vertex_hash_experiment.store(0);
+    }
 #ifdef CONSTANT_VERTEX_REUSE
     const float one[] = {1, 0, 2, 3}, negative_zero[] = {1, -0.0f, 2, 3};
     const float *first = constant_vertex(one);
@@ -197,6 +222,75 @@ int main(int argc, char **) {
     assert(vtx_cache_size == large.size() + 64 && ring_used == before_outline);
     clear();
 #endif
+
+    {
+        st_flips = 0;
+        std::array<u8, 5 * kVertexBlockSize> geometry{};
+        constexpr u32 base = mem::VRAM_PADDR + 0x4000;
+        u32 scanned = 0;
+        gx2_finish_list();
+        const auto first = vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 1);
+        assert(scanned == 4 * kVertexBlockSize);
+        vertex_block_hash(base + kVertexBlockSize, geometry.data() + kVertexBlockSize, 4 * kVertexBlockSize, scanned, 1);
+        assert(scanned == kVertexBlockSize);
+        geometry[2 * kVertexBlockSize] = 1;
+        vtx_invalidate(base + 2 * kVertexBlockSize, 1);
+        assert(vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 1) != first);
+        assert(scanned == kVertexBlockSize);
+        geometry[2 * kVertexBlockSize] = 0;
+        gx2_finish_list();
+        vertex_setup_profile = {};
+        assert(vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 2) == first);
+        assert(vertex_setup_profile.cross_list_checked == 4 && vertex_setup_profile.cross_list_changed == 1);
+        assert(scanned == 4 * kVertexBlockSize);
+        // Frame zero samples no block in this range.
+        gx2_finish_list();
+        assert(vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 3) == first);
+        assert(scanned == 0);
+        geometry[0] = 1;
+        ++st_flips;
+        assert(vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 3) != first);
+        assert(scanned == 4 * kVertexBlockSize);
+        st_flips = 28; // samples the first block at this address
+        gx2_finish_list();
+        const auto before_write = vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 3);
+        vertex_block_mode.store(3);
+        geometry[0] = 2;
+        gx2_finish_list();
+        assert(vertex_block_hash(base, geometry.data(), 4 * kVertexBlockSize, scanned, 3) != before_write);
+        assert(vertex_block_mode.load() == 0);
+        clear();
+    }
+
+    {
+        constexpr u32 base = mem::VRAM_PADDR + 0x8000;
+        constexpr u32 guest = mem::VRAM_BASE + (base - mem::VRAM_PADDR);
+        std::array<u8, 3 * kVertexBlockSize> geometry{};
+        const auto draw = [&] {
+            return copy(base, geometry.data(), geometry.size() / 16);
+        };
+        vertex_block_mode.store(4);
+        draw();
+        const u8 *cached = draw();
+        gx2_finish_list();
+        const auto before = hash_reads;
+        assert(draw() == cached && hash_reads == before);
+        wiiu::vram_writes.begin();
+        geometry[kVertexBlockSize + 1] = 73;
+        assert(wiiu::vram_writes.stamp() == 0);
+        assert(draw() != cached);
+        wiiu::vram_writes.end(guest + kVertexBlockSize + 1, 1);
+        const u8 *changed = draw();
+        assert(changed != cached && changed[kVertexBlockSize + 1] == 73);
+        assert(cached[kVertexBlockSize + 1] == 0);
+        wiiu::vram_writes.dirty(guest + geometry.size(), 1);
+        assert(draw() == changed);
+        geometry[kVertexBlockSize + 1] = 99;
+        vtx_invalidate(base + kVertexBlockSize + 1, 1);
+        assert(draw()[kVertexBlockSize + 1] == 99);
+        vertex_block_mode.store(0);
+        clear();
+    }
 
     if (argc > 1) {
         // 256 arrays of 3000 16-byte vertices, four draws each: 46.9 MiB copied per list with cache off.

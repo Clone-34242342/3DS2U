@@ -124,6 +124,12 @@ ApplicationWindow {
             onToggled: app.setCompileShaderMisses(checked)
         }
         RowLayout {
+            visible: app.hasGame
+            Label { text: "Wii U shader report" }
+            Button { text: app.shaderReport ? "Change folder" : "Choose folder"; enabled: !win.busy; onClicked: app.chooseShaderReport() }
+            Button { text: "Clear"; visible: app.shaderReport !== ""; enabled: !win.busy; onClicked: app.clearShaderReport() }
+        }
+        RowLayout {
             visible: app.outputFormat === "wup-update"
             Label { text: "WUP update:" }
             ComboBox {

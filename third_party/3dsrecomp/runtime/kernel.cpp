@@ -682,7 +682,7 @@ static u32 alloc_tls() {
         if (!tls_used.count(i)) {
             tls_used.insert(i);
             u32 a = mem::TLS_BASE + i * mem::TLS_SLOT;
-            memset(gptr(a), 0, mem::TLS_SLOT);
+            guest_memset(a, 0, mem::TLS_SLOT);
             return a;
         }
 }
@@ -1082,7 +1082,7 @@ static u32 svc_control_memory(CPU *c) {
             }
             heap_size += size;
         }
-        memset(gptr(a), 0, size);
+        guest_memset(a, 0, size);
         add_region(a, size, perm, linear ? 5 : 5);
         c->r[1] = a;
         return RES_OK;
@@ -1097,7 +1097,7 @@ static u32 svc_control_memory(CPU *c) {
     case 4: {  // MAP addr1 -> addr0 (alias)
         if (mem::lent(addr0, size)) return RES_INVALID_ADDRESS;  // below the heap: a 3DS maps nothing there either
         LOG("[svc] ControlMemory MAP %08x -> %08x size %x (copying, no alias)\n", addr1, addr0, size);
-        memmove(gptr(addr0), gptr(addr1), size);
+        guest_memmove(addr0, gptr(addr1), size);
         add_region(addr0, size, perm, 6);
         c->r[1] = addr0;
         return RES_OK;
@@ -1348,7 +1348,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         sm->other_perm = c->r[0];
         if (!sm->backing) {
             sm->backing = linear_alloc((sm->size + 0xFFF) & ~0xFFFu);
-            memset(gptr(sm->backing), 0, sm->size);
+            guest_memset(sm->backing, 0, sm->size);
         }
         c->r[1] = add_handle(sm);
         c->r[0] = RES_OK;
@@ -1362,7 +1362,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         VLOG("[svc] MapMemoryBlock %s at %08x (backing %08x size %x)\n", sm->name.c_str(), addr, sm->backing, sm->size);
         if (addr && sm->backing && addr != sm->backing) {
             // No aliasing: the block moves to where the game maps it.
-            memmove(gptr(addr), gptr(sm->backing), sm->size);
+            guest_memmove(addr, gptr(sm->backing), sm->size);
             sm->backing = addr;
             if (sm->on_move) sm->on_move(addr);
         } else if (addr) {

@@ -79,6 +79,38 @@ try:
     with open(os.path.join(base, 'run_vsf.bin'), 'rb') as f:
         assert f.read() == vs(1, *prog, tail) + gsx(prog, gprog, gtail), 'both records back as they were logged'
 
+    program_id = 0x0004000000055f00
+    report = Path(base) / 'shader-reports' / f'{program_id:016x}'
+    report.mkdir(parents=True)
+    runtime_data = gsx(prog, gprog, gtail)
+    raw = report / 'shader_misses.bin'
+    raw.write_bytes(runtime_data)
+    timing = Path(base) / 'runtime.log'
+    timing.write_text('[geometry-hot] example timing\n')
+    staged = Path(base) / 'staged'
+    assert shaderlogs.stage_runtime_report(report, program_id, staged) == (1, True)
+    assert (staged / 'runtime-capture.bin').read_bytes() == runtime_data
+    assert (staged / 'runtime-geometry-profile.log').read_bytes() == timing.read_bytes()
+    for title, data in ((program_id + 1, runtime_data), (program_id, runtime_data[:-1])):
+        raw.write_bytes(data)
+        try:
+            shaderlogs.stage_runtime_report(report, title, Path(base) / 'invalid')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('invalid shader report was accepted')
+    assert not (Path(base) / 'invalid').exists()
+
+    capture = Path(base) / 'capture.bin'
+    output = Path(base) / 'export.vsf'
+    capture.write_bytes(log + gsx(prog, gprog, gtail))
+    assert shaderlogs.export_geometry_observations(Path(base) / 'dvlb.bin', capture, output) == (1, 1)
+    assert output.read_bytes() == vsf[shaderlogs.VSF:]
+    (Path(base) / 'dvlb.gsl').unlink()
+    assert shaderlogs.restore(base) == (0, 1)
+    assert (Path(base) / 'export_vsf.bin').read_bytes() == b''
+    (Path(base) / 'dvlb.gsl').write_bytes(shaderlogs._dvlb_tool().gs_record(2, gprog[0], gprog[1]))
+
     src, dst = Path(base) / 'source', Path(base) / 'bundled'
     logs = src / 'shader_logs'
     logs.mkdir(parents=True)

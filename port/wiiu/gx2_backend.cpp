@@ -1,3 +1,4 @@
+#include "vram_write_tracking.h"
 // The PICA200 on GX2. Modeled on runtime/gpu/metal.mm, with the same division of labour: registers are decoded by the shared code
 // in runtime/gpu, and this file turns each draw into GPU state. Shaders are compiled ahead of time (tools/shadergen_main.cpp); a
 // draw whose vertex program has no compiled shader is shaded on the CPU instead, and logged so that a later build can include it.
@@ -13,6 +14,7 @@
 #include <coreinit/memheap.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <coreinit/title.h>
 #include <gfd.h>
 #include <gx2/clear.h>
 #include <gx2/context.h>
@@ -30,6 +32,7 @@
 #include <gx2/texture.h>
 #include <gx2/utils.h>
 #include <malloc.h>
+#include <sys/stat.h>
 #include <vpad/input.h>
 #include <whb/gfx.h>
 
@@ -512,9 +515,22 @@ bool uber_fallback;  // a fragment state with no compiled shader draws with them
 bool stale_check;  // a file named "stalecheck": hashes each texture once a flip and logs those whose bytes changed with no notice. The renderer only looks again when told.
 // what the card thread still has to add to shader_misses.bin: this thread must never wait for the card
 std::mutex miss_m;
-std::vector<u8> miss_buf;
-void miss_put(const void *p, size_t n) {
-    std::lock_guard<std::mutex> lk(miss_m);
+std::vector<u8> miss_buf, wireless_misses;
+u32 wireless_misses_dropped;
+std::string shader_profile_buf;
+struct ShaderMissRecord {
+    std::lock_guard<std::mutex> lock{miss_m};
+    const size_t start = miss_buf.size();
+    ~ShaderMissRecord() {
+        constexpr size_t max_wireless_backlog = 2 * 1024 * 1024;
+        const size_t bytes = miss_buf.size() - start;
+        if (bytes <= max_wireless_backlog - wireless_misses.size())
+            wireless_misses.insert(wireless_misses.end(), miss_buf.begin() + start, miss_buf.end());
+        else
+            wireless_misses_dropped++;
+    }
+};
+void miss_put(const void *p, size_t n) {  // caller holds miss_m for the entire record
     miss_buf.insert(miss_buf.end(), (const u8 *)p, (const u8 *)p + n);
 }
 volatile u32 gpu_busy_us;  // time the GPU thread spent working, not waiting
@@ -993,9 +1009,12 @@ GX2PixelShader *find_ps(const DrawState &ds) {
         ps_table[compile_key].shader = fallback;  // log the first raw state once
         ps_table[compile_key].index = MISSED;
         const u32 n = le32((u32)k.size());
-        miss_put("FS  ", 4);
-        miss_put(&n, 4);
-        miss_put(k.data(), k.size());
+        {
+            ShaderMissRecord record;
+            miss_put("FS  ", 4);
+            miss_put(&n, 4);
+            miss_put(k.data(), k.size());
+        }
         if ((ds.need_shade || ds.wbuffer || ds.scissor_mode == 1) && shader_compile_on()) shader_compile_request(false, compile_key, gen_fs_glsl(normalized), 0);  // gfx_pump installs it under the same canonical key
     }
     seen = {quick, r, fallback ? ps_fallback_epoch : 0};
@@ -1521,6 +1540,8 @@ struct VtxEntry {
     void *buf = nullptr;
     u32 size = 0;
     u64 hash = 0;
+    bool block_hash = false;
+    u32 write_stamp = 0;
     u32 used = 0, checked = 0;  // flips, command lists
 };
 std::unordered_map<u64, VtxEntry> vtx_cache;
@@ -1528,6 +1549,142 @@ std::vector<std::pair<void *, u32>> vtx_retired;  // buffers the GPU may still r
 u64 vtx_cache_size, st_vtx_hits, st_vtx_misses;
 u32 vtx_list;
 constexpr u64 kVtxCacheMax = 48u << 20;
+
+struct VertexSetupProfile {
+    OSTime hash = 0, copy = 0, flush = 0, bind = 0;
+    u64 hashed_bytes = 0, hash_calls = 0;
+    u32 cross_list_checked = 0, cross_list_changed = 0;
+};
+VertexSetupProfile vertex_setup_profile;
+
+// Diagnostic only: sample indexed draws to see how much of their min..max
+// vertex span is actually referenced. No rendering decision uses these values.
+std::atomic<bool> vertex_density_experiment{false};
+u64 vertex_density_draws = 0, vertex_density_span = 0, vertex_density_unique = 0;
+
+struct VertexHashRange {
+    u32 list, writes, address, bytes;
+};
+std::atomic<bool> vertex_ranges_requested{false};
+bool vertex_ranges_active = false;
+u32 vertex_ranges_written = 0, vertex_ranges_count = 0, vertex_ranges_overflow = 0;
+std::array<VertexHashRange, 2048> vertex_ranges;
+
+void capture_vertex_hash_ranges() {
+    if (vertex_ranges_active) {
+        LOG("[vertex-ranges] frame %llu count %u overflow %u\n",
+            (unsigned long long)st_flips, vertex_ranges_count, vertex_ranges_overflow);
+        for (u32 i = 0; i < vertex_ranges_count; ++i) {
+            const auto &range = vertex_ranges[i];
+            LOG("[vertex-range] %u %u %08x %u\n", range.list, range.writes, range.address, range.bytes);
+        }
+        vertex_ranges_count = vertex_ranges_overflow = 0;
+    }
+    vertex_ranges_active = vertex_ranges_requested.exchange(false, std::memory_order_relaxed);
+}
+
+constexpr u32 kVertexBlockSize = 4096;
+struct VertexBlockHash {
+    u64 hash = 0;
+    u32 list = 0, frame = 0, write_token = 0;
+    bool valid = false;
+};
+std::array<VertexBlockHash, mem::VRAM_SIZE / kVertexBlockSize> vertex_blocks;
+// Reuse full 4 KiB hashes within one command list. Explicit GPU writes
+// invalidate affected blocks; the next list checks ordinary CPU writes.
+std::atomic<u32> vertex_block_mode{1};
+bool vertex_tracker_available = false;
+// Two 32-bit lanes for the Wii U CPU. Both lanes read every source byte.
+std::atomic<u32> vertex_hash_experiment{1};
+
+u64 vertex_hash_bytes(const u8 *src, size_t bytes) {
+    if (!vertex_hash_experiment.load(std::memory_order_relaxed)) return hash_bytes(src, bytes);
+    u32 a = 0x9e3779b9u ^ (u32)bytes;
+    u32 b = 0x85ebca6bu ^ (u32)(bytes >> 16);
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        u32 x, y;
+        memcpy(&x, src + i, 4);
+        memcpy(&y, src + i + 4, 4);
+        const u32 left = (a ^ x) * 0x85ebca6bu;
+        a = ((left << 13) | (left >> 19)) ^ b;
+        const u32 right = (b ^ y) * 0xc2b2ae35u;
+        b = ((right << 17) | (right >> 15)) ^ a;
+    }
+    for (; i < bytes; ++i) {
+        a = (a ^ src[i]) * 0x85ebca6bu;
+        b = (b + src[i]) * 0xc2b2ae35u;
+    }
+    a ^= a >> 16; a *= 0x7feb352du; a ^= a >> 15;
+    b ^= b >> 16; b *= 0x846ca68bu; b ^= b >> 15;
+    return (u64(a) << 32) | b;
+}
+
+u64 vertex_block_hash(u32 address, const u8 *src, u32 bytes, u32 &scanned, u32 mode) {
+    const u32 head = std::min(bytes, (-address) & (kVertexBlockSize - 1));
+    u64 hash = head ? vertex_hash_bytes(src, head) : 0;
+    scanned = head;
+    for (u32 offset = head; bytes - offset >= kVertexBlockSize; offset += kVertexBlockSize) {
+        const u32 index = (address + offset - mem::VRAM_PADDR) / kVertexBlockSize;
+        auto &block = vertex_blocks[index];
+        const u32 token = mode == 4 ? wiiu::vram_writes.token(index) : 0;
+        const bool same_frame = block.frame == (u32)st_flips;
+        const bool reusable = mode == 4 ? same_frame && token && block.write_token == token
+                             : mode == 3 ? same_frame : block.list == vtx_list;
+        // Verify a rotating subset of cross-list hits while this diagnostic is enabled.
+        const bool verify = mode == 3 && block.valid && reusable && block.list != vtx_list &&
+                            ((index + (u32)st_flips) & 31) == 0;
+        if (!block.valid || !reusable || verify) {
+            const u64 fresh = vertex_hash_bytes(src + offset, kVertexBlockSize);
+            if ((mode == 2 && block.valid) || verify) {
+                ++vertex_setup_profile.cross_list_checked;
+                if (fresh != block.hash) {
+                    ++vertex_setup_profile.cross_list_changed;
+                    if (verify) {
+                        LOG("[vertex-block-audit] changed VRAM at %08x; same-frame reuse disabled\n", address + offset);
+                        vertex_block_mode.store(0, std::memory_order_relaxed);
+                        vertex_blocks.fill({});
+                        u32 retry_scanned = 0;
+                        const u64 retry = vertex_block_hash(address, src, bytes, retry_scanned, 1);
+                        scanned += kVertexBlockSize + retry_scanned;
+                        return retry;
+                    }
+                }
+            }
+            const u32 confirmed = token && wiiu::vram_writes.token(index) == token ? token : 0;
+            block = {fresh, vtx_list, (u32)st_flips, confirmed, true};
+            scanned += kVertexBlockSize;
+        }
+        hash = (hash ^ block.hash) * 0x9E3779B97F4A7C15ull;
+    }
+    const u32 tail = (bytes - head) % kVertexBlockSize;
+    scanned += tail;
+    return tail ? (hash ^ vertex_hash_bytes(src + bytes - tail, tail)) * 0xC2B2AE3D27D4EB4Full : hash;
+}
+
+u64 vertex_data_hash(u32 address, const u8 *src, u32 bytes, u32 mode) {
+    if (vertex_ranges_active) {
+        if (vertex_ranges_count < vertex_ranges.size())
+            vertex_ranges[vertex_ranges_count++] = {vtx_list, vertex_ranges_written, address, bytes};
+        else
+            vertex_ranges_overflow++;
+    }
+    const auto start = prof_now();
+    u32 scanned = bytes;
+    const u64 hash = mode ? vertex_block_hash(address, src, bytes, scanned, mode) : vertex_hash_bytes(src, bytes);
+    if (start) {
+        vertex_setup_profile.hash += OSGetSystemTime() - start;
+        vertex_setup_profile.hashed_bytes += scanned;
+        vertex_setup_profile.hash_calls++;
+    }
+    return hash;
+}
+
+void bind_vertex_buffer(u32 index, u32 size, u32 stride, const void *data) {
+    const auto start = prof_now();
+    GX2SetAttribBuffer(index, size, stride, data);
+    if (start) vertex_setup_profile.bind += OSGetSystemTime() - start;
+}
 
 void vtx_retire(VtxEntry &e) {
     if (e.buf) vtx_retired.push_back({e.buf, (u32)st_flips + 4});
@@ -1537,8 +1694,17 @@ void vtx_retire(VtxEntry &e) {
 }
 
 void vtx_invalidate(u32 paddr, u32 size) {
+    ++vertex_ranges_written;
+    const u64 start = std::max(paddr, mem::VRAM_PADDR);
+    const u64 end = std::min<u64>(u64(paddr) + size, mem::VRAM_PADDR + mem::VRAM_SIZE);
+    if (start < end) {
+        wiiu::vram_writes.dirty(mem::VRAM_BASE + (start - mem::VRAM_PADDR), end - start);
+        const auto first = (start - mem::VRAM_PADDR) / kVertexBlockSize;
+        const auto last = (end - 1 - mem::VRAM_PADDR) / kVertexBlockSize;
+        for (auto i = first; i <= last; ++i) vertex_blocks[i].valid = false;
+    }
     for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
-        if (it->second.addr < paddr + size && paddr < it->second.addr + it->second.bytes) {
+        if (it->second.addr < u64(paddr) + size && paddr < u64(it->second.addr) + it->second.bytes) {
             vtx_retire(it->second);
             it = vtx_cache.erase(it);
         } else ++it;
@@ -1571,10 +1737,17 @@ void vtx_cache_flip() {
 // if more than the last vertex's 16 (a whole vertex array's copy)
 template <typename Fill>
 const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true) {
+    const auto copy = [&](void *out) {
+        const auto start = prof_now();
+        fill(out, src);
+        if (start) vertex_setup_profile.copy += OSGetSystemTime() - start;
+    };
     const auto stream = [&] {
         void *w = ring_alloc(size + 64, 64);
-        fill(w, src);
+        copy(w);
+        const auto start = prof_now();
         DCFlushRange(w, size);
+        if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
         return w;
     };
     if (!use_vtx_cache) return stream();
@@ -1584,7 +1757,17 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     auto [it, inserted] = vtx_cache.try_emplace(key);
     VtxEntry &e = it->second;
     const bool same_source = e.addr == addr && e.bytes == bytes;
-    if (e.buf && same_source && e.size == size && (e.checked == vtx_list || hash_bytes(src, bytes) == e.hash)) {
+    const u32 mode = bytes >= 2 * kVertexBlockSize &&
+        addr >= mem::VRAM_PADDR && u64(addr) + bytes <= mem::VRAM_PADDR + mem::VRAM_SIZE
+        ? vertex_block_mode.load(std::memory_order_relaxed) : 0;
+    const bool tracked = mode == 4;
+    const u32 stamp = tracked ? wiiu::vram_writes.stamp() : 0;
+    if (tracked && !stamp) return stream();
+    const bool checked = e.checked == vtx_list && (!tracked || e.write_stamp == stamp);
+    if (e.buf && same_source && e.size == size && e.block_hash == (mode != 0) &&
+        (!tracked || e.write_stamp) && (checked || vertex_data_hash(addr, src, bytes, mode) == e.hash) &&
+        (!tracked || wiiu::vram_writes.stamp() == stamp)) {
+        e.write_stamp = stamp;
         e.checked = vtx_list;
         e.used = now;
         if (cpu_timing_enabled()) st_vtx_hits++;
@@ -1601,12 +1784,17 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream();
     void *buf = memalign(64, size + 64);
     if (!buf) return stream();
-    fill(buf, src);
+    const u32 copy_stamp = tracked ? wiiu::vram_writes.stamp() : 0;
+    copy(buf);
     // A retired mesh's heap address can still be in the GPU attribute cache.
+    const auto start = prof_now();
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buf, size);
+    if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
     e.buf = buf;
     e.size = size;
-    e.hash = hash_bytes(src, bytes);
+    e.hash = vertex_data_hash(addr, src, bytes, mode);
+    e.block_hash = mode != 0;
+    e.write_stamp = tracked && wiiu::vram_writes.stamp() == copy_stamp ? copy_stamp : 0;
     e.checked = vtx_list;
     vtx_cache_size += size;
     return buf;
@@ -1701,8 +1889,31 @@ std::vector<Fill> pending_fills;
 
 MemoryFills memory_fills;
 
+// Avoid resending unchanged GX2 shader bindings during long sprite runs.
+// Every context restore invalidates the record before the next draw.
+GX2VertexShader *bound_vertex_shader;
+GX2PixelShader *bound_pixel_shader;
+GX2FetchShader *bound_fetch_shader;
+bool shader_bind_cache_enabled;  // opt-in only; no measured FPS gain in Dark Moon's mission menu
+u64 skipped_vertex_bindings, skipped_pixel_bindings, skipped_fetch_bindings;
+void bind_vertex_shader(GX2VertexShader *shader) {
+    if (shader_bind_cache_enabled && bound_vertex_shader == shader) { ++skipped_vertex_bindings; return; }
+    GX2SetVertexShader(bound_vertex_shader = shader);
+}
+void bind_pixel_shader(GX2PixelShader *shader) {
+    if (shader_bind_cache_enabled && bound_pixel_shader == shader) { ++skipped_pixel_bindings; return; }
+    GX2SetPixelShader(bound_pixel_shader = shader);
+}
+void bind_fetch_shader(GX2FetchShader *shader) {
+    if (shader_bind_cache_enabled && bound_fetch_shader == shader) { ++skipped_fetch_bindings; return; }
+    GX2SetFetchShader(bound_fetch_shader = shader);
+}
+
 void restore_context() {
     GX2SetContextState(ctx);
+    bound_vertex_shader = nullptr;
+    bound_pixel_shader = nullptr;
+    bound_fetch_shader = nullptr;
     shader_mode();
     state_lost = true;
     cur_color = cur_depth = nullptr;
@@ -2543,7 +2754,9 @@ void bind_targets(const RTConfig &rt, const DrawState *ds = nullptr) {
         if (d) GX2SetDepthBuffer(&d->db);
         cur_depth = d;
     }
-    gt_mark(GT_DRAW, c->addr);
+    // The game reuses one guest address for targets of different sizes. Keep
+    // them separate in GPU timing, so a slow preview names its actual pass.
+    gt_mark(GT_DRAW, (u64)c->addr | (u64)c->sw << 32 | (u64)c->sh << 48);
 }
 
 // A draw is about to use the depth buffer just bound. If it's in the shared block, or new and never filled, it needs its pending clear now. If a shared one has neither
@@ -3056,6 +3269,34 @@ DrawTraceFrame draw_trace_current{}, draw_trace_ready{};
 std::mutex draw_trace_mutex;
 std::atomic<bool> capture_materials{false};
 
+// Low-overhead draw census for scenes that submit thousands of repeated draws.
+// Fixed storage avoids allocation and GPU timestamp commands in the hot path.
+struct DrawCensus {
+    GX2PixelShader *ps;
+    u64 vs;
+    u32 target, width, height, draws, vertices;
+};
+std::array<DrawCensus, 256> draw_census{};
+u32 draw_census_overflow;
+
+void census_draw(const DrawState &ds, GX2PixelShader *ps, u64 vs, u32 vertices) {
+    u32 slot = ((u32)(uintptr_t)ps ^ (u32)vs ^ (u32)(vs >> 32) ^ ds.rt.color_addr) & (draw_census.size() - 1);
+    for (u32 tries = 0; tries < draw_census.size(); ++tries, slot = (slot + 1) & (draw_census.size() - 1)) {
+        auto &entry = draw_census[slot];
+        if (!entry.draws) {
+            entry = {ps, vs, ds.rt.color_addr, ds.rt.w, ds.rt.h, 1, vertices};
+            return;
+        }
+        if (entry.ps == ps && entry.vs == vs && entry.target == ds.rt.color_addr &&
+            entry.width == ds.rt.w && entry.height == ds.rt.h) {
+            ++entry.draws;
+            entry.vertices += vertices;
+            return;
+        }
+    }
+    ++draw_census_overflow;
+}
+
 void trace_draw(const DrawState &ds, GX2PixelShader *ps, u64 vs) {
     focused_shader_key = 0;
     const bool materials = capture_materials.load(std::memory_order_relaxed);
@@ -3126,7 +3367,8 @@ void publish_draw_trace() {
     frame.count = frame.overflow = 0;
 }
 
-void begin_draw_common(const DrawState &ds, GX2PixelShader *ps, u64 vs = 0) {
+void begin_draw_common(const DrawState &ds, GX2PixelShader *ps, u64 vs = 0, u32 vertices = 0) {
+    if (vertices) census_draw(ds, ps, vs, vertices);
     const bool generic = ps && generic_pixel_shaders.contains(ps);
     if (generic) {
         ++st_fragment_fallback[ds.lighting != 0];
@@ -3144,7 +3386,7 @@ void begin_draw_common(const DrawState &ds, GX2PixelShader *ps, u64 vs = 0) {
         state_sent_valid = false;
     }
     set_state(ds);
-    GX2SetPixelShader(ps);
+    bind_pixel_shader(ps);
     lap(P_STATE);
     set_fragment(ds, generic);
 }
@@ -3224,6 +3466,41 @@ static u64 gsx_key(const Gx2Draw &d) {
 
 static std::atomic<bool> darkmoon_gpu_rain_enabled{true};
 
+struct GeometrySubmission {
+    u64 key = 0, draws = 0, instances = 0;
+};
+static GeometrySubmission geometry_submissions[64];
+static u32 geometry_submission_count, geometry_submission_overflow;
+
+static void note_geometry_submission(u64 key, u32 instances) {
+    u32 i = 0;
+    while (i < geometry_submission_count && geometry_submissions[i].key != key) i++;
+    if (i == geometry_submission_count) {
+        if (i == std::size(geometry_submissions)) {
+            geometry_submission_overflow++;
+            return;
+        }
+        geometry_submissions[i] = {key, 0, 0};
+        geometry_submission_count++;
+    }
+    geometry_submissions[i].draws++;
+    geometry_submissions[i].instances += instances;
+}
+
+static void report_geometry_submissions() {
+    for (u32 i = 0; i < geometry_submission_count; i++) {
+        const auto &entry = geometry_submissions[i];
+        char line[128];
+        snprintf(line, sizeof line, "[geometry-gpu] key %016llx draws %llu instances %llu\n",
+                 (unsigned long long)entry.key, (unsigned long long)entry.draws, (unsigned long long)entry.instances);
+        LOG("%s", line);
+        wiiu::gfx_shader_profile(line);
+    }
+    if (geometry_submission_overflow)
+        LOG("[geometry-gpu] bounded report omitted %u draws\n", geometry_submission_overflow);
+    geometry_submission_count = geometry_submission_overflow = 0;
+}
+
 bool gx2_gsx_ready(const Gx2Draw &d, u64 &key) {
     key = gsx_key(d);
     // Keep the compiled CPU path available for comparisons and recovery.
@@ -3240,6 +3517,7 @@ bool gx2_gsx_ready(const Gx2Draw &d, u64 &key) {
     }
     const u32 size = le32((u32)rec.size() * 4 + 88);  // after the tag: what a log reader steps over
     ++st_gsx_misses;
+    ShaderMissRecord record;
     miss_put("GSX ", 4);
     miss_put(&size, 4);
     miss_put(rec.data(), rec.size() * 4);
@@ -3293,20 +3571,23 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         vs_table.find(key)->second.index = ~0u;
         // the shader generator on the PC reads these: little-endian
         ++st_vs_misses;
-        miss_put("VS  ", 4);
-        const u32 hdr[3] = {le32(d.entry), le32(g.vs.code_size), le32(g.vs.swizzle_size)};
-        miss_put(hdr, sizeof hdr);
-        for (u32 i = 0; i < g.vs.code_size; i++) {
-            const u32 w = le32(g.vs.code[i]);
-            miss_put(&w, 4);
+        {
+            ShaderMissRecord record;
+            miss_put("VS  ", 4);
+            const u32 hdr[3] = {le32(d.entry), le32(g.vs.code_size), le32(g.vs.swizzle_size)};
+            miss_put(hdr, sizeof hdr);
+            for (u32 i = 0; i < g.vs.code_size; i++) {
+                const u32 w = le32(g.vs.code[i]);
+                miss_put(&w, 4);
+            }
+            for (u32 i = 0; i < g.vs.swizzle_size; i++) {
+                const u32 w = le32(g.vs.swizzle[i]);
+                miss_put(&w, 4);
+            }
+            miss_put(g.vs.b, 16);
+            miss_put(g.vs.i, 16);
+            miss_put(d.slot_src, 24);
         }
-        for (u32 i = 0; i < g.vs.swizzle_size; i++) {
-            const u32 w = le32(g.vs.swizzle[i]);
-            miss_put(&w, 4);
-        }
-        miss_put(g.vs.b, 16);
-        miss_put(g.vs.i, 16);
-        miss_put(d.slot_src, 24);
         LOG("[gx2] no compiled vertex shader %016llx, entry %u\n", (unsigned long long)key, d.entry);
         // The console compiles the shader itself, as it does pixel shaders (install_compiled puts it in the table), and this draw and the
         // next ones go the CPU way meanwhile. A build's dump scan misses programs a game keeps outside shader binaries: 63 of
@@ -3361,8 +3642,8 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
     lap(P_BIND);
     GX2PixelShader *const ps = find_ps(ds);
     lap(P_PS);
-    begin_draw_common(ds, ps, key);
-    GX2SetVertexShader(vs.shader);
+    begin_draw_common(ds, ps, key, d.count);
+    bind_vertex_shader(vs.shader);
     if (d.outline_color) {
         // Both sides, pushed back by as much as the mesh's slope gives over the outline's width, plus enough to cover two shaders rounding
         // the same position differently: the model stays in front, and what's left is the part past its edge. set_state's cull write turns
@@ -3422,7 +3703,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         u32 buf = 0;
         auto bind = [&](s32 location, V4 *c, u32 elements, bool instance) {
             DCFlushRange(c, elements * 16);
-            GX2SetAttribBuffer(buf, elements * 16, 16, c);
+            bind_vertex_buffer(buf, elements * 16, 16, c);
             fk.s[fk.count++] = float4_stream(location, buf++, 0, instance);
         };
         for (u32 j = 0; j < run_vertices; j++)
@@ -3437,9 +3718,10 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         for (u32 k = 0; k < per; k++) c[k] = V4{{(float)(k / 3), (float)(k % 3), 0, 1}};
         bind(vs.corner, c, per, false);
         lap(P_ATTR);
-        GX2SetFetchShader(get_fetch(fk));
+        bind_fetch_shader(get_fetch(fk));
         GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, per, 0, runs);
         lap(P_DRAW);
+        note_geometry_submission(key, runs);
         st_draws++;
         return true;
     }
@@ -3461,6 +3743,20 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         DCFlushRange((void *)ip, draw_count * 2);
     } else if (d.indexed) {
         gpu_ip = draw_indices(d.index_addr, ip, draw_count, index_u16, minv, maxv);
+    }
+    if (d.indexed && vertex_density_experiment.load(std::memory_order_relaxed) &&
+        ((++vertex_density_draws & 15) == 0)) {
+        std::array<u32, 2048> seen{};  // one bit per possible 16-bit index
+        u32 unique = 0;
+        for (u32 i = 0; i < draw_count; ++i) {
+            u16 value = ip[i];
+            if (index_u16) { memcpy(&value, ip + 2 * i, 2); value = le16(value); }
+            const u32 bit = 1u << (value & 31);
+            u32 &word = seen[value >> 5];
+            if (!(word & bit)) { word |= bit; ++unique; }
+        }
+        vertex_density_span += maxv - minv + 1;
+        vertex_density_unique += unique;
     }
 
     lap(P_RANGE);
@@ -3491,7 +3787,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
             V4 *values = (V4 *)ring_alloc(d.count * sizeof(V4), 64);
             for (u32 vertex = 0; vertex < d.count; vertex++) values[vertex] = a >= 0 ? immediate[vertex * 16 + a] : V4{};
             DCFlushRange(values, d.count * sizeof(V4));
-            GX2SetAttribBuffer(buf, d.count * sizeof(V4), sizeof(V4), values);
+            bind_vertex_buffer(buf, d.count * sizeof(V4), sizeof(V4), values);
             fk.s[fk.count++] = float4_stream(vs.location[r], buf++, 0, false);
             continue;
         }
@@ -3501,7 +3797,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
             static const float k_zero[4] = {0, 0, 0, 0}, k_unit[4] = {0, 0, 0, 1};
             const float *v = !at ? (memcmp(g.default_attr[r].v, k_zero, 16) ? g.default_attr[r].v : k_unit)
                                  : at->is_default ? g.default_attr[a].v : k_unit;
-            GX2SetAttribBuffer(buf, 16, 16, constant_vertex(v));
+            bind_vertex_buffer(buf, 16, 16, constant_vertex(v));
             fk.s[fk.count++] = float4_stream(vs.location[r], buf, 0, true);
             buf++;
             continue;
@@ -3526,7 +3822,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                                                         vertex_array_bytes(x, count), !d.outline_color);
                 bound = (s32)buf++;
                 // addressed as if it held vertex 0 too, as the indices count from there
-                GX2SetAttribBuffer((u32)bound, (maxv + 1) * step + 64, step, copy - minv * step);
+                bind_vertex_buffer((u32)bound, (maxv + 1) * step + 64, step, copy - minv * step);
             }
             GX2AttribStream s{};
             s.location = vs.location[r];
@@ -3576,7 +3872,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                 }
             }, 0, !d.outline_color);
             // the buffer is addressed as if it held vertex 0 too, as the indices count from there
-            GX2SetAttribBuffer(buf, (maxv + 1) * stride, stride, (const u8 *)w - minv * stride);
+            bind_vertex_buffer(buf, (maxv + 1) * stride, stride, (const u8 *)w - minv * stride);
             GX2AttribStream s{};
             s.location = vs.location[r];
             s.buffer = buf;
@@ -3616,7 +3912,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                     if (elems == 1) *dst++ = 0;
                 }
             }, 0, !d.outline_color);
-            GX2SetAttribBuffer(buf, (maxv + 1) * stride, stride, (const u8 *)copy - minv * stride);
+            bind_vertex_buffer(buf, (maxv + 1) * stride, stride, (const u8 *)copy - minv * stride);
             s.offset = 0;
         }
         s.type = GX2_ATTRIB_INDEX_PER_VERTEX;
@@ -3631,7 +3927,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         buf++;
     }
     lap(P_ATTR);
-    GX2SetFetchShader(get_fetch(fk));
+    bind_fetch_shader(get_fetch(fk));
     const GX2PrimitiveMode mode = d.topology == 1 ? GX2_PRIMITIVE_MODE_TRIANGLE_STRIP : d.topology == 2 ? GX2_PRIMITIVE_MODE_TRIANGLE_FAN : GX2_PRIMITIVE_MODE_TRIANGLES;
     if (focused_shader_key) gt_mark(GT_SHADER, focused_shader_key);
     if (d.indexed)
@@ -3690,8 +3986,8 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             take_depth_block(rt);
             break;
         }
-    GX2SetVertexShader(vs_passthrough);
-    GX2SetFetchShader(fetch);
+    bind_vertex_shader(vs_passthrough);
+    bind_fetch_shader(fetch);
     if (whole) GX2SetAttribBuffer(0, bytes, sizeof(OutVertex), v);
     static const V4 k_none[96] = {};
     // A part: a run of a segment's triangles with just the vertices they use, renumbered, PART_VERTICES at most (and twice as many
@@ -3785,6 +4081,7 @@ void gx2_copied_to_memory(u32 paddr, u32 size) {
 // A geometry shader the CPU runs, once per program and entry, for the next build (tools/pica_to_c.py makes C of it): a "GS  " record among the
 // misses, as a "VS  " one but with no tail. tools/misses_to_log.py puts these in a .gsl file of their own.
 void gx2_note_gs(u32 entry, const ShaderSetup &s) {
+    ShaderMissRecord record;
     miss_put("GS  ", 4);
     const u32 hdr[3] = {le32(entry), le32(s.code_size), le32(s.swizzle_size)};
     miss_put(hdr, sizeof hdr);
@@ -4004,9 +4301,9 @@ void draw_screen(const Screen &s, u32 x, u32 y, u32 w, u32 h) {
 
 void begin_blit() {
     shader_mode();
-    GX2SetVertexShader(vs_blit);
-    GX2SetPixelShader(ps_blit);
-    GX2SetFetchShader(blit_fetch);
+    bind_vertex_shader(vs_blit);
+    bind_pixel_shader(ps_blit);
+    bind_fetch_shader(blit_fetch);
     auto *u = (u32 *)ring_alloc(256, 256);
     const float tint[8] = {1, 1, 1, 1, 0, 0, 0, 0};
     for (u32 i = 0; i < 8; i++) u[i] = swap_float(tint[i]);
@@ -4034,7 +4331,7 @@ void gpu_decode(Tex &e, const u32 *rows) {
     GX2SetColorBuffer(&e.cb, GX2_RENDER_TARGET_0);
     cur_color = nullptr;
     begin_blit();
-    GX2SetPixelShader(ps_decode[e.fmt]);
+    bind_pixel_shader(ps_decode[e.fmt]);
     auto *u = (u32 *)ring_alloc(256, 256);  // the texture's size, in the blit block's tint: the shader may not ask the texture
     const float dims[8] = {(float)e.w, (float)e.h, 1.0f / s.width, (float)s.width, 0, 0, 0, 0};
     for (u32 i = 0; i < 8; i++) u[i] = swap_float(dims[i]);
@@ -4285,9 +4582,12 @@ static void report_frame_pacing(OSTime began) {
     buckets[bucket]++;
     count++;
     if (now - start < OSSecondsToTicks(2)) return;
-    LOG("[pace] %u frames in %u ms; max gap %u us; gaps <=20/35/50/67/100/>100 ms: %u %u %u %u %u %u\n",
-        count, (u32)OSTicksToMilliseconds(now - start), longest,
-        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5]);
+    char line[160];
+    snprintf(line, sizeof line, "[pace] %u frames in %u ms; max gap %u us; gaps <=20/35/50/67/100/>100 ms: %u %u %u %u %u %u\n",
+             count, (u32)OSTicksToMilliseconds(now - start), longest,
+             buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5]);
+    LOG("%s", line);
+    wiiu::gfx_shader_profile(line);
     start = now;
     count = longest = 0;
     memset(buckets, 0, sizeof buckets);
@@ -4346,6 +4646,7 @@ void present() {
     GX2SetDRCEnable(TRUE);
     const OSTime scan_submitted = OSGetSystemTime();
     publish_draw_trace();
+    capture_vertex_hash_ranges();
     st_flips++;
     if (st_flips == 1) {
         OSReport("[3dii-u startup] first GPU present submitted\n");
@@ -4786,7 +5087,7 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
         depth_tex.compMap = 0x00010203;
         GX2InitTextureRegs(&depth_tex);
         GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, depth_tex.surface.image, depth_tex.surface.imageSize);
-        GX2SetPixelShader(ps_depth_copy);
+        bind_pixel_shader(ps_depth_copy);
         auto *u = (u32 *)ring_alloc(256, 256);
         memset(u, 0, 256);
         u[0] = swap_float(scaling ? 0.5f / in_w : 0.0f);
@@ -5313,6 +5614,7 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
             memory_fills.forget(t.out_paddr, t.out_size);
             transfer_convert(src, dst, t.in_dims, t.out_dims, t.flags);
             DCFlushRange(dst, t.out_size);
+            vtx_invalidate(t.out_paddr, t.out_size);
             t.src = nullptr;  // The whole copy is now in memory; replaying it would undo newer writes.
         }
     }
@@ -5798,6 +6100,8 @@ void gfx_thread_init() {
         LOG("[gx2] Pokémon X: vertex cache bypass enabled\n");
     }
     if (has_darkmoon_profile()) {
+        // Tracked reuse remains available for debugger comparisons; use the
+        // ordinary full-source hash path by default until a replacement wins.
         light_guard_experiment.store(1, std::memory_order_relaxed);
         copy_rect_experiment.store(true, std::memory_order_relaxed);
         apply_darkmoon_profile();
@@ -5814,6 +6118,10 @@ void gfx_thread_init() {
     wiiu::fs_end();
     gfx_is_ready = true;
     LOG("[gx2] ready: TV %ux%u, GamePad %ux%u\n", tv_cb->surface.width, tv_cb->surface.height, drc_cb->surface.width, drc_cb->surface.height);
+}
+
+void gfx_enable_tracked_vertex_reuse(bool available) {
+    vertex_tracker_available = available;
 }
 
 bool gfx_ready() { return gfx_is_ready; }
@@ -5856,17 +6164,61 @@ void gfx_report_draw_trace() {
 }
 
 void gfx_take_misses(std::vector<u8> &out) {
+    u32 dropped;
+    {
+        std::lock_guard<std::mutex> lk(miss_m);
+        out.swap(wireless_misses);
+        dropped = wireless_misses_dropped;
+        wireless_misses_dropped = 0;
+    }
+    if (dropped) LOG("[shader-report] wireless backlog omitted %u records; use the SD capture\n", dropped);
+}
+
+extern "C" const char g_build_stamp[];
+
+void gfx_shader_profile(const char *line) {
     std::lock_guard<std::mutex> lk(miss_m);
-    out.swap(miss_buf);
+    if (shader_profile_buf.size() < 64 * 1024) shader_profile_buf += line;
+}
+
+static bool append_shader_report(const std::string &path, const void *data, size_t bytes) {
+    FILE *file = fopen(path.c_str(), "ab");
+    if (!file) return false;
+    const bool wrote = fwrite(data, 1, bytes, file) == bytes;
+    return fclose(file) == 0 && wrote;
 }
 
 void gfx_write_misses() {
     std::vector<u8> out;
-    gfx_take_misses(out);
-    if (out.empty()) return;
-    if (FILE *f = fopen((wiiu::data_dir() + "/shader_misses.bin").c_str(), "ab")) {
-        fwrite(out.data(), 1, out.size(), f);
-        fclose(f);
+    std::string profile;
+    {
+        std::lock_guard<std::mutex> lk(miss_m);
+        out.swap(miss_buf);
+        profile.swap(shader_profile_buf);
+    }
+    if (out.empty() && profile.empty()) return;
+    if (!out.empty() && !append_shader_report(wiiu::data_dir() + "/shader_misses.bin", out.data(), out.size()))
+        OSReport("[shader-report] could not write capture to title save storage\n");
+
+    constexpr const char *root = "fs:/vol/external01/3DS2U/shader-reports";
+    char directory[96];
+    snprintf(directory, sizeof directory, "%s/%016llx", root, (unsigned long long)g_game.program_id);
+    mkdir("fs:/vol/external01/3DS2U", 0777);
+    mkdir(root, 0777);
+    mkdir(directory, 0777);
+    const std::string folder = directory;
+    if (!out.empty() && !append_shader_report(folder + "/shader_misses.bin", out.data(), out.size()))
+        OSReport("[shader-report] could not export capture to SD\n");
+    if (!profile.empty()) {
+        static bool identified = false;
+        if (!identified) {
+            char heading[256];
+            snprintf(heading, sizeof heading, "program %016llx native title %016llx shader pack %016llx build %s\n",
+                     (unsigned long long)g_game.program_id, (unsigned long long)OSGetTitleID(),
+                     (unsigned long long)shipped_set_id, g_build_stamp);
+            profile.insert(0, heading);
+        }
+        identified = append_shader_report(folder + "/shader_profile.log", profile.data(), profile.size());
     }
 }
 void gfx_vblank() { vblank_pending = true; }
@@ -7319,7 +7671,35 @@ static void show_bottom_lcd() {
 }
 
 // (the GPU thread, after each look at its queue) quiet: it had nothing to do for its whole wait. present_rule.h says when a frame is shown.
+static std::atomic<bool> vertex_write_test_requested{false};
+
 void gfx_pump(bool quiet) {
+    if (vertex_write_test_requested.exchange(false, std::memory_order_relaxed)) {
+        constexpr u32 address = mem::VRAM_PADDR + mem::VRAM_SIZE - 3 * kVertexBlockSize;
+        constexpr u32 guest = mem::VRAM_BASE + mem::VRAM_SIZE - 3 * kVertexBlockSize;
+        std::array<u8, 3 * kVertexBlockSize> source{};
+        const auto draw = [&] {
+            return static_cast<const u8 *>(vtx_cached(address, source.data(), 16,
+                source.size() / 16, 0x80, source.size(),
+                [&](void *out, const u8 *from) { memcpy(out, from, source.size()); },
+                source.size(), false));
+        };
+        const u32 previous_mode = vertex_block_mode.exchange(4, std::memory_order_relaxed);
+        const u8 *first = draw();
+        const u8 *reused = draw();
+        wiiu::vram_writes.begin();
+        source[kVertexBlockSize + 11] = 0x5a;
+        wiiu::vram_writes.end(guest + kVertexBlockSize + 11, 1);
+        const u8 *changed = draw();
+        const bool passed = first && reused == first && changed && changed != first &&
+            first[kVertexBlockSize + 11] == 0 && changed[kVertexBlockSize + 11] == 0x5a;
+        LOG("[vertex-write-test] %s: unchanged reuse %d, changed copy %d, old byte %u, new byte %u\n",
+            passed ? "PASS" : "FAIL", reused == first, changed != first,
+            first ? first[kVertexBlockSize + 11] : 255,
+            changed ? changed[kVertexBlockSize + 11] : 255);
+        vtx_invalidate(address, source.size());
+        vertex_block_mode.store(previous_mode, std::memory_order_relaxed);
+    }
     const int pause = debug_menu_request.exchange(-1, std::memory_order_relaxed);
     if (pause >= 0) { menu_is_open = pause != 0; LOG("[debug] menu pause %s\n", pause ? "on" : "off"); }
     const int speed = debug_speed_request.exchange(0, std::memory_order_relaxed);
@@ -7492,6 +7872,27 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "vssimd") && v<=1) g_cpu_vs_simd.store(v!=0,std::memory_order_relaxed);
     else if (!strcmp(name, "cpuattr") && v <= 15) gxt_cpu_attr = v;
     else if (!strcmp(name, "drawtrace") && v <= 1) draw_trace_enabled = v;
+    else if (!strcmp(name, "bindcache") && v <= 1) {
+        shader_bind_cache_enabled = v != 0;
+        bound_vertex_shader = nullptr;
+        bound_pixel_shader = nullptr;
+        bound_fetch_shader = nullptr;
+    }
+    else if (!strcmp(name, "vtxblocks") && v <= 4) {
+        if (v >= 3 && !wiiu_render::darkmoon(g_game.program_id)) return false;
+        if (v == 4 && !vertex_tracker_available) return false;
+        vertex_block_mode.store(v, std::memory_order_relaxed);
+    }
+    else if (!strcmp(name, "vtxhash") && v <= 1) {
+        vertex_hash_experiment.store(v, std::memory_order_relaxed);
+        vertex_blocks.fill({});
+        vtx_drop_all = true;
+    }
+    else if (!strcmp(name, "vtxranges") && v == 1) vertex_ranges_requested.store(true, std::memory_order_relaxed);
+    else if (!strcmp(name, "vtxdensity") && v <= 1) {
+        vertex_density_experiment.store(v != 0, std::memory_order_relaxed);
+    }
+    else if (!strcmp(name, "vtxtest") && v == 1 && vertex_tracker_available) vertex_write_test_requested.store(true, std::memory_order_relaxed);
     else if (!strcmp(name, "vtxcache")) {  // the vertex data cache (vtx_cached); off drops what it holds
         use_vtx_cache = v;
         if (!v) vtx_drop_all = true;  // by the GPU thread, at its next flip
@@ -7558,6 +7959,7 @@ float gfx_report() {
 static void write_report() {
     static OSTime last_t;
     static u64 last_flips, last_draws, last_cpu_draws;
+    static u64 last_skipped_vertex, last_skipped_pixel, last_skipped_fetch;
     static u64 last_ps_misses, last_vs_misses, last_gsx_misses;
     static u32 last_busy;
     static u32 last_lcd_swaps[2];
@@ -7565,9 +7967,39 @@ static void write_report() {
     const float secs = std::max(0.001f, OSTicksToMicroseconds(now - (last_t ? last_t : renderer_started)) / 1e6f);
     const float fps = (st_flips - last_flips) / secs;
     const float busy = last_t ? (gpu_busy_us - last_busy) / (secs * 1e6f) * 100 : 0;
+    {
+        char point[256];
+        snprintf(point, sizeof point,
+                 "[shader-window] frame %llu seconds %.3f fps %.1f gpu-busy %.0f draws %llu cpu-draws %llu new-vs %llu new-fs %llu new-gsx %llu\n",
+                 (unsigned long long)st_flips, secs, fps, busy, (unsigned long long)(st_draws - last_draws),
+                 (unsigned long long)(st_cpu_draws - last_cpu_draws), (unsigned long long)(st_vs_misses - last_vs_misses),
+                 (unsigned long long)(st_ps_misses - last_ps_misses), (unsigned long long)(st_gsx_misses - last_gsx_misses));
+        gfx_shader_profile(point);
+        LOG("%s", point);
+    }
     LOG("[gx2] %.1f fps, gpu thread %.0f%% busy, %.0f draws/s, %llu on CPU, %llu fragment misses, %llu textures uploaded (%llu KB, %.1f ms, %llu decoded on the GPU), %u KB textures, %u surfaces\n",
         fps, busy, (st_draws - last_draws) / secs, (unsigned long long)(st_cpu_draws - last_cpu_draws), (unsigned long long)st_ps_misses, (unsigned long long)st_uploads,
         (unsigned long long)(st_upload_bytes >> 10), st_upload_ms, (unsigned long long)st_gpu_decodes, (u32)(tex_memory >> 10), (u32)surfaces.size());
+    LOG("[shader-bind-cache] skipped/s: vertex %.0f pixel %.0f fetch %.0f\n",
+        (skipped_vertex_bindings - last_skipped_vertex) / secs,
+        (skipped_pixel_bindings - last_skipped_pixel) / secs,
+        (skipped_fetch_bindings - last_skipped_fetch) / secs);
+    last_skipped_vertex = skipped_vertex_bindings;
+    last_skipped_pixel = skipped_pixel_bindings;
+    last_skipped_fetch = skipped_fetch_bindings;
+    for (u32 rank = 0; rank < 8; ++rank) {
+        DrawCensus *best = nullptr;
+        for (auto &entry : draw_census)
+            if (entry.draws && (!best || entry.draws > best->draws)) best = &entry;
+        if (!best) break;
+        LOG("[draw-census] rank %u draws %u vertices %u ps=%p vs=%016llx rt=%08x %ux%u\n",
+            rank + 1, best->draws, best->vertices, (void *)best->ps,
+            (unsigned long long)best->vs, best->target, best->width, best->height);
+        best->draws = 0;
+    }
+    if (draw_census_overflow) LOG("[draw-census] overflow %u\n", draw_census_overflow);
+    draw_census.fill({});
+    draw_census_overflow = 0;
     LOG("[gx2 immediate] native draws %llu, CPU shader runs %llu\n", (unsigned long long)st_immediate_draws, (unsigned long long)vtx_immediate_cpu_runs);
     if (st_shipped_vs_reuses || st_shipped_ps_reuses)
         LOG("[prof] duplicate shipped shader loads avoided: %u vertex, %u pixel\n", st_shipped_vs_reuses, st_shipped_ps_reuses);
@@ -7635,6 +8067,7 @@ static void write_report() {
                 (unsigned long long)gpu_fallback_draws[0],(unsigned long long)gpu_fallback_draws[1],(unsigned long long)gpu_fallback_draws[2],(unsigned long long)gpu_fallback_draws[3],(unsigned)g_cpu_vs_simd.load());
         for(auto &count:gpu_fallback_draws)count=0;
         vtx_report_hotspots();
+        report_geometry_submissions();
         vtx_cpu = {};
     }
     LOG("[fragment-route] specialized %llu; generic unlit %llu lit %llu; simple %llu; material %llu; lighting %llu; extension %llu; bounded %u; forced %u\n",
@@ -7649,10 +8082,28 @@ static void write_report() {
     st_extension_draws = st_lighting_draws = st_material_draws = st_fragment_specialized = st_fragment_simple = st_fragment_fallback[0] = st_fragment_fallback[1] = 0;
     LOG("[prof] vertex data per draw: %.1f streams, %.0f vertices, %.1f KB; %.0f%% of streams from the cache (%u entries, %u KB)\n", st_attr_streams / draws,
         st_attr_verts / draws, st_attr_bytes / 1024.0 / draws, 100.0 * st_vtx_hits / std::max<u64>(st_vtx_hits + st_vtx_misses, 1), (u32)vtx_cache.size(), (u32)(vtx_cache_size >> 10));
+    if (vertex_density_experiment.load(std::memory_order_relaxed) && vertex_density_draws) {
+        LOG("[vertex-density] sampled %llu/%llu indexed draws; unique %llu / span %llu vertices (%.1f%%)\n",
+            (unsigned long long)(vertex_density_draws / 16), (unsigned long long)vertex_density_draws,
+            (unsigned long long)vertex_density_unique, (unsigned long long)vertex_density_span,
+            100.0 * vertex_density_unique / std::max<u64>(vertex_density_span, 1));
+        vertex_density_draws = vertex_density_span = vertex_density_unique = 0;
+    }
     LOG("[index-range] hits %llu misses %llu; CPU storage %u KB; enabled %u\n",
         (unsigned long long)index_range_hits,(unsigned long long)index_range_misses,
         (unsigned)(index_ranges.bytes()>>10),(unsigned)index_range_experiment.load(std::memory_order_relaxed));
     index_range_hits=index_range_misses=0;
+    if (vertex_setup_profile.hash || vertex_setup_profile.copy || vertex_setup_profile.flush || vertex_setup_profile.bind) {
+        const auto per_frame = [flips](OSTime ticks) { return OSTicksToMicroseconds(ticks) / (1000.0 * flips); };
+        LOG("[vertex-setup] ms/frame hash %.3f copy %.3f flush %.3f bind %.3f; hash calls/frame %.1f source KiB/frame %.1f\n",
+            per_frame(vertex_setup_profile.hash), per_frame(vertex_setup_profile.copy),
+            per_frame(vertex_setup_profile.flush), per_frame(vertex_setup_profile.bind),
+            vertex_setup_profile.hash_calls / flips, vertex_setup_profile.hashed_bytes / (1024.0 * flips));
+    }
+    if (vertex_setup_profile.cross_list_checked)
+        LOG("[vertex-block-audit] %u cross-list checks, %u changed without recorded invalidation\n",
+            vertex_setup_profile.cross_list_checked, vertex_setup_profile.cross_list_changed);
+    vertex_setup_profile = {};
     st_attr_verts = st_attr_bytes = st_attr_streams = st_vtx_hits = st_vtx_misses = 0;
     if (ds_built > 10 * flips) {  // states built by the hundred per flip: which registers keep changing between the builds
         char line[200] = "";
@@ -7679,7 +8130,7 @@ static void write_report() {
         char line[400] = "";
         int w = 0;
         for (u32 i = 0; i < k && i < 12 && w < 360; i++) {
-            w += snprintf(line + w, sizeof line - w, " | %s %08llx %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], (unsigned long long)sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
+            w += snprintf(line + w, sizeof line - w, " | %s %016llx %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], (unsigned long long)sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
         }
         LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips (%u clipped, %u rejected)%s\n",
             ms(gt_busy), ms(gt_span), (u32)gt_frames, (u32)gt_clipped_frames, (u32)gt_rejected_frames, line);

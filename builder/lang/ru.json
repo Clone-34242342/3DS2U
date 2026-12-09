@@ -519,5 +519,8 @@
   "Move down": "Вниз",
   "Move the mod up": "Переместить мод вверх",
   "Move the mod down": "Переместить мод вниз",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Моды применяются сверху вниз: если два мода меняют один файл, побеждает нижний."
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "Моды применяются сверху вниз: если два мода меняют один файл, побеждает нижний.",
+  "Wii U shader report": "Отчёт о шейдерах Wii U",
+  "Import a capture from a slow scene": "Импортировать захват из медленной сцены",
+  "Clear": "Очистить"
 }

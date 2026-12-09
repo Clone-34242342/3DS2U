@@ -64,9 +64,29 @@ typedef u64 __attribute__((aligned(1), may_alias)) u64_u;
 #define RD8(a) (*(u8 *)(M + (u32)(a)))
 #define RD16(a) (*(u16_u *)(M + (u32)(a)))
 #define RD32(a) (*(u32_u *)(M + (u32)(a)))
+#ifdef RECOMP_VRAM_PROBE
+void rt_probe_vram_write(u32 address, u32 size, int beginning);
+
+static inline void probe_vram_write(u32 address, u32 size, int beginning) {
+    if (size && address < 0x1f600000u &&
+        (address >= 0x1f000000u || size > 0x1f000000u - address))
+        rt_probe_vram_write(address, size, beginning);
+}
+
+#define PROBE_VRAM_STORE(type, a, v) do { \
+    const u32 dest = (u32)(a); \
+    probe_vram_write(dest, sizeof(type), 1); \
+    *(type *)(M + dest) = (v); \
+    probe_vram_write(dest, sizeof(type), 0); \
+} while (0)
+#define WR8(a, v) PROBE_VRAM_STORE(u8, a, v)
+#define WR16(a, v) PROBE_VRAM_STORE(u16_u, a, v)
+#define WR32(a, v) PROBE_VRAM_STORE(u32_u, a, v)
+#else
 #define WR8(a, v) (*(u8 *)(M + (u32)(a)) = (u8)(v))
 #define WR16(a, v) (*(u16_u *)(M + (u32)(a)) = (u16)(v))
 #define WR32(a, v) (*(u32_u *)(M + (u32)(a)) = (u32)(v))
+#endif
 
 void rt_dispatch(CPU *c, u32 unused);
 void rt_svc(CPU *c, u32 imm);

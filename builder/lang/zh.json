@@ -519,5 +519,8 @@
   "Move down": "下移",
   "Move the mod up": "将模组上移",
   "Move the mod down": "将模组下移",
-  "Mods go on from the top down: one lower in the list wins where two change the same file.": "模组从上到下依次应用：如果两个模组修改同一个文件，以下面的为准。"
+  "Mods go on from the top down: one lower in the list wins where two change the same file.": "模组从上到下依次应用：如果两个模组修改同一个文件，以下面的为准。",
+  "Wii U shader report": "Wii U 着色器报告",
+  "Import a capture from a slow scene": "导入卡顿场景的捕获记录",
+  "Clear": "清除"
 }

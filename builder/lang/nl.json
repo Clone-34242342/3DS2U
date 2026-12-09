@@ -453,5 +453,8 @@
   "Choose the content folder of a DS Virtual Console game from your Wii U: it holds 0010, with data and assets in it.": "Kies de map content van een DS Virtual Console-spel van je Wii U: daarin staat 0010, met data en assets.",
   "Compile missing shaders on Wii U": "Compileer ontbrekende shaders op de Wii U",
   "Shader compilation": "Shadercompilatie",
-  "The PC precompiles known shaders. The Wii U can compile supported shaders missing from the build.": "De pc compileert bekende shaders vooraf. De Wii U kan ondersteunde shaders compileren die ontbreken in de build."
+  "The PC precompiles known shaders. The Wii U can compile supported shaders missing from the build.": "De pc compileert bekende shaders vooraf. De Wii U kan ondersteunde shaders compileren die ontbreken in de build.",
+  "Wii U shader report": "Wii U-shaderrapport",
+  "Import a capture from a slow scene": "Importeer een opname van een trage scène",
+  "Clear": "Wissen"
 }

@@ -7,6 +7,9 @@
 #include <string>
 
 #include "cpu.h"
+#ifdef __WIIU__
+#include "../../../port/wiiu/vram_write_tracking.h"
+#endif
 
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 [[noreturn]] void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -50,10 +53,45 @@ inline u8 r8(u32 a) { return g_mem[a]; }
 inline u16 r16(u32 a) { u16 v; memcpy(&v, g_mem + a, 2); return le16(v); }
 inline u32 r32(u32 a) { u32 v; memcpy(&v, g_mem + a, 4); return le32(v); }
 inline u64 r64(u32 a) { u64 v; memcpy(&v, g_mem + a, 8); return le64(v); }
-inline void w8(u32 a, u8 v) { g_mem[a] = v; }
-inline void w16(u32 a, u16 v) { v = le16(v); memcpy(g_mem + a, &v, 2); }
-inline void w32(u32 a, u32 v) { v = le32(v); memcpy(g_mem + a, &v, 4); }
-inline void w64(u32 a, u64 v) { v = le64(v); memcpy(g_mem + a, &v, 8); }
+class GuestWriteScope {
+public:
+#ifdef __WIIU__
+    GuestWriteScope(u32 address, size_t bytes)
+        : address_(address), bytes_(bytes > UINT32_MAX ? UINT32_MAX : static_cast<u32>(bytes)),
+          tracked_(bytes_ && address < wiiu::VramWriteTracking::guest_base + wiiu::VramWriteTracking::size &&
+                   (address >= wiiu::VramWriteTracking::guest_base ||
+                    bytes_ > wiiu::VramWriteTracking::guest_base - address)) {
+        if (tracked_) wiiu::vram_writes.begin();
+    }
+    ~GuestWriteScope() {
+        if (tracked_) wiiu::vram_writes.end(address_, bytes_);
+    }
+private:
+    u32 address_, bytes_;
+    bool tracked_;
+#else
+    GuestWriteScope(u32, size_t) {}
+#endif
+    GuestWriteScope(const GuestWriteScope &) = delete;
+    GuestWriteScope &operator=(const GuestWriteScope &) = delete;
+};
+
+inline void guest_memcpy(u32 dst, const void *src, size_t bytes) {
+    const GuestWriteScope writing(dst, bytes);
+    memcpy(gptr(dst), src, bytes);
+}
+inline void guest_memmove(u32 dst, const void *src, size_t bytes) {
+    const GuestWriteScope writing(dst, bytes);
+    memmove(gptr(dst), src, bytes);
+}
+inline void guest_memset(u32 dst, int value, size_t bytes) {
+    const GuestWriteScope writing(dst, bytes);
+    memset(gptr(dst), value, bytes);
+}
+inline void w8(u32 a, u8 v) { guest_memcpy(a, &v, 1); }
+inline void w16(u32 a, u16 v) { v = le16(v); guest_memcpy(a, &v, 2); }
+inline void w32(u32 a, u32 v) { v = le32(v); guest_memcpy(a, &v, 4); }
+inline void w64(u32 a, u64 v) { v = le64(v); guest_memcpy(a, &v, 8); }
 std::string read_cstr(u32 a, size_t max = 256);
 
 // Guest virtual memory layout (old 3DS application, kernel < 2.44)

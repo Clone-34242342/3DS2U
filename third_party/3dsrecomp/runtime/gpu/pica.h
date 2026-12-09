@@ -146,7 +146,7 @@ extern u32 shader_glsl_fail_at;
 // than a plain one whose turns carry over only what each sets from its own reads (SpecGen::emitting_loop). Such a loop's count is written
 // into the shader, and its first aL and step pick the gs_ru reads: shader_emit_loops names those loops, for the key.
 std::string shader_glsl_gs(const ShaderProgram *p, u32 entry, u32 b, const u8 (*iu)[4], u64 out_comps, u32 in_regs, bool turns, u32 *tris,
-                           u32 prim_lo = 0, u32 prim_hi = 0);
+                           u32 prim_lo = 0, u32 prim_hi = 0, const char **rejection = nullptr);
 // the int uniforms (bit mask) of the loops whose bodies EMIT, in the code entry reaches whatever the bools
 u32 shader_emit_loops(const ShaderProgram *p, u32 entry);
 // the bool uniforms (bit mask) and int uniforms (*loops, bit mask) the program's flow control reads

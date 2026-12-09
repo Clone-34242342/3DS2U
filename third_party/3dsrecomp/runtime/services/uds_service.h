@@ -114,7 +114,7 @@ public:
             const u32 result = engine.DecryptBeaconData(network, tag0, tag0_size, tag1, tag1_size, &nodes);
             if (result) { ipc.result(result); break; }
             const u32 size = std::min<u32>(capacity, nodes.size());
-            std::memcpy(gptr(address), nodes.data(), size);
+            guest_memcpy(address, nodes.data(), size);
             ipc.ok(1, 2);
             ipc.static_desc(2, 0, size);
             break;
@@ -156,7 +156,7 @@ public:
             });
             if (result) { ipc.result(result); break; }
             if (!guest_writable(address, size)) { ipc.result(bad_buffer); break; }
-            memcpy(gptr(address), data.data(), size);
+            guest_memcpy(address, data.data(), size);
             ipc.ok(1, 2);
             ipc.set(2, ipc[desc_word]);
             ipc.set(3, address);
@@ -169,6 +169,7 @@ public:
             if (!guest_writable(address, capacity)) { ipc.result(bad_buffer); break; }
             u32 size = 0;
             u16 sender = 0;
+            const GuestWriteScope writing(address, capacity);
             const u32 result = engine.PullPacket(ipc[1], ipc[3], gptr(address), capacity, &size, &sender);
             if (result) { ipc.result(result); break; }
             ipc.ok(3, 2);
@@ -189,6 +190,7 @@ public:
             capacity = std::min(capacity, ipc[1]);
             if (!guest_writable(address, capacity)) { ipc.result(bad_buffer); break; }
             u32 actual = 0;
+            const GuestWriteScope writing(address, capacity);
             const u32 result = engine.GetApplicationData(gptr(address), capacity, &actual);
             ipc.result(result, 2, 2);
             ipc.set(2, actual);

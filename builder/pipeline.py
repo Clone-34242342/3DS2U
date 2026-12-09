@@ -487,6 +487,8 @@ def main():
     menu = ap.add_mutually_exclusive_group()
     ap.add_argument('--runtime-material-priority', metavar='FILE',
                     help="prefer the game's captured materials when choosing optimized fallback shaders")
+    ap.add_argument('--runtime-shader-report', metavar='FOLDER',
+                    help="import the matching title folder from an SD or recorder shader report")
     ap.add_argument('--runtime-geometry-profile', metavar='LOG',
                     help="compile captured geometry combinations in order of measured Wii U CPU fallback cost")
     ap.add_argument('--precompiled-shaders-only', action='store_true',
@@ -793,6 +795,16 @@ def build(a):
     for f in [] if a.cold or code_mods else console_learned(log_slug):
         os.makedirs(os.path.join(game_dir, 'shader_logs'), exist_ok=True)
         shutil.copyfile(f, os.path.join(game_dir, 'shader_logs', os.path.basename(f)))
+
+    report = getattr(a, 'runtime_shader_report', None)
+    if report:
+        if a.cold or code_mods:
+            fail('Runtime shader reports require a normal build of the same unmodified game.')
+        try:
+            count, timing = shaderlogs.stage_runtime_report(report, child_id or game.title_id, Path(game_dir) / 'shader_logs')
+        except (OSError, ValueError) as e:
+            fail(f'Could not import the runtime shader report. {e}')
+        print(f'Runtime shader report: {count} capture records, timing log {"loaded" if timing else "unavailable"}', flush=True)
 
     priority_path = getattr(a, 'runtime_material_priority', None)
     if priority_path and not a.cold and need_shaders:

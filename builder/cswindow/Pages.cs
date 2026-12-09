@@ -454,7 +454,7 @@ namespace BuilderWindow
                     "saveText", "hasSave", "saveEditing", "saveFiles", "saveFile", "saveValue", "saveFound", "saveHex", "savePage", "savePages", "saveBackups",
                     "artStyle", "hasArt", "artUrl", "tileUrl", "icon", "gameName", "coverState", "coverChoices", "artText", "artOwn", "iconText", "hasIconArt",
                     "padArtText", "hasPadArt", "bezelText", "hasBezel", "autoBezel", "bezelUrl", "hasGameSound", "soundSet",
-                    "outputFormat", "wupBaseText", "wupUpdateParts", "wupUpdateVersion", "wupBaseVersion", "homebrewParts", "cards", "target", "wiiuAddress", "destText",
+                    "outputFormat", "shaderReport", "wupBaseText", "wupUpdateParts", "wupUpdateVersion", "wupBaseVersion", "homebrewParts", "cards", "target", "wiiuAddress", "destText",
                     "gameLanguages", "gameLanguage", "gameMenu"));
             col.Children.Add(body);
             card.Child = col;
@@ -616,6 +616,10 @@ namespace BuilderWindow
             var labels = new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew"), tr("SD update · Binary"),
                                  tr("SD update · Shaders"), tr("SD update · Both") };
             Ui.Row(p, tr("Output format"), null, null, false, Ui.Combo(labels, Array.IndexOf(keys, fmt), i => app.Call("setOutputFormat", keys[i])));
+            string shaderReport = app.S("shaderReport");
+            Ui.Row(p, tr("Wii U shader report"), shaderReport.Length > 0 ? shaderReport : tr("Import a capture from a slow scene"), null, true,
+                P(tr("Choose"), "secondary", () => app.Call("chooseShaderReport")),
+                Visible(P(tr("Clear"), "ghost", () => app.Call("clearShaderReport")), shaderReport.Length > 0));
             if (fmt == "wup-update" || fmt.StartsWith("launcher-", StringComparison.Ordinal))
                 Ui.Row(p, tr("Installed base manifest"), app.S("wupBaseText"), null, true, P(tr("Choose"), "secondary", () => app.Call("chooseWupBase")));
             if (fmt == "wup-update")

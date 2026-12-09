@@ -982,9 +982,11 @@ std::string gen_gsx_glsl(const ShaderProgram *vs, u32 vs_entry, u32 vb, const u8
     u32 used = 0;
     std::string vbody = shader_glsl_spec(vs, vs_entry, vb, viu, &used);
     if (vbody.empty()) return reject("vertex_translation_rejected");
-    std::string gbody = shader_glsl_gs(gs, gs_entry, gb, giu, out_comps, in_regs, turns, tris, begin, begin + run_vertices * outputs);
+    const char *geometry_rejection = nullptr;
+    std::string gbody = shader_glsl_gs(gs, gs_entry, gb, giu, out_comps, in_regs, turns, tris, begin,
+                                      begin + run_vertices * outputs, &geometry_rejection);
     const bool fits = prim ? run_vertices && run_vertices <= 4 && outputs && outputs <= nout && begin + run_vertices * outputs <= 96 : gs_in <= nout;
-    if (gbody.empty()) return reject("geometry_translation_rejected");
+    if (gbody.empty()) return reject(geometry_rejection);
     if (!fits) return reject("geometry_input_layout_limit");
     for (size_t at = vbody.find("vs_output(); return;"); at != std::string::npos; at = vbody.find("vs_output(); return;", at))
         vbody.replace(at, 20, "return;");

@@ -68,7 +68,7 @@ struct DmaWriter {
                 left = unit;
             }
             const u32 run = unit ? std::min(left, n) : n;
-            memcpy(gptr(at), p, run);
+            guest_memcpy(at, p, run);
             at += run;
             end = at;
             p += run;

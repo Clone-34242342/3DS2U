@@ -3,7 +3,9 @@
 Counts alone are insufficient: canonical aliases may share a program. Check
 each state's canonical key as well as its exact key, and retain an audit report.
 """
+import csv
 import json
+import re
 from pathlib import Path
 import struct
 from tev_to_log import records, decode, encode, normal
@@ -59,4 +61,41 @@ def check(logs, output, pipelines=None):
     if missing:
         raise ValueError(f'Shader coverage regression: {len(missing)} input states lack a compiled lookup; see shader-coverage-report.json')
     print(f'Shader coverage: all {len(states)} input fragment states have compiled lookups', flush=True)
+    return report
+
+def write_geometry_report(output, runtime_log=None):
+    """Rank observed geometry cost and check which variants have final GX2 lookups."""
+    output = Path(output)
+    raw = (output / 'shaders.idx').read_bytes()
+    magic, version, np, nv = struct.unpack_from('>4I', raw)
+    if (magic, version) != (0x53484458, 1) or len(raw) != 32 + 16 * (np + nv):
+        raise ValueError('Invalid shader index for geometry coverage')
+    keys = {key for key, _, _ in struct.iter_unpack('>QII', raw[32 + 16 * np:])}
+    with (output / 'geometry-translation.tsv').open(encoding='utf-8', newline='') as source:
+        rows = list(csv.DictReader(source, delimiter='\t'))
+    submitted = {}
+    if runtime_log and Path(runtime_log).is_file():
+        pattern = re.compile(r'\[geometry-gpu\] key ([0-9a-f]{16}) draws (\d+) instances (\d+)')
+        with Path(runtime_log).open(encoding='utf-8', errors='replace') as profile:
+            for line in profile:
+                match = pattern.search(line)
+                if match:
+                    key, draws, instances = match.groups()
+                    previous = submitted.get(key, (0, 0))
+                    submitted[key] = (previous[0] + int(draws), previous[1] + int(instances))
+    for row in rows:
+        if row['key'] in submitted:
+            row['recorded_gpu_draws'], row['recorded_gpu_instances'] = submitted[row['key']]
+        row.update(cpu_ms=float(row['cpu_ms']), vertices=int(row['vertices']), draws=int(row['draws']))
+        outcome = row['translation']
+        if outcome in {'generated', 'predicted_generated'}:
+            outcome = 'packed' if int(row['key'], 16) in keys else 'removed_during_pack_validation'
+        row['outcome'] = outcome
+    rows.sort(key=lambda row: (-row['cpu_ms'], -row['vertices'], -row['draws'], row['key']))
+    report = {'version': 1, 'variants': rows,
+              'runtime_gpu_submissions': [
+                  {'key': key, 'draws': draws, 'instances': instances}
+                  for key, (draws, instances) in sorted(submitted.items())
+              ]}
+    (output / 'geometry-coverage-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     return report

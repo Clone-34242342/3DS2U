@@ -74,6 +74,10 @@
       "bytes": 1188,
       "sha256": "dcd6045129ebf5d1451c849aa1601d2d23785e842d94d9838583effcb842a4fa"
     },
+    "games/darkmoon/shader_logs/front_yard_rain.vsf": {
+      "bytes": 152,
+      "sha256": "30c064bed11d90a28abfd68642d5a0f314bdcb10f6d62b4dbdd5c594e7594542"
+    },
     "games/darkmoon/shader_logs/observed_fragments.json": {
       "bytes": 1868987,
       "sha256": "fa9dd8741294656f071b3909a9a43bfa21b692d53896d75276306087d1d57896"
@@ -653,6 +657,10 @@
     "games/g_akde/shader_logs/console_1108_1500.vsf": {
       "bytes": 480,
       "sha256": "677f962fdf7ce5c2e6beeb2673c7c66f9a29b1522f08a7a7e9629c35438749aa"
+    },
+    "games/g_akde/shader_logs/hardware_geometry.vsf": {
+      "bytes": 608,
+      "sha256": "790a9c758366e665839cb69e30602d2afb7faf74bbc2330e2661f4969fba0c7d"
     },
     "games/g_akde/shader_logs/recipes.vsr": {
       "bytes": 108,

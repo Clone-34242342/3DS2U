@@ -121,6 +121,7 @@ struct Cam : Service {
             p.vsync->signal();
             if (!p.capturing || !p.receiving) continue;
             p.receiving = false;
+            const GuestWriteScope writing(p.dst, p.size);
             if (!destination(p, p.dst, p.size) ||
                 !camera_frame::convert(snapshot.data(), snapshot.size(), context(p), p.trim, gptr(p.dst), p.size)) {
                 p.error->signal();

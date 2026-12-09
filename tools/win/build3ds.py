@@ -658,6 +658,8 @@ def build_game_module(g, args):
              '-meabi', '-mhard-float', '-fno-math-errno', '-ffp-contract=off', '-fno-strict-aliasing',
              f'-I{WUT}/include', f'-I{PORT}', f'-I{PORT}/wiiu', f'-I{RT}', '-DRECOMP_GAME_MODULE',
              f'-DCONVERTER_PROGRAM_ID=0x{program:016x}ull']
+    if os.environ.get('THREEDII_VRAM_WRITE_PROBE') == '1':
+        flags.append('-DRECOMP_VRAM_PROBE')
     sources = sorted(glob.glob(g.gen_dir + '/*.c')) + [
         PORT + '/wiiu/converted_module_entry.c', PORT + '/wiiu/converted_module_exports.S']
     items = [(os.path.basename(source), source, work + '/' + os.path.basename(source) + '.o', flags)
@@ -1066,22 +1068,35 @@ def build_shaders(g, args):
     if os.path.isfile(discovery): shutil.copyfile(discovery, g.shaders + '/fragment-discovery-report.json')
     empty = WORK + '/shadergen/no_pipelines.bin'
     open(empty, 'wb').close()
-    diagnostic_file = g.shaders + '/shader-diagnostics.tsv'
-    if os.path.exists(diagnostic_file):
-        os.remove(diagnostic_file)
-    r = run([exe, g.pipelines or empty, g.dir + '/shader_logs', g.shaders, '-'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-    print(r.stdout[-600:].strip())
-    sys.path.insert(0, ROOT + '/tools')
-    import shader_diagnostics
-    shader_diagnostics.write_report(g.shaders, g.name)
-    if r.returncode:
-        sys.exit('shadergen failed')
     sys.path.insert(0, ROOT + '/tools')
     import observed_fragments
-    observed_fragments.inject(ROOT, g.dir + '/shader_logs', g.shaders)
     import shader_coverage
-    shader_coverage.check(g.dir + '/shader_logs', g.shaders, g.pipelines)
-    compile_shaders(g.shaders, args.jobs)
+    import shader_diagnostics
+
+    def generate_shaders(env):
+        diagnostic_file = g.shaders + '/shader-diagnostics.tsv'
+        if os.path.exists(diagnostic_file):
+            os.remove(diagnostic_file)
+        r = run([exe, g.pipelines or empty, g.dir + '/shader_logs', g.shaders, '-'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        print(r.stdout[-600:].strip())
+        shader_diagnostics.write_report(g.shaders, g.name)
+        if r.returncode:
+            sys.exit('shadergen failed')
+        observed_fragments.inject(ROOT, g.dir + '/shader_logs', g.shaders)
+        shader_coverage.check(g.dir + '/shader_logs', g.shaders, g.pipelines)
+
+    generate_shaders(os.environ.copy())
+    try:
+        compile_shaders(g.shaders, args.jobs)
+    except SystemExit:
+        with open(g.shaders + '/geometry-translation.tsv', encoding='utf-8') as report:
+            if not any(line.rstrip().endswith('\tpredicted_generated') for line in report):
+                raise
+        print('Shader pack compilation failed with predicted geometry. Retrying with captured variants.', flush=True)
+        generate_shaders(dict(os.environ, THREEDII_GEOMETRY_NEIGHBORS='0'))
+        compile_shaders(g.shaders, args.jobs)
+    shader_coverage.write_geometry_report(g.shaders, g.dir + '/shader_logs/runtime-geometry-profile.log')
     from pathlib import Path
     import production_fallbacks
     production_fallbacks.integrate(Path(g.shaders), Path(exe), Path(WORK), args.jobs)

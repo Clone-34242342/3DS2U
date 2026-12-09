@@ -24,6 +24,10 @@ void report_output_timing();  // audio thread only; bounded queue/recovery summa
 namespace wiiu {
 
 void set_av_timing(bool on);  // opt-in audio/scheduler/GPU-pump timing, no alarms
+#ifdef RECOMP_MODULES
+void report_guest_vram_writes();
+void gfx_enable_tracked_vertex_reuse(bool available);
+#endif
 bool av_timing_enabled();
 // this title's save storage on the console, for saves and logs
 const std::string &data_dir();
@@ -69,7 +73,8 @@ void direct_read_open(const char *path, int fd, u64 size);
 bool direct_read(void *dst, u32 len, u64 off, bool *cached = nullptr);
 void gfx_report_draw_trace();  // (card thread) sends a sampled frame to the console log
 void gfx_write_misses();  // (card thread) adds what the GPU thread has noted to shader_misses.bin
-void gfx_take_misses(std::vector<u8> &out);  // the same notes, for the PC
+void gfx_take_misses(std::vector<u8> &out);  // independent bounded copy for the PC
+void gfx_shader_profile(const char *line);  // queues a diagnostic line for SD export
 int net_thread(int, void *);  // net_console.cpp: the PC's way in, over the network
 bool net_connected();
 void log_status();   // how things stand, into the log, from any thread

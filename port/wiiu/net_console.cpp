@@ -1,3 +1,4 @@
+#include "loader.h"
 // A way into the game on the console from the PC, over the network: tools/console_watch.py connects to port 4405, gets the log as it's written and can ask what every
 // thread in the process is doing. Nothing here goes near a file unless asked to test it, and the network kept working on a console frozen in the file system.
 // The socket library comes from OSDynLoad, not an import: one less thing for the system's loader to set up, and without it the game just goes on.
@@ -34,6 +35,7 @@ void live_feed(const char *line);  // services/hid.cpp
 void diagnostics_report();
 void set_diagnostics_thread(u32 thread);
 void dump_threads();
+void set_romfs_warm_enabled(bool enabled);
 }
 
 u32 rt_log_read(u64 &pos, char *out, u32 max);  // core.cpp
@@ -262,9 +264,16 @@ bool send_all(int c, const char *p, u32 n) {
 }
 
 // The shader misses go to the PC as hex, so that nothing needs the card for them
-bool send_misses(int c) {
+bool send_misses(int c, bool framed) {
     std::vector<u8> out;
     wiiu::gfx_take_misses(out);
+    if (out.empty()) return true;
+    if (framed) {
+        char header[64];
+        const int size = snprintf(header, sizeof header, "MISSB %016llx %u\n",
+                                  (unsigned long long)g_game.program_id, (u32)out.size());
+        if (!send_all(c, header, (u32)size)) return false;
+    }
     static char line[8 + 1024 + 2];
     for (size_t at = 0; at < out.size(); at += 512) {
         const size_t n = std::min<size_t>(512, out.size() - at);
@@ -276,7 +285,7 @@ bool send_misses(int c) {
         *w++ = '\n';
         if (!send_all(c, line, (u32)(w - line))) return false;
     }
-    return true;
+    return !framed || send_all(c, "MISSE\n", 6);
 }
 
 // a picture as SHOTB, SHOT <hex> lines and SHOTE: console_watch.py writes it out as a file
@@ -341,12 +350,16 @@ bool run_command(int c, char *line) {
     } else if (!strcmp(line, "shader-cache clear")) {
         LOG("[glsl-cache] %s\n", gpu::request_shader_cache_clear()
             ? "Clear queued on shader compiler thread." : "Shader compiler unavailable.");
+#ifdef RECOMP_MODULES
+    } else if (!strcmp(word, "vramwrites")) {
+        wiiu::report_guest_vram_writes();
+#endif
     } else if (!strcmp(word, "stats")) {
         wiiu::gfx_report();  // counters and any enabled GPU timestamps, published between frames
     } else if (!strcmp(word, "st")) {
         wiiu::log_status();
     } else if (!strcmp(word, "misses")) {
-        return send_misses(c);
+        return send_misses(c, !strcmp(line, "misses report"));
     } else if (!strcmp(word, "quit")) {  // to the Wii U Menu, the way HOME's Close goes
         LOG("[net] quit: leaving for the Wii U Menu\n");
         SYSLaunchMenu();
@@ -377,6 +390,7 @@ bool run_command(int c, char *line) {
     } else if (sscanf(line, "set %15s %u", name, &a) == 2) {  // a renderer switch, from now on: uberall, uberfb, cpuvs 0|1, trace <draws>
         bool accepted;
         if (!strcmp(name, "avtime") && a <= 1) { wiiu::set_av_timing(a != 0); accepted = true; }
+        else if (!strcmp(name, "romfswarm") && a <= 1) { kernel::set_romfs_warm_enabled(a != 0); accepted = true; }
         else if (!strcmp(name, "diag") && a <= 3) { wiiu::set_diagnostics_level(a); accepted = true; }
         else if (!strcmp(name, "diagthread") && a <= 65535) { kernel::set_diagnostics_thread(a); accepted = true; }
         else if (!strcmp(name, "bulkcopy") && a <= 1) { __atomic_store_n(&rt_bulk_copy_enabled, a, __ATOMIC_RELAXED); accepted = true; }

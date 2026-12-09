@@ -1185,6 +1185,7 @@ struct SpecGen {
     bool fail = false;
     int why = 0;  // the source line that gave up, and the instruction (shader_glsl_fail)
     u32 at = 0;
+    const char *geometry_rejection = "geometry_translation_rejected";
     // A geometry shader (shader_glsl_gs): each vertex of the GLSL shader is one corner of one triangle the program emits, so every EMIT is
     // written out once, keeping that corner if it's this vertex's (wantT, wantJ). Whatever a run of shader_run carries over from the run before
     // (an emit's vertex id and flags, the triangle slots, an output bank's registers, temporaries, address registers, condition flags, input
@@ -1499,7 +1500,8 @@ struct SpecGen {
             const DInst &I = P->ins[i];
             if (w.op(I)) {
                 if (gs && !reads_set(I)) {
-                    fail = true;
+                    geometry_rejection = "geometry_read_before_write";
+                    fail = true; why = __LINE__; at = i;
                     return false;
                 }
                 i++;
@@ -1606,6 +1608,7 @@ struct SpecGen {
                 const bool known = I.op == OP_IFU && decided(I);
                 const bool taken = !known || ((b >> I.bid) & 1);
                 if (dst < i + 1 || dst + num > e || (taken && ifs >= 8) || !ends_plain(i + 1, dst) || !ends_plain(dst, dst + num)) {
+                    geometry_rejection = "geometry_branch_boundary";
                     fail = true; why = __LINE__; at = i;
                     return false;
                 }
@@ -1705,6 +1708,7 @@ struct SpecGen {
                 break;
             case OP_EMIT:
                 if (!gs || (loops && !emitting) || !emit()) {
+                    geometry_rejection = "geometry_emission_unproven";
                     fail = true; why = __LINE__; at = i;
                     return false;
                 }
@@ -1795,7 +1799,8 @@ std::string shader_glsl_spec(const ShaderProgram *P, u32 entry, u32 b, const u8 
 }
 
 std::string shader_glsl_gs(const ShaderProgram *P, u32 entry, u32 b, const u8 (*iu)[4], u64 out_comps, u32 in_regs, bool turns, u32 *tris,
-                           u32 prim_lo, u32 prim_hi) {
+                           u32 prim_lo, u32 prim_hi, const char **rejection) {
+    if (rejection) *rejection = "geometry_translation_rejected";
     shader_glsl_fail_line = 0;
     shader_glsl_fail_at = 0;
     const u32 n = (u32)P->ins.size();
@@ -1816,6 +1821,7 @@ std::string shader_glsl_gs(const ShaderProgram *P, u32 entry, u32 b, const u8 (*
     g.gs_wind = turns;
     g.block(entry, n, false, 0);
     if (g.fail || !g.tris) {
+        if (rejection) *rejection = g.fail ? g.geometry_rejection : "geometry_no_triangles";
         shader_glsl_fail_line = g.why;
         shader_glsl_fail_at = g.at;
         return "";

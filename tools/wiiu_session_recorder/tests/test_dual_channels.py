@@ -52,7 +52,11 @@ class RuntimeServer(threading.Thread):
                         command, pending = pending.split(b'\n', 1)
                         self.commands.append(command)
                         if not self.silent:
-                            self.client.sendall(b'[runtime] reply ' + command + b'\n')
+                            if command == b'misses report':
+                                self.client.sendall(b'MISSB 0004000000055f00 3\nMISS 4753')
+                                self.client.sendall(b'58\nMISSE\n')
+                            else:
+                                self.client.sendall(b'[runtime] reply ' + command + b'\n')
                 except socket.timeout:
                     continue
                 except OSError:
@@ -126,6 +130,15 @@ class DualChannelTests(unittest.TestCase):
         events = [json.loads(l) for l in (cemu/'events.jsonl').read_text().splitlines()]
         self.assertEqual(events[0]['target'], 'cemu')
         self.assertEqual(events[-1]['event'], 'stopped')
+
+    def test_shader_misses_are_collected_automatically_while_recording(self):
+        self.connect()
+        folder = Path(self.controller.command('start')['session'])
+        capture = folder / 'shader-reports' / '0004000000055f00' / 'shader_misses.bin'
+        wait_for(capture.is_file)
+        self.assertEqual(capture.read_bytes(), b'GSX')
+        self.rec.receive_runtime(b'MISSB 0004000000055f00 3\nMISS 47\nMISSE\n')
+        self.assertEqual(capture.read_bytes(), b'GSX')
 
     def test_explicit_game_and_state_controls_reach_runtime(self):
         self.connect()
