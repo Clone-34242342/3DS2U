@@ -15,7 +15,6 @@
 #include "state_archive.h"
 #ifdef __WIIU__
 #include <coreinit/cache.h>
-#include <malloc.h>
 #endif
 namespace checkpoint {
 // Normal work enters concurrently. Only capture/restore freezes all readers.
@@ -76,14 +75,10 @@ struct Image {
     }
     template<class T, size_t N> void take(T (&value)[N]) { for (auto &x : value) take(x); }
     template<class... T> void fields(T &...value) { (take(value), ...); }
-    std::shared_ptr<Bytes> copy_bytes(const void *source, size_t size, size_t alignment = 0) {
+    std::shared_ptr<Bytes> copy_bytes(const void *source, size_t size) {
         if (!ok || bytes > max_bytes || size > max_bytes - bytes) { ok = false; return {}; }
         auto saved = std::make_shared<Bytes>();
-#ifdef __WIIU__
-        saved->data = (u8 *)(alignment ? memalign(alignment, size) : std::malloc(size));
-#else
         saved->data = (u8 *)std::malloc(size);
-#endif
         if (!saved->data) { ok = false; return {}; }
         saved->size = size;
         const size_t current = Bytes::live.fetch_add(size) + size;

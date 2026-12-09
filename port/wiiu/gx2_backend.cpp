@@ -4689,6 +4689,9 @@ void present() {
 }
 
 bool screen_fresh;
+#ifdef RECOMP_RESUMABLE
+static bool checkpoint_display_pending;
+#endif
 bool top_shown;  // a display transfer brought the top screen since the last VBlank
 PresentRule present_rule;  // when a finished frame is shown (present_rule.h, gfx_pump)
 
@@ -5731,33 +5734,19 @@ static bool gx2_persist(checkpoint::Image &im) {
             restore_context(); draw_done(); DCInvalidateRange(linear.image,size);
             a.raw(linear.image,size); free(linear.image); linear.image=nullptr;
         } else {
-            auto pixels = im.copy_bytes(nullptr,size,linear.alignment);
-            if (!pixels) return false;
-            a.raw(pixels->data,size);
-            if (!a.ok) return false;
-            auto metadata = std::make_shared<Surface>(*p);
-            auto upload = [p, linear, pixels, metadata] {
-                // Ownership fields describe the freshly allocated resource, not the old process.
-                const u32 pins = p->checkpoint_pins;
-                *p = *metadata; p->checkpoint_pins = pins;
-                GX2Surface from = linear;
-                from.image = pixels->data;
-                DCFlushRange(from.image,from.imageSize);
-                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,from.image,from.imageSize);
-                GX2CopySurface(&from,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
-                restore_context(); draw_done();
-            };
-            upload(); // Allocate/upload before any guest state is changed.
-            im.restore.push_back(upload);
-            ++p->checkpoint_pins;
-            auto pin = std::shared_ptr<Surface>(p,[targets](Surface *surface) { --surface->checkpoint_pins; });
-            im.validate.push_back([pin, p, targets, metadata] {
-                if (!targets->installed) return true;
-                return std::any_of(surfaces.begin(),surfaces.end(),[p,metadata](const auto &s){
-                    return s.get()==p && s->checkpoint_identity==metadata->checkpoint_identity &&
-                           s->image()==metadata->image() && s->image_size()==metadata->image_size();
-                });
-            });
+            // The newly allocated surface owns the restored pixels. Upload
+            // each image while reading and release its linear staging buffer
+            // before reading the next one. The checkpoint gate keeps all
+            // renderer threads stopped until the target table is committed.
+            linear.image = memalign(linear.alignment,size);
+            if (!linear.image) { a.fail("cannot stage restored GPU image"); return false; }
+            a.raw(linear.image,size);
+            if (!a.ok) { free(linear.image); return false; }
+            DCFlushRange(linear.image,size);
+            GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,linear.image,size);
+            GX2CopySurface(&linear,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
+            restore_context(); draw_done();
+            free(linear.image); linear.image=nullptr;
         }
     }
     auto index = [&](Surface *p) {
@@ -5801,6 +5790,11 @@ static bool gx2_persist(checkpoint::Image &im) {
             vtx_invalidate(0,~0u);
             mark_textures(mem::FCRAM_PADDR,mem::LINEAR_SIZE,true);mark_textures(mem::VRAM_PADDR,mem::VRAM_SIZE,true);
             state_sent_valid=false;state_lost=true;
+            menu_shot[0]={};menu_shot[1]={}; // old surfaces have just been released
+            shown_bottom_draw=~0ull;
+            tv_layout_shown=-1;
+            checkpoint_display_pending=true;
+            screen_fresh=true;
         });
     }
     if (!a.ok) return false;
@@ -7525,6 +7519,18 @@ static void show_lcd_from_memory() {
     static u64 shown_drawn, shown_hash;
     static u32 shown_layout;
     static CpuLcdFrames cpu_frames;
+#ifdef RECOMP_RESUMABLE
+    const bool force=checkpoint_display_pending;
+    if (force) {
+        checkpoint_display_pending=false;
+        shown_pa=shown_seq=shown_layout=0;
+        shown_drawn=shown_hash=0;
+        cpu_frames={};
+        top_shown=false;
+    }
+#else
+    constexpr bool force=false;
+#endif
     const kernel::FramebufferInfo f = kernel::gsp_framebuffer(0);
     const u32 pa = f.valid && f.addr_left ? mem::vaddr_to_paddr(f.addr_left) : 0;
     const u32 fmt = f.format & 7, bpp = fmt == 0 ? 4 : fmt == 1 ? 3 : 2;
@@ -7541,6 +7547,7 @@ static void show_lcd_from_memory() {
     // into their LCD buffers: that memory, black, showed between their pictures, and the whole TV flickered.
     static u32 transfer_seq, quiet;  // quiet: VBlanks since a transfer last brought the top screen
     static u64 transfer_drawn;
+    if (force) { transfer_seq=0;transfer_drawn=0;quiet=60; }
     if (top_shown) {
         top_shown = false;
         shown_pa = 0;
@@ -7565,7 +7572,7 @@ static void show_lcd_from_memory() {
             lcd = s.get();
     if (lcd && !lcd->guest_newer) {
         used(*lcd);
-        if (lcd->drawn <= transfer_drawn || (pa == shown_pa && lcd->drawn == shown_drawn)) return;
+        if (!force && (lcd->drawn <= transfer_drawn || (pa == shown_pa && lcd->drawn == shown_drawn))) return;
         shown_pa = pa;
         shown_drawn = lcd->drawn;
         shown_seq = 0;
@@ -7592,7 +7599,7 @@ static void show_lcd_from_memory() {
         else
             for (u32 row = 0; row < 400; row++)
                 hash = hash * 31 + hash_bytes(src + size_t(row) * stride, row_bytes);
-        if (!cpu_frames.observe(pa, layout, hash)) return;
+        if (!cpu_frames.observe(pa, layout, hash) && !force) return;
         if (pa == shown_pa && shown_seq == 0 && shown_layout == layout && shown_hash == hash) return;
     } else {
         if (pa == shown_pa && latest == shown_seq) return;
