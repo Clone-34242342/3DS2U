@@ -20,6 +20,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc
@@ -32,7 +33,7 @@ jobs:
       - name: Package Builder
         shell: pwsh
         run: |
-          $env:THREEDII_PACKAGER_CXX = 'C:/msys64/mingw64/bin/g++.exe'
+          $env:THREEDII_PACKAGER_CXX = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64/bin/g++.exe'
           python -m pip install -r builder/requirements-windows.txt
           python builder/package_desktop.py --base C:\builder-base\3DS2U --out C:\builder-dist --release $env:BUILDER_RELEASE
       - uses: actions/upload-artifact@v4
