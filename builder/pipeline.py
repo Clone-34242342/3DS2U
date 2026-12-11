@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ import launcher_shaders  # noqa: E402
 import homebrew  # noqa: E402
 import wup_update  # noqa: E402
 import user_files  # noqa: E402
-from objcache import _checked, workspace_lock  # noqa: E402
+from objcache import _checked, WorkspaceBusy, workspace_lock  # noqa: E402
 
 WORK = os.environ.get('THREEDII_WORK') or ROOT  # the standalone app's engine may be read-only: then it builds in a folder of the user's
 # Where games are built: each game's work while it builds and the compiled code kept between builds, gigabytes of files the build makes
@@ -248,6 +249,14 @@ def make_title(game_dir, out, info, art=None, icon_art=None, style='picture', re
 CONVERTER_LIBRARY_NAMESPACE = launcher_shaders.NAMESPACE
 
 
+def installed_input_summary(game, update=None, dlc=None):
+    def extra(dump):
+        return dict(title_id=f'{dump.title_id:016X}', version=dump.version) if dump else None
+
+    return dict(program_id=f'{game.title_id:016X}', game_version=getattr(game, 'version', 0),
+                update=extra(update), dlc=extra(dlc))
+
+
 def package_conversion_inputs(source, content, inputs, mode, effective_entries):
     """Stage retained input files in the immutable title content."""
     destination = content / 'conversion-inputs'
@@ -270,7 +279,7 @@ def package_conversion_inputs(source, content, inputs, mode, effective_entries):
     (destination / 'manifest.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
 
 
-def export_launcher_shaders(sd_root, shaders, game_dir, inputs, storage=launcher_shaders.DEFAULT_DEVICE):
+def export_launcher_shaders(sd_root, shaders, game_dir, inputs, storage=launcher_shaders.DEFAULT_DEVICE, *, write_config=True):
     if storage not in launcher_shaders.DEVICES + launcher_shaders.LEGACY_DEVICES:
         raise ValueError('Choose NAND, USB, or SD for the shared shader library.')
     inbox = sd_root / '3DS2U' / 'inbox'
@@ -290,9 +299,12 @@ def export_launcher_shaders(sd_root, shaders, game_dir, inputs, storage=launcher
         manifest = {'format': 1, 'kind': 'shaders', 'library_namespace': CONVERTER_LIBRARY_NAMESPACE,
                     'storage': storage, 'inputs': inputs, 'program_sha256': program, 'shader_contract': wup_update.shader_contract(ROOT),
                     'built_at': datetime.now(timezone.utc).isoformat(timespec='microseconds'), 'files': files}
+        inventory = shaders / 'shader-inventory.json'
+        if inventory.is_file():
+            shutil.copyfile(inventory, staging / inventory.name)
         (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
         package = inbox / f'shaders-{inputs["program_id"]}-{staging.name.removeprefix(".incoming-")}'
-        if storage in launcher_shaders.DEVICES:
+        if write_config and storage in launcher_shaders.DEVICES:
             wup_update.write_manifest(staging / 'config.json', {
                 'format': 1, 'shader_storage': storage, 'written_at': manifest['built_at'],
             })
@@ -344,7 +356,7 @@ def export_launcher_update(sd_root, game_dir, inputs, storage, *, module=None, s
     with tempfile.TemporaryDirectory(prefix='.update-', dir=inbox) as scratch:
         pending = []
         if shaders is not None:
-            pending.append(export_launcher_shaders(Path(scratch), shaders, game_dir, inputs, storage))
+            pending.append(export_launcher_shaders(Path(scratch), shaders, game_dir, inputs, storage, write_config=False))
         if module is not None:
             pending.append(export_launcher_module(Path(scratch), module, game_dir, inputs, base))
         published = []
@@ -438,6 +450,66 @@ class ShowCredits(argparse.Action):
         parser.exit()
 
 
+@contextmanager
+def build_workspace():
+    """Keep the main cache warm and lease an isolated slot when it is busy."""
+    global BUILD, WORK_GAMES, ARCHIVES
+    original = BUILD, WORK_GAMES, ARCHIVES
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(workspace_lock(BUILD, WORK))
+        except WorkspaceBusy:
+            for slot in range(1, 9):
+                candidate = workspace_child(BUILD, f'parallel_{slot}')
+                try:
+                    stack.enter_context(workspace_lock(candidate))
+                except WorkspaceBusy:
+                    continue
+                BUILD = candidate
+                WORK_GAMES = os.path.join(candidate, 'builder_work')
+                ARCHIVES = os.path.join(candidate, 'system_archives')
+                break
+            else:
+                raise WorkspaceBusy('All Builder workspaces are busy.')
+        try:
+            if BUILD != original[0]:
+                if os.path.isdir(original[2]):
+                    dumps.import_system_archives(original[2], ARCHIVES, BUILD)
+                print(f'Building in a separate workspace: {BUILD}', flush=True)
+            yield
+        finally:
+            BUILD, WORK_GAMES, ARCHIVES = original
+
+
+@contextmanager
+def card_write_turn(card):
+    if not card:
+        yield
+        return
+    lock_root = card
+    if os.name == 'nt':
+        # Proton exposes Linux mounts through reparse paths. Keep the lock
+        # in local Windows storage and key it by the destination card.
+        card_key = os.path.normcase(os.path.realpath(card))
+        digest = hashlib.sha256(os.fsencode(card_key)).hexdigest()[:24]
+        lock_root = os.path.join(os.environ.get('LOCALAPPDATA') or WORK, '3DS2U', 'card-locks', digest)
+    with ExitStack() as stack:
+        waiting = False
+        while True:
+            if not os.path.isdir(card):
+                raise OSError('The SD card is no longer available.')
+            try:
+                stack.enter_context(workspace_lock(lock_root))
+            except WorkspaceBusy:
+                if not waiting:
+                    print('Waiting for the other SD card copy to finish.', flush=True)
+                    waiting = True
+                time.sleep(0.5)
+            else:
+                break
+        yield
+
+
 def main():
     if os.name == 'nt':  # a tool that can't load something ends with an error code, not a Windows box that holds the build until clicked
         import ctypes  # (issue 1); the build tools inherit it
@@ -468,6 +540,7 @@ def main():
     ap.add_argument('--out', help='a folder to put the selected output in instead')
     ap.add_argument('--preserve-conversion-inputs', action='store_true',
                     help='retain original base and update program inputs in a full WUP')
+    ap.add_argument('--save-states', action='store_true', help='enable in-game checkpoints in a full install')
     ap.add_argument('--sd-first-shaders', action='store_true',
                     help='stage compiled shaders in the SD inbox separately from a full install')
     ap.add_argument('--module-base', action='store_true',
@@ -487,6 +560,7 @@ def main():
     menu = ap.add_mutually_exclusive_group()
     ap.add_argument('--runtime-material-priority', metavar='FILE',
                     help="prefer the game's captured materials when choosing optimized fallback shaders")
+    ap.add_argument('--shader-inventory-ftp', metavar='HOST', help='reuse verified compiled shaders from the Wii U SD card')
     ap.add_argument('--runtime-shader-report', metavar='FOLDER',
                     help="import the matching title folder from an SD or recorder shader report")
     ap.add_argument('--runtime-geometry-profile', metavar='LOG',
@@ -521,7 +595,7 @@ def main():
         fail('Choose an SD card or a folder for the WUP.')
     with ExitStack() as stack:
         try:
-            stack.enter_context(workspace_lock(BUILD, WORK))
+            stack.enter_context(build_workspace())
             from app import fresh_cache
             fresh_cache(ROOT, BUILD)
         except (OSError, ValueError) as e:
@@ -578,6 +652,11 @@ def extract_dlp_child(parent, title_id, game_dir, tmp, keys):
 
 
 def build(a):
+    with ExitStack() as publishing:
+        build_game(a, publishing)
+
+
+def build_game(a, publishing):
     module_base = a.module_base or (a.sd_first_shaders and a.output_format == 'wup')
     if module_base and (a.output_format != 'wup' or a.download_play_child is not None or a.mixed):
         fail('A module base requires a full WUP with classic execution.')
@@ -590,7 +669,11 @@ def build(a):
     if a.output_format == 'wup' and a.homebrew_parts != 'full':
         fail('Small update exports require Output: Homebrew.')
     partial = a.output_format == 'homebrew' and a.homebrew_parts != 'full'
-    sd_first = a.sd_first_shaders and not partial and a.output_format in ('wup', 'homebrew') and not os.environ.get('THREEDII_MEASURE')
+    if a.save_states and (a.output_format not in ('wup', 'homebrew') or partial or a.mixed):
+        fail('Save states require a full WUP or Homebrew build without mixed execution.')
+
+    sd_update = a.output_format == 'wup-update' and a.wup_update_parts == 'binary-sd'
+    sd_first = (sd_update or (a.sd_first_shaders and not partial and a.output_format in ('wup', 'homebrew'))) and not os.environ.get('THREEDII_MEASURE')
     launcher_shaders = a.output_format == 'launcher-shaders'
     launcher_module = a.output_format in ('launcher-module', 'launcher-both')
     if (launcher_shaders or launcher_module) and a.save:
@@ -653,7 +736,10 @@ def build(a):
     info = dict(known or derived(game))
     if a.output_format in ('wup','wup-update'):
         original_id=int(info['title_id'],16)
-        native_id=native_output_id(original_id, game.title_id)
+        try:
+            native_id = native_output_id(original_id, game.title_id)
+        except ValueError as error:
+            fail(f'{error}. Use --output-format homebrew to build this game.')
         info['title_id']=f'{native_id:016X}'
         if native_id!=original_id:
             info['folder'] += '_NativeWUP'
@@ -664,9 +750,7 @@ def build(a):
         info['folder'] += '_SharedArchiveProbe'
         info['name'] += ' (Shared Archive Probe)'
 
-    input_summary = dict(program_id=f'{game.title_id:016X}', game_version=getattr(game,'version',0),
-                         update=dict(title_id=f'{update.title_id:016X}',version=update.version) if update else None,
-                         dlc=dict(title_id=f'{dlc.title_id:016X}',version=dlc.version) if dlc else None)
+    input_summary = installed_input_summary(game, update, dlc)
     selected_manifest = a.wup_base_manifest
     if launcher_module or (launcher_shaders and selected_manifest):
         try:
@@ -679,13 +763,18 @@ def build(a):
                 raise ValueError('The installed loader expects a different shader format. Update the loader before exporting these shaders.')
         except (ValueError, OSError) as error:
             fail(str(error))
+    module_runtime_update = False
     if is_update and game.title_id == dumps.HOME_MENU_ID:
         fail('Build a full WUP for 3DS HOME Menu. Its installed title ID cannot use a native WUP update.')
     if is_update:
         try:
             base_record = wup_update.read_manifest(selected_manifest, int(info['title_id'],16))
             if 'converter-factory.rpl' in base_record['content']:
-                fail('Build a launcher-module replacement for this module-based WUP.')
+                if not sd_update:
+                    fail('Choose WUP update + SD shaders to update this installed runtime, or export a game module to update the converted game code.')
+                if 'execution_mode' not in base_record:
+                    print('Legacy factory module uses the classic runtime ABI.', flush=True)
+                module_runtime_update = True
             if input_summary != base_record['inputs']:
                 fail('The game/update/DLC selection differs from the selected base build. Choose its matching inputs or build a new full WUP base.')
             if a.wup_update_parts == 'binary' and wup_update.shader_contract(ROOT) != base_record['shader_contract']:
@@ -706,8 +795,16 @@ def build(a):
     print(f'{info["name"]} ({game.title_id:016X}): {info["status"]}' + (f', update v{update.version}' if update else '') + (', with DLC' if dlc else '')
           + (f', {len(mod_list)} mod{"s" * (len(mod_list) > 1)}' if mod_list else ''), flush=True)
 
-    game_dir = workspace_child(WORK_GAMES, info['slug'])
-    tmp = workspace_child(WORK_GAMES, info['slug'] + '_decrypting')  # plain copies of what came encrypted
+    build_slug = info['slug']
+    if os.name == 'nt':
+        # Keep short existing workspace names and shorten only the longer ones.
+        # Include the variant so an update, cold build or child keeps its own workspace.
+        short_slug = 'g_' + hashlib.sha256(f'{game.title_id:016x}:{build_slug}'.encode()).hexdigest()[:12]
+        if len(short_slug) < len(build_slug):
+            build_slug = short_slug
+    game_dir = workspace_child(WORK_GAMES, build_slug)
+    tmp_suffix = '_d' if os.name == 'nt' else '_decrypting'
+    tmp = workspace_child(WORK_GAMES, build_slug + tmp_suffix)
     retained = Path(game_dir) / 'conversion-inputs' if a.preserve_conversion_inputs or module_base else None
     need = required_disk(game, extras, encrypted, cemu_only)
     os.makedirs(WORK_GAMES, exist_ok=True)
@@ -731,6 +828,9 @@ def build(a):
         else:
             preserve = {'preserve_program': retained / 'base'} if retained else {}
             dumps.extract_program(plain[game], game_dir, lambda d, t: PROGRESS.at(d / t * (0.6 if extras else 1)), **preserve)
+            romfs = Path(game_dir) / 'romfs.bin'
+            if not romfs.is_file():
+                mods.write_romfs(mods.Dir(''), None, str(romfs))
             try:
                 dumps.copy_dlp(plain[game], game_dir)
             except (dumps.DumpError, decrypt.DecryptError) as e:
@@ -840,17 +940,16 @@ def build(a):
             print(f'vertex records from earlier runs: {made}, and {left} whose program this dump hasn\'t', flush=True)
     if not os.path.exists(b3.BIN + 'gcc' + b3.EXE):
         fail('The build tools aren\'t installed: see builder/README.md.')
-    g = b3.Game(info['slug'], game_dir)  # the recipe every game gets, read from this game's own code (build3ds.py)
-    if launcher_module or module_base:
-        # Match the existing installed-module prototype's execution mode.
-        g.gen, g.mode, g.opt, g.safe_ranges = 'gen_abi', 'abi', ['-O2'], []
-        g.gen_dir = g.dir + '/' + g.gen
+    # The module loader uses classic dispatch, but still needs the game's safe
+    # register handling for code such as Mario Kart 7's hand-written decoder.
+    save_states = base_record.get('execution_mode', 'classic') == 'resumable' if module_runtime_update else a.save_states
+    g = b3.Game(build_slug, game_dir, allow_session_states=not (launcher_module or module_base or module_runtime_update), save_states=save_states)
     g.observation_slug = (known or derived(game))['slug']
     g.skip_catalog = bool(a.cold or code_mods)
     if a.cold:
         g.twin = derived(game)['slug']  # its own folder in games/ is no other game's: nothing of it is borrowed
     # Cold checks exclude learned data, while testing the same compiler policy as a normal build.
-    if not (launcher_module or module_base) and (a.mixed or (profile and profile.get('mixed') and not update and not code_mods)):
+    if a.mixed or (profile and profile.get('mixed') and not update and not code_mods):
         g.mixed()
     if g.mode == 'safe':
         print('hand-written code that keeps values in any register across its calls (Mobiclip\'s video decoder): every register goes through memory', flush=True)
@@ -859,7 +958,7 @@ def build(a):
     if a.cold:
         g.pipelines = None
     out = os.path.join(game_dir, 'out_measure' if b3.MEASURE else 'out')  # a measuring build apart from the one for a console
-    g.out, g.rpx, g.nm, g.shaders = out, os.path.join(out, info['slug'] + '.rpx'), os.path.join(out, 'game.nm'), os.path.join(out, 'shaders')
+    g.out, g.rpx, g.nm, g.shaders = out, os.path.join(out, build_slug + '.rpx'), os.path.join(out, 'game.nm'), os.path.join(out, 'shaders')
     os.makedirs(out, exist_ok=True)
 
     if need_code:
@@ -875,24 +974,52 @@ def build(a):
             print('code entries: what this game\'s tested builds found', flush=True)
         else:
             env = dict(os.environ, RECOMP_CRO_BASE=b3.CRO_BASE)
-            for tool in ('find_entries.py', 'cro_entries.py'):
-                r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', tool), g.dir] + (['--write'] if tool == 'find_entries.py' else []), env=env,
+            for script in ('find_entries.py', 'cro_entries.py'):
+                r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', script), g.dir] + (['--write'] if script == 'find_entries.py' else []), env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
                 print(r.stdout.strip()[-300:], flush=True)
                 if r.returncode:
-                    fail(f'{tool} failed')
+                    fail(f'{script} failed')
+
+    def shader_inventory_sources(compiler, wanted):
+        program = input_summary['program_id']
+        def matches(record):
+            return b3.inventory_matches(record, compiler, wanted)
+        if a.card:
+            inbox = Path(a.card) / '3DS2U' / 'inbox'
+            for folder in sorted(inbox.glob(f'*shaders-{program}-*'), reverse=True):
+                if not (folder.name.startswith('shaders-') or folder.name.startswith('.imported-shaders-')):
+                    continue
+                try:
+                    index = folder / 'shader-inventory.json'
+                    if index.stat().st_size > 2 << 20:
+                        continue
+                    record = json.loads(index.read_text(encoding='utf-8'))
+                    pack = folder / 'shaders.gsh'
+                    if matches(record) and pack.stat().st_size <= 128 << 20:
+                        yield pack, record
+                except (OSError, ValueError):
+                    continue
+        elif a.shader_inventory_ftp:
+            import wiiu_ftp
+            try:
+                yield from wiiu_ftp.fetch_shader_inventory(a.shader_inventory_ftp, program, matches)
+            except wiiu_ftp.SendError as error:
+                print(f'Shader inventory unavailable: {error}. Compiling missing shaders.', flush=True)
+
+    b3.shader_inventory_sources = shader_inventory_sources
 
     runtime_flags = []
     if a.menu_style == 'classic':
         runtime_flags.append('-DRECOMP_CLASSIC_MENU')
     if a.precompiled_shaders_only:
         runtime_flags.append('-DRECOMP_PRECOMPILED_SHADERS_ONLY')
-    if module_base:
+    if module_base or module_runtime_update:
         runtime_flags.append('-DRECOMP_MODULES')
     if sd_first:
         runtime_flags.append('-DRECOMP_SD_SHADERS')
     args = types.SimpleNamespace(jobs=a.jobs, force=False, extra_flags=' '.join(runtime_flags) or None, only=None, opt=None)
-    if module_base:
+    if module_base or module_runtime_update:
         args.module_runtime = True
     original_stdout = sys.stdout
     sys.stdout = held = Held(Watch(original_stdout, PROGRESS), b3.context)
@@ -943,6 +1070,16 @@ def build(a):
         if os.path.isfile(gsl):
             shutil.copyfile(gsl, os.path.join(learned, 'dvlb.gsl'))
 
+    def reserve_destination():
+        try:
+            publishing.enter_context(card_write_turn(a.card))
+        except OSError as error:
+            fail(str(error))
+
+    wup_on_card = bool(a.card and a.output_format in ('wup', 'wup-update'))
+    if not wup_on_card:
+        reserve_destination()
+
     if launcher_module or launcher_shaders:
         PROGRESS.stage('Exporting launcher module' if launcher_module else 'Exporting launcher shaders')
         sd_root = Path(a.card or a.out)
@@ -964,14 +1101,17 @@ def build(a):
         print(f'@done {where}', flush=True)
         return
 
-    # Every game and packaging mode uses the same optional SD-root file.
-    import multiplayer
-    try:
-        room_file = multiplayer.write_config(a.card or a.out,
-                         os.path.join(ROOT, 'builder', 'multiplayer-defaults.json'))
-        print(f'Shared multiplayer settings: {room_file} (copy 3DS2U to the SD root)', flush=True)
-    except (OSError, ValueError, KeyError) as e:
-        fail(f'Multiplayer configuration could not be written: {e}')
+    def publish_network_config():
+        import multiplayer
+        try:
+            room_file = multiplayer.write_config(a.card or a.out,
+                             os.path.join(ROOT, 'builder', 'multiplayer-defaults.json'))
+            print(f'Shared multiplayer settings: {room_file} (copy 3DS2U to the SD root)', flush=True)
+        except (OSError, ValueError, KeyError) as e:
+            fail(f'Multiplayer configuration could not be written: {e}')
+
+    if not wup_on_card:
+        publish_network_config()
 
     if partial:
         PROGRESS.stage('Exporting Homebrew update')
@@ -995,20 +1135,21 @@ def build(a):
         released = covers.released(game.product, a.tdb)
         case_scan = bool(a.art) and covers.is_case_scan(a.art, a.tdb)  # the folder is the covers' own
         title_shot = covers.title_screen(game.product, [game.name] + covers.other_names(game.product, a.tdb), a.tdb)
-    make_title(game_dir, out, info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, a.boot_sound, title_shot,
-               language=a.language, include_shaders=need_shaders and not sd_first, embed_system_archives=not a.shared_archive_probe)
+    title_info = dict(info, slug=build_slug)
+    make_title(game_dir, out, title_info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, a.boot_sound, title_shot,
+               language=a.language, include_shaders=need_shaders and (not sd_first or sd_update), embed_system_archives=not a.shared_archive_probe)
     if game.title_id == 0x0004000000030800 and not is_update:
         content = Path(out) / 'title' / 'content'
         for name in ('course-music-ranges.txt', 'per-file-read-ahead'):
             (content / name).unlink(missing_ok=True)
         try:
-            courses = tool('mk7_romfs_hints').write_hints(content, read_ahead=True)
+            tool('mk7_romfs_hints').write_hints(content, read_ahead=True)
         except (OSError, ValueError) as error:
             for name in ('course-music-ranges.txt', 'per-file-read-ahead'):
                 (content / name).unlink(missing_ok=True)
             print(f'Mario Kart 7 streaming hints skipped: {error}', flush=True)
         else:
-            print(f'Indexed {courses} Mario Kart 7 courses for background music reads', flush=True)
+            print('Mario Kart 7: file read-ahead enabled, course-music precache disabled', flush=True)
     if module_base:
         shutil.copyfile(module, Path(out) / 'title' / 'content' / 'converter-factory.rpl')
         shutil.copyfile(module, Path(out) / 'title' / 'code' / 'converter-factory.rpl')
@@ -1024,7 +1165,7 @@ def build(a):
             saves.pack(a.save, os.path.join(out, 'title', 'content'))
         except (saves.SaveError, OSError) as e:
             fail(f"The 3DS save couldn't be packed in: {e}")
-    if not a.no_menu and not a.no_vc_menu:
+    if not a.no_menu and not a.no_vc_menu and not save_states:
         vc_menu(a.vc_menu, os.path.join(out, 'title', 'content'))
     os.makedirs(os.path.join(out,'title','content'),exist_ok=True)
     with open(os.path.join(out,'title','content','menu_enabled.txt'),'w',encoding='ascii',newline='\n') as f:
@@ -1044,13 +1185,20 @@ def build(a):
         print(f'@done {out}', flush=True)
         return
 
-    if sd_first:
-        try:
-            shader_package = export_launcher_shaders(Path(a.card or a.out), Path(g.shaders), Path(game_dir), input_summary, a.launcher_shader_storage)
-        except (OSError, ValueError) as error:
-            fail(f'Could not stage the shaders needed for first launch: {error}')
-        print(f'First-launch shaders staged at {shader_package}', flush=True)
-        print(f'@sd-shaders {shader_package}', flush=True)
+    def publish_shader_package():
+        if sd_first:
+            try:
+                shader_package = export_launcher_shaders(
+                    Path(a.card or a.out), Path(g.shaders), Path(game_dir), input_summary,
+                    a.launcher_shader_storage, write_config=not sd_update,
+                )
+            except (OSError, ValueError) as error:
+                fail(f'Could not stage the shaders needed for first launch: {error}')
+            print(f'First-launch shaders staged at {shader_package}', flush=True)
+            print(f'@sd-shaders {shader_package}', flush=True)
+
+    if not wup_on_card:
+        publish_shader_package()
 
     if a.output_format == 'homebrew':
         PROGRESS.stage('Packing Homebrew')
@@ -1096,7 +1244,8 @@ def build(a):
     if not is_update:
         wup_update.set_base_version(title, a.wup_base_version)
         pending_manifest = os.path.join(out,'base-manifest.json')
-        base_record = wup_update.remember_base(pending_manifest,title,int(info['title_id'],16),inputs=input_summary,root=ROOT)
+        base_record = wup_update.remember_base(pending_manifest,title,int(info['title_id'],16),inputs=input_summary,root=ROOT,
+                                             execution_mode='resumable' if g.mode == 'resumable' else 'classic')
     pack_wup(a.otp, title, wup)
     if not is_update:
         wup_update.write_manifest(wup+'.base.json',base_record)
@@ -1105,6 +1254,9 @@ def build(a):
     where = wup
     if a.card:
         PROGRESS.stage('Copying')
+        reserve_destination()
+        publish_network_config()
+        publish_shader_package()
         install = os.path.join(a.card.rstrip('\\/') + os.sep, 'install')
         try:
             os.makedirs(install, exist_ok=True)
@@ -1120,7 +1272,9 @@ def build(a):
                     fail(f'Shared archive setup failed: {error}. The game is built: it is in {wup}.')
                 print(f'Shared system archives activated: {manifest.stem}', flush=True)
             where = copy_to(wup, install)
-            if not is_update: wup_update.write_manifest(where+'.base.json',base_record)
+            if not is_update:
+                manifest_path = Path(a.card) / '3DS2U' / 'base-manifests' / wup_update.sd_manifest_name(base_record)
+                wup_update.write_manifest(manifest_path, base_record)
         except OSError as e:  # the WUP stays in the work folder, as with a folder build
             fail(card_error(e) + f' The game is built: it is in {wup}.')  # one line: the window reads @error lines
     native_id = int(info['title_id'], 16)
@@ -1135,8 +1289,8 @@ def build(a):
     if a.card and not a.out:
         shutil.rmtree(wup, ignore_errors=True)
     if not a.keep:  # the runtime's objects stay: every game shares them
-        shutil.rmtree(workspace_child(WORK_GAMES, info['slug']), ignore_errors=True)
-        shutil.rmtree(workspace_child(b3.WORK, f'ppc_{info["slug"]}'), ignore_errors=True)
+        shutil.rmtree(game_dir, ignore_errors=True)
+        shutil.rmtree(workspace_child(b3.WORK, f'ppc_{build_slug}'), ignore_errors=True)
     PROGRESS.done, PROGRESS.share = 100, 0
     PROGRESS.at(1)
     print(f'@done {where}', flush=True)

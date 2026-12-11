@@ -9,7 +9,10 @@ import re
 import shutil
 import sys
 import tempfile
+import time
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
@@ -27,6 +30,20 @@ try:
     os.makedirs(os.path.join(base, 'keys'))
     json.dump({'keys': os.path.join(base, 'keys'), 'language': 'en'}, open(settings, 'w'))
     qt = QApplication(['test'])
+
+    # A Windows process launched directly by Proton can lack HOME.
+    wine_environment = {'WINEHOMEDIR': r'\??\Z:\home\test-player'}
+    with patch.dict(os.environ, wine_environment, clear=True), patch.object(gui, 'WIN', True):
+        with patch.object(gui, 'under_wine', return_value=True):
+            assert gui.emulator_xdg_paths() == (
+                Path('Z:/home/test-player'),
+                Path('Z:/home/test-player/.local/share'),
+                Path('Z:/home/test-player/.config'),
+            )
+            assert gui.emulator_host_path('/mnt/3ds/games') == Path('Z:/mnt/3ds/games')
+            assert gui.emulator_host_path('//server/games') == Path('//server/games')
+        with patch.object(gui, 'under_wine', return_value=False):
+            assert gui.emulator_xdg_paths() is None
 
     # every tr("...") in the window has a Dutch text, and the Dutch file has nothing the window doesn't show (a stage or a status counts)
     qml = open(os.path.join(HERE, 'ui', 'Main.qml'), encoding='utf-8').read()
@@ -80,12 +97,86 @@ try:
 
     # a finished build: in the history, and the library tile knows it was built, by this Builder
     game = os.path.join(base, 'A game.3ds')
-    state.st['library'] = [dict(path=game, name='A game', id='0004000000033500', product='CTR-P-AQEE', icon='')]
+    other_game = os.path.join(base, 'B game.3ds')
+    state.st['library'] = [dict(path=game, name='A game', id='0004000000033500', product='CTR-P-AQEE', icon=''),
+                           dict(path=other_game, name='B game', id='0004000000033501', product='', icon='')]
     job = gui.BuildJob('A game', ('x',), os.path.join(base, 'out'), False, {}, '', game_path=game, title='0004000000033500', started=1.0)
     state.record(job, True, os.path.join(base, 'out', 'A game'))
     assert state.history[0]['ok'] and state.history[0]['name'] == 'A game'
     tile = state.library[0]
     assert tile['built'] and tile['lastOk'] and not tile['stale'] and tile['status'] == 'Plays', tile
+    state.st['output_format'] = 'launcher-both'  # stale fallback from a previous release
+    state.setGameBuildFormat(game, 'launcher-both')
+    assert state.library[0]['outputFormat'] == 'launcher-both'
+    assert state.library[1]['outputFormat'] == 'wup', 'changing one game must not alter another game’s default'
+    assert state.outputFormat == 'wup', 'a per-game choice must not overwrite the global fallback'
+    assert json.load(open(settings))['library_formats'][game] == 'launcher-both'
+
+    # Bulk queueing uses a validated exact WUP-ID match, preserving that game's chosen output format.
+    game_a, game_b = os.path.join(base, 'Bulk A.3ds'), os.path.join(base, 'Bulk B.3ds')
+    Path(game_a).write_bytes(b'a')
+    Path(game_b).write_bytes(b'b')
+    manifest = os.path.join(base, 'Bulk.base.json')
+    json.dump({'base_title_id': '000500001D030800'}, open(manifest, 'w'))
+    state.st['library'] = [dict(path=game_a, name='Bulk A', id='0004000000030800', product='', icon=''),
+                           dict(path=game_b, name='Bulk B', id='0004000000030800', product='', icon='')]
+    state._library_formats[game_a] = 'launcher-module'
+    state.st['library_formats'] = dict(state._library_formats)
+    state.st['card'] = base
+    state.jobs = []
+    state.game = None
+    state.set(homeMenu=False)
+    original_open_game = state.open_game
+    original_candidates = state.bulk_game_candidates
+    state.bulk_game_candidates = lambda _: [game_a, game_b]
+    original_profile_for = gui.pipeline.profile_for
+    original_native_id = gui.pipeline.native_output_id
+    original_read_manifest = gui.pipeline.wup_update.read_manifest
+    queued, starts = [], []
+    state.open_game = lambda path, **_opts: setattr(state, 'game', SimpleNamespace(path=path, title_id=0x0004000000030800, encrypted=lambda: False, product=''))
+    gui.pipeline.profile_for = lambda current: {'title_id': '000500003D030800' if current.path == game_a else '000500003D030801',
+                                                'folder': os.path.basename(current.path)}
+    gui.pipeline.native_output_id = lambda title_id, program_id: 0x000500001D030800 if title_id == 0x000500003D030800 else 0x000500001D030801
+    inputs = {'program_id': '0004000000030800', 'game_version': 0}
+    gui.pipeline.wup_update.read_manifest = lambda path, expected: {
+        'base_title_id': f'{expected:016X}', 'identity': Path(path).name, 'inputs': inputs,
+    }
+    original_summary = gui.pipeline.installed_input_summary
+    original_match = state.match_bulk_extras
+    gui.pipeline.installed_input_summary = lambda *_: inputs
+    state.match_bulk_extras = lambda _: None
+    from types import SimpleNamespace as NS
+    state.enqueueBuild = lambda: (queued.append((state.game.path, state.outputFormat, state.wupUpdateParts, state.st['wup_base_manifest'])),
+                                  state.jobs.append(NS(output=state.game.path, output_format=state.outputFormat, status='Queued', name=state.game.path)))
+    state.startQueue = lambda: starts.append(True)
+    try:
+        state.queue_manifest_updates('card', '', [manifest], '')
+        assert queued == [(game_a, 'wup-update', 'binary-sd', manifest)], queued
+        assert state.outputFormat == 'launcher-module'
+        state.jobs = []
+        queued.clear()
+        state.queue_manifest_updates('wiiu', '192.0.2.1', [manifest], '')
+        assert queued == [(game_a, 'wup-update', 'binary-sd', manifest)], queued
+        assert state._library_formats[game_a] == 'launcher-module'
+        duplicate = os.path.join(base, 'Duplicate.base.json')
+        json.dump({'base_title_id': '000500001D030800'}, open(duplicate, 'w'))
+        state.jobs = []
+        queued.clear()
+        state.queue_manifest_updates('card', '', [manifest, duplicate], '')
+        assert not queued and state.dialogs[-1]['title'] == 'Some games were skipped', state.dialogs
+    finally:
+        state.open_game = original_open_game
+        state.bulk_game_candidates = original_candidates
+        state.match_bulk_extras = original_match
+        gui.pipeline.installed_input_summary = original_summary
+        gui.pipeline.profile_for = original_profile_for
+        gui.pipeline.native_output_id = original_native_id
+        gui.pipeline.wup_update.read_manifest = original_read_manifest
+    assert starts == [True, True] and state.library[0]['outputFormat'] == 'launcher-module'
+    state.jobs = []
+    state.st['library'] = [dict(path=game, name='A game', id='0004000000033500', product='CTR-P-AQEE', icon=''),
+                           dict(path=other_game, name='B game', id='0004000000033501', product='', icon='')]
+    state.refresh_library()
     state.st['history'][0]['version'] = '0.9'
     state.refresh_library()
     assert state.library[0]['stale'], 'a game built by an older Builder is not marked'
@@ -106,11 +197,31 @@ try:
     assert '%USERPROFILE%' in unquote_plus(opened[0]) and os.path.expanduser('~') not in unquote_plus(opened[0])
     state.st['history'][0]['version'] = gui.VERSION  # built by this Builder: nothing outdated
     state.refresh_library()
-    assert state.queueOutdated() == 0 and len(state.library) == 1, 'a library with nothing outdated queued something'
+    assert state.queueOutdated() == 0 and len(state.library) == 2, 'a library with nothing outdated queued something'
     state.st['history'][0]['version'] = '0.9'
     state.refresh_library()
+    state.log_lines = ['Traceback (most recent call last):', "TypeError: 'str' object is not callable"]
     state.record(job, False, 'it stopped')
     assert not state.history[0]['ok'] and state.history[0]['detail'] == 'it stopped' and state.library[0]['built']
+    QDesktopServices.openUrl = lambda url: opened.append(url.toString())
+    try:
+        state.reportProblem(0)
+    finally:
+        QDesktopServices.openUrl = real_open
+    issue = unquote_plus(opened[-1])
+    assert opened[-1].startswith(gui.PROJECT_URL + '/issues/new?')
+    assert '**Failure summary:**' in issue and 'it stopped' in issue
+    assert '**Captured build output:**' in issue and 'TypeError' in issue and "'str' object is not callable" in issue
+    # Starting another build replaces the live log, but History still exports the failed game's output.
+    state.log_lines = ['next game compiling']
+    state.dialogs.clear()
+    state.showHistoryDetails(0)
+    assert 'it stopped' in state.dialog['message'] and 'TypeError' in state.dialog['message']
+    assert 'next game compiling' not in state.dialog['message']
+    log_export = Path(base) / 'failed-build.log'
+    with patch.object(gui.QFileDialog, 'getSaveFileName', return_value=(str(log_export), '')):
+        state.answer(True)
+    assert 'TypeError' in log_export.read_text(encoding='utf-8')
     state.clearHistory()
     assert state.history == [] and not state.library[0]['built']
 
@@ -277,6 +388,24 @@ try:
         k.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         address = k.GetProcAddress(mscms._handle, b'OpenColorProfileW')
         assert ctypes.string_at(address, 3) == bytes((0x31, 0xC0, 0xC3))
+    concurrent = gui.App()
+    assert concurrent.parallelBuilds
+    script = "import sys, time; print(sys.argv[1], flush=True); time.sleep(0.25); print('@done ' + sys.argv[1])"
+    concurrent.jobs = [
+        gui.BuildJob(name, (sys.executable, '-c', script, name), base, True, dict(os.environ), '',
+                     game_path=name + '.3ds', title='0004000000033500')
+        for name in ('First game', 'Second game')
+    ]
+    concurrent.refresh_queue()
+    concurrent.startQueue()
+    assert all(job.status == 'Building' for job in concurrent.jobs), concurrent.queueItems
+    deadline = time.monotonic() + 8
+    while concurrent.busy() and time.monotonic() < deadline:
+        qt.processEvents()
+        time.sleep(0.01)
+    assert not concurrent.busy() and all(job.status == 'Done' for job in concurrent.jobs), concurrent.queueItems
+    completed = {row['name']: row['build_log'] for row in concurrent.st['history'][:2]}
+    assert completed == {'First game': 'First game', 'Second game': 'Second game'}, completed
     print('window features ok')
 finally:
     shutil.rmtree(base, ignore_errors=True)

@@ -927,7 +927,15 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
         return true;
     };
     const auto confirm_selection = [&](const Json &expected) {
-        return flush_target() && read_json(target) == expected;
+        if (!flush_target() || read_json(target) != expected || resolve(manifest, title).front().empty()) return false;
+        const auto hashes = manifest.value("program_sha256", Json{});
+        const auto code = field(hashes, "code.bin");
+        const auto exheader = field(hashes, "exheader.bin");
+        const auto receipt = sd / "shader-receipts" / title / code / (exheader + ".json");
+        const Json evidence{{"format", 1}, {"package", path.filename().string()}, {"active", manifest}};
+        if (read_json(receipt) == evidence) return true;
+        return publish_selection(receipt, evidence, true) && flush_volume("/vol/external01") &&
+               read_json(receipt) == evidence;
     };
     if (working && *current == manifest) {
         if (read_json(target) != state && !publish_selection(target, state, true)) return false;
@@ -950,8 +958,7 @@ bool import_package(const fs::path &path, const std::string &installed_program) 
         previous = *prior;
     }
     const Json updated{{"current", manifest}, {"previous", previous}};
-    return publish_selection(target, updated, true) && confirm_selection(updated) &&
-           !resolve(manifest, title).front().empty();
+    return publish_selection(target, updated, true) && confirm_selection(updated);
 }
 }  // namespace
 

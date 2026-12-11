@@ -97,13 +97,15 @@ def music_rows(files):
 HINT_FILES = ("course-music-ranges.txt", "per-file-read-ahead")
 
 
-def write_hints(content, *, read_ahead=False, romfs=None):
-    try:
-        rows = music_rows(index_romfs(romfs if romfs is not None else content / "romfs.bin"))
-    except (struct.error, RecursionError) as error:
-        raise ValueError("invalid Mario Kart 7 RomFS metadata") from error
+def write_hints(content, *, read_ahead=False, romfs=None, course_music=False):
+    rows = []
+    if course_music:
+        try:
+            rows = music_rows(index_romfs(romfs if romfs is not None else content / "romfs.bin"))
+        except (struct.error, RecursionError) as error:
+            raise ValueError("invalid Mario Kart 7 RomFS metadata") from error
     (content / HINT_FILES[0]).write_text(
-        "".join(" ".join(f"{value:x}" for value in row) + "\n" for row in rows),
+        "".join(" ".join(f"{value:x}" for value in row) + "\n" for row in rows) or "\n",
         encoding="ascii", newline="\n",
     )
     if read_ahead:
@@ -115,9 +117,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("content", type=Path, help="staged content directory containing romfs.bin")
     parser.add_argument("--read-ahead", action="store_true", help="enable bounded per-file read-ahead")
+    parser.add_argument("--course-music", action="store_true", help="enable the experimental course-music precache")
     args = parser.parse_args()
     try:
-        count = write_hints(args.content, read_ahead=args.read_ahead)
+        count = write_hints(args.content, read_ahead=args.read_ahead, course_music=args.course_music)
     except (ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Indexed {count} Mario Kart 7 course archives")

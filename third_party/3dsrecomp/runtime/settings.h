@@ -36,7 +36,7 @@ struct Settings {
                               // the bottom small, 4 the bottom screen, 5 the bottom large and the top small, 6 the top stretched to fill the TV
     int pad_layout = 0;       // Wii U: what the GamePad shows (screen_layouts.h pad_rect): 0 the bottom screen, 1 the top screen, 2 both, top above bottom,
                               // 3 both side by side, 4 the top stretched to fill the GamePad
-    int resolution = 720;     // Wii U: the rows the top screen is drawn at (gx2_backend.cpp rt_scale), 240, 440, 480 or 720, from the game's next start
+    int resolution = 720;     // Wii U: the rows the top screen is drawn at (gx2_backend.cpp rt_scale), 240, 440, 480, 720 or 1080, from the game's next start
     int wiiu_render_mode = 2; // retain local Fast default; saved per-game choices take precedence
     bool stack_items = false;  // stacks in the pockets, for games whose profile has them (runtime/stacks.mm)
     bool smooth = true;       // Wii U: filter the presented game screens

@@ -31,6 +31,64 @@ def text_size(game):
     return struct.unpack_from('<I', h, 0x18)[0]  # the text section's size in bytes (SCI: name, flags, then text info)
 
 
+def halfword_switch(d, words, i, text_end):
+    # GCC loads a signed or unsigned halfword displacement, then adds it to pc.
+    if i < 4 or words[i] & 0xFFFFFFF0 != 0xE08FF100:
+        return ()
+    reg = words[i] & 15
+    load, add, branch, compare = words[i - 1], words[i - 2], words[i - 3], words[i - 4]
+    halfword = (load & 0xFFF00FF0) - 0xE1900000
+    if halfword not in (0xB0, 0xF0) or (load >> 12) & 15 != reg:
+        return ()
+    index = add & 15
+    if add & 0xFFF0FFF0 != 0xE0800000 | reg << 12:
+        return ()
+    left, load_base, load_index = (add >> 16) & 15, (load >> 16) & 15, load & 15
+    if left == index and load_index == reg:  # [table, index + index]
+        base = load_base
+    elif load_base == reg and load_index == index:  # [table + index, index]
+        base = left
+    else:
+        return ()
+    if branch >> 24 != 0x8A or compare & 0xFFFFF000 != 0xE3500000 | index << 16:
+        return ()
+    count = rotated_imm(compare) + 1
+    if count > 256:
+        return ()
+    for j in range(i - 5, max(-1, i - 33), -1):
+        literal = words[j]
+        if literal & 0xFF7FF000 != 0xE51F0000 | base << 12:
+            continue
+        displacement = literal & 0xFFF
+        address = j * 4 + 8 + (displacement if literal & (1 << 23) else -displacement)
+        if not 0 <= address <= len(d) - 4:
+            return ()
+        table = struct.unpack_from('<I', d, address)[0] - CODE_BASE
+        if table < len(words) * 4 or table + 2 * count > len(d):
+            return ()
+        pc = CODE_BASE + i * 4 + 8
+        kind = 'h' if halfword == 0xF0 else 'H'
+        targets = [pc + 4 * entry for entry in struct.unpack_from(f'<{count}{kind}', d, table)]
+        return targets if all(plausible_code(d, text_end, t) for t in targets) else ()
+    return ()
+
+
+def division_entries(words, i):
+    # libgcc's ARM division helper uses a computed jump into 32 unrolled steps.
+    if i < 2 or words[i] != 0x108FF102 or words[i - 2:i] != (0x10822082, 0xE3A00000):
+        return ()
+    start = i + 2
+    if start + 96 > len(words) or words[i + 1] != 0xE320F000:
+        return ()
+    for shift in range(31, -1, -1):
+        step = start + (31 - shift) * 3
+        cmp = 0xE1530001 | (shift << 7)
+        sub = 0x20433001 | (shift << 7)
+        if words[step:step + 3] != (cmp, 0xE0A00000, sub):
+            return ()
+    return (CODE_BASE + step * 4 for step in range(start, start + 96, 3))
+
+
 def find(game):
     d = open(os.path.join(game, 'code.bin'), 'rb').read()
     size = text_size(game)
@@ -53,6 +111,10 @@ def find(game):
             if plausible_code(d, text_end, t):
                 found[t] = 'return point'
             continue
+        for target in division_entries(words, i):
+            found.setdefault(target, f'unrolled division at {a:08x}')
+        for target in halfword_switch(d, words, i, text_end):
+            found.setdefault(target, f'halfword switch at {a:08x}')
         if w & 0xFEFF0000 != 0xE24F0000 & 0xFEFF0000 or w >> 28 != 0xE:
             continue
         op = (w >> 21) & 0xF

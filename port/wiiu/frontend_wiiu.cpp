@@ -1618,13 +1618,34 @@ void wiiu::report_guest_vram_writes() {
         guest_vram_write_bytes.exchange(0, std::memory_order_relaxed));
 }
 
+static void probe_converted_dsp_read(u32 address, u32 size) {
+    using namespace audio::hle;
+    if (!wiiu::av_timing_enabled() || !size) return;
+    const auto overlaps = [address, size](u32 start, size_t bytes) {
+        return address < start + bytes && (u64)address + size > start;
+    };
+    static std::atomic<unsigned> final_reports{0}, aux_reports{0};
+    const auto report = [&](std::atomic<unsigned> &reports, const char *field) {
+        if (reports.load(std::memory_order_relaxed) < 16 &&
+            reports.fetch_add(1, std::memory_order_relaxed) < 16)
+            LOG("[dsp] guest read %s at %08x (%u bytes)\n", field, address, size);
+    };
+    for (const u32 region : {kRegion0, kRegion1}) {
+        const u32 base = mem::DSP_BASE + region;
+        if (overlaps(base + offsetof(SharedMemory, final_samples), sizeof(SharedMemory::final_samples)))
+            report(final_reports, "final PCM");
+        if (overlaps(base + offsetof(SharedMemory, intermediate), sizeof(SharedMemory::intermediate)))
+            report(aux_reports, "aux PCM");
+    }
+}
+
 static void bind_converted_game() {
     // Single-game startup probe. The handle lives for the process lifetime because
     // the runtime holds pointers into the module until all guest threads exit.
     static const ConverterHost services = {
         sizeof(services), CONVERTER_MODULE_ABI, &g_mem, &rt_preempt_flag,
         &rt_checkpoint_requested, &rt_bulk_copy_enabled, rt_dispatch, rt_svc,
-        rt_preempt, rt_undefined, memcpy, sqrtf, sqrt, probe_converted_vram_write, track_converted_vram_write,
+        rt_preempt, rt_undefined, memcpy, sqrtf, sqrt, probe_converted_vram_write, track_converted_vram_write, probe_converted_dsp_read,
     };
     const auto try_bind = [&](const std::string &source, const char *suffix,
                               bool installed_code = false) -> const ConverterModule * {
@@ -1666,7 +1687,13 @@ static void bind_converted_game() {
         return nullptr;
     };
     const ConverterModule *module = nullptr;
+#ifdef RECOMP_DSP_READ_DIAGNOSTIC
     if (converter_content == CONTENT_DIR) {
+        module = try_bind(converter_content + "/dsp-read-diagnostic.rpl", "-dsp-read");
+        LOG("[converter] DSP read diagnostic module %s\n", module ? "active" : "unavailable");
+    }
+#endif
+    if (!module && converter_content == CONTENT_DIR) {
         const auto paths = wiiu::launcher_modules(OSGetTitleID(), g_game.program_id, converter_content);
         if (!paths[0].empty()) {
             module = try_bind(paths[0], "-candidate");

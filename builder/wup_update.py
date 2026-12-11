@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import hashlib
 import os
+import re
 import shutil
 import xml.etree.ElementTree as ET
 
@@ -16,7 +17,7 @@ MK7_US_BASE = 0x000500001D030800
 BASE_VERSION = 0
 UPDATE_VERSION = 1
 MAX_UPDATE_VERSION = 65535
-PARTS = ('binary', 'both')
+PARTS = ('binary', 'binary-sd', 'both')
 APP_TYPE = '0800001B'
 
 
@@ -97,6 +98,8 @@ def shader_contract(root=None):
 
 def _identity(record):
     fields = {key:record[key] for key in ('format','base_title_id','content','shader_contract','inputs')}
+    if 'execution_mode' in record:
+        fields['execution_mode'] = record['execution_mode']
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',',':')).encode()).hexdigest()
 
 
@@ -124,7 +127,7 @@ def set_base_version(title, version):
         document.write(path, encoding='utf-8', xml_declaration=True)
 
 
-def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None, now=None):
+def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None, now=None, execution_mode=None):
     """Register the actual assets and base shaders; call before packing the base."""
     from dumps import HOME_MENU_ID, HOME_MENU_WIIU_ID
     if base_id != HOME_MENU_WIIU_ID or (inputs or {}).get('program_id') != f'{HOME_MENU_ID:016X}':
@@ -138,6 +141,10 @@ def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None
     record = dict(format=MANIFEST_VERSION, base_title_id=f'{base_id:016X}', content=content,
                   inputs=inputs or {}, shader_contract=contract or shader_contract(root))
     record['base_version'] = int(ET.parse(Path(title)/'code/app.xml').findtext('title_version'), 16)
+    if execution_mode is not None:
+        if execution_mode not in ('classic', 'resumable'):
+            raise ValueError('Invalid base execution mode')
+        record['execution_mode'] = execution_mode
     record['identity'] = _identity(record)
     record['built_at'] = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec='microseconds')
     (Path(title)/'content'/BASE_MARKER).write_bytes((record['identity']+'\n').encode('ascii'))
@@ -145,6 +152,14 @@ def remember_base(path, title, base_id, *, inputs=None, contract=None, root=None
     write_manifest(Path(title) / "content" / EMBEDDED_BASE_MANIFEST, record)
     write_manifest(path, record)
     return record
+
+
+def sd_manifest_name(record):
+    stamp = record.get('built_at')
+    if stamp:
+        digits = ''.join(c for c in stamp if c.isascii() and c.isdigit())
+        return f"{record['base_title_id']}-{digits}.base.json"
+    return f"{record['base_title_id']}-{record['identity']}.base.json"
 
 
 def read_manifest(path, base_id):
@@ -158,6 +173,8 @@ def read_manifest(path, base_id):
             parsed = datetime.fromisoformat(built_at)
             if parsed.utcoffset() != timezone.utc.utcoffset(None) or parsed.isoformat(timespec='microseconds') != built_at:
                 raise ValueError('Invalid base build timestamp')
+        if 'execution_mode' in record and record['execution_mode'] not in ('classic', 'resumable'):
+            raise ValueError('Invalid base execution mode')
         content = record['content']
         if not isinstance(content,dict) or not content: raise ValueError()
         for name, info in content.items():
@@ -197,6 +214,19 @@ def verify_base(title, record, parts, *, inputs=None, contract=None):
     generated = HINT_FILES if int(record['base_title_id'], 16) == MK7_US_BASE else ()
     assets = lambda files: {n:v for n,v in files.items() if n not in generated and n not in SHADER_FILES and n not in SHARED_SAVE_METADATA and n not in OLD_CONFIG_METADATA and not n.startswith('save_import/')}
     expected, actual = assets(record['content']), assets(current)
+    if parts == 'binary-sd':
+        # Runtime updates link the installed firmware archives, optional
+        # manual and existing HOME art. Differences in the local copies do not replace those files.
+        for name in expected.keys() | actual.keys():
+            if name in ('manual.romfs', 'dlp_child.romfs', 'exefs_icon.bin', 'cpu-timing-enable', 'shader-warmup.bin', *HOME_PREVIEW_FILES) or re.fullmatch(r'000400(?:9b|db)[0-9a-f]{8}\.romfs', name):
+                expected.pop(name, None)
+                actual.pop(name, None)
+    if parts == 'binary-sd' and 'converter-factory.rpl' in expected:
+        # A runtime update links the base's game module and original inputs.
+        for name in tuple(expected):
+            if name == 'converter-factory.rpl' or name.startswith('conversion-inputs/'):
+                if name not in actual:
+                    del expected[name]
     # A complete extraction can supply original HOME art omitted by an older
     # base. Any artwork that was already installed remains manifest-checked.
     for name in HOME_PREVIEW_FILES:
@@ -219,7 +249,7 @@ def verify_base(title, record, parts, *, inputs=None, contract=None):
             raise ValueError(f'Invalid managed-save metadata: {name}') from error
         if managed_id != int('00050000' + path.parent.name, 16):
             raise ValueError(f'Managed-save title ID does not match its directory: {name}')
-    if parts == 'both' and 'fallback-shaders.bin' in record['content'] and 'fallback-shaders.bin' not in current:
+    if parts in ('both', 'binary-sd') and 'fallback-shaders.bin' in record['content'] and 'fallback-shaders.bin' not in current:
         raise ValueError('The updated shader pack is missing its fallback shaders; regenerate the complete shader pack.')
     if parts == 'binary' and (contract or shader_contract()) != record['shader_contract']:
         raise ValueError('Shader code changed since the base build. Choose Binary + shaders instead of reusing incompatible base shaders.')
@@ -258,7 +288,7 @@ def title_output(destination, update_id):
 
 
 def make_update(source, destination, parts='both', version=None, now=None, *, base_manifest, inputs=None, contract=None):
-    if parts not in PARTS: raise ValueError('Choose binary or binary + shaders')
+    if parts not in PARTS: raise ValueError('Choose a WUP update format')
     now = now or datetime.now(timezone.utc)
     if version is None: version=UPDATE_VERSION
     if not 0 <= version <= MAX_UPDATE_VERSION: raise ValueError('Wii U versions range from 0 to 65535')
@@ -274,7 +304,7 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
     meta = ET.parse(source/'meta/meta.xml')
     if int(meta.findtext('title_id'),16)!=base: raise ValueError('Base metadata title ID mismatch')
     if not list((source/'code').glob('*.rpx')): raise ValueError('The updated executable is missing')
-    if parts=='both' and not all((source/'content'/n).is_file() for n in ('shaders.gsh','shaders.idx')):
+    if parts in ('both', 'binary-sd') and not all((source/'content'/n).is_file() for n in ('shaders.gsh','shaders.idx')):
         raise ValueError('A shader update requires both shaders.gsh and shaders.idx')
     record = read_manifest(base_manifest, base)
     if version < record.get('base_version', BASE_VERSION):
@@ -305,13 +335,13 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
         if base == MK7_US_BASE:
             from mk7_romfs_hints import HINT_FILES, write_hints
             try:
-                count = write_hints(out/'content', read_ahead=True, romfs=source/'content/romfs.bin')
+                write_hints(out/'content', read_ahead=True)
             except (OSError, ValueError) as error:
                 for name in HINT_FILES:
                     (out/'content'/name).unlink(missing_ok=True)
                 print(f'Mario Kart 7 update streaming hints skipped: {error}', flush=True)
             else:
-                print(f'Indexed {count} Mario Kart 7 courses for background music reads', flush=True)
+                print('Mario Kart 7: file read-ahead enabled, course-music precache disabled', flush=True)
         for name in HOME_PREVIEW_FILES:
             file = source/'content'/name
             if name not in record['content'] and file.is_file():
@@ -333,6 +363,8 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
             raise ValueError('Invalid menu enabled setting')
         (out/'content/menu_enabled.txt').write_bytes(enabled_value+b'\n')
         (out/'content'/UPDATE_MARKER).write_bytes((record['identity']+'\n').encode('ascii'))
+        if 'built_at' in record:
+            write_manifest(out / 'content' / EMBEDDED_BASE_MANIFEST, record)
         details=dict(base_title_id=f'{base:016X}',update_title_id=f'{update:016X}',version=version,
                      built_at=now.isoformat(),parts=parts,version_policy='explicit',base_identity=record['identity'])
         (out/'content/3dii-update.json').write_text(json.dumps(details,indent=2)+'\n')

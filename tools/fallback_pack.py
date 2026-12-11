@@ -86,7 +86,7 @@ def replace_generics(original,packet,output):
         raise ValueError('Final shader pack fails GPU rules')
     output.mkdir(parents=True,exist_ok=True)
     (output/'shaders.gsh').write_bytes(payload);(output/'shaders.idx').write_bytes(index)
-    return dict(replaced_families=16,other_programs_unchanged=True,index_unchanged=True,bytes=len(payload))
+    return dict(replaced_families=16,replaced_programs=sorted(mapping),other_programs_unchanged=True,index_unchanged=True,bytes=len(payload))
 
 
 def main():

@@ -316,7 +316,7 @@ DECODER_MARGIN = 64 << 10
 class Game:
     """How a game builds. Every game follows the same recipe: what differs comes from the game itself (its code, its program id) or from what
     earlier runs of it learned (functions.txt, shader logs)."""
-    def __init__(self, name, game_dir=None):
+    def __init__(self, name, game_dir=None, *, allow_session_states=True, save_states=False):
         self.name = name
         self.dir = (game_dir or f'{ROOT}/games/{name}').replace('\\', '/')
         # where the build goes: the folders the first ports were built in, which tools/check_ports.py and tools/ship_card.py look in
@@ -349,7 +349,7 @@ class Game:
         self.gen, self.mode, self.opt = ('gen_safe', 'safe', ['-O1']) if safe else ('gen_abi', 'abi', [])
         # Session checkpoints require an explicit experimental build.
         # Keep a conventional-compiler escape hatch for compatibility testing.
-        if os.environ.get('THREEDII_SESSION_STATES', '0') != '0':
+        if save_states or (allow_session_states and os.environ.get('THREEDII_SESSION_STATES', '0') != '0'):
             self.gen, self.mode, self.opt = 'gen_resumable', 'resumable', ['-O1']
         self.gen_dir = f'{self.dir}/{self.gen}'
         self.safe_ranges = []  # with mode 'abi': address ranges generated the safe way (mixed)
@@ -660,6 +660,8 @@ def build_game_module(g, args):
              f'-DCONVERTER_PROGRAM_ID=0x{program:016x}ull']
     if os.environ.get('THREEDII_VRAM_WRITE_PROBE') == '1':
         flags.append('-DRECOMP_VRAM_PROBE')
+    if os.environ.get('THREEDII_DSP_READ_PROBE') == '1':
+        flags.append('-DRECOMP_DSP_READ_PROBE')
     sources = sorted(glob.glob(g.gen_dir + '/*.c')) + [
         PORT + '/wiiu/converted_module_entry.c', PORT + '/wiiu/converted_module_exports.S']
     items = [(os.path.basename(source), source, work + '/' + os.path.basename(source) + '.o', flags)
@@ -895,6 +897,84 @@ def cached_shader_valid(path, kinds):
         return False
 
 
+def shader_cache_inventory(glsl):
+    """Key compiled programs by compiler, stage, and exact generated GLSL."""
+    compiler_digest = hashlib.sha256()
+    dependencies = sorted(glob.glob(os.path.join(os.path.dirname(GLSLC), '*.dll')))
+    for filename in [GLSLC, *dependencies]:
+        with open(filename, 'rb') as tool:
+            compiler_digest.update(hashlib.file_digest(tool, 'sha256').digest())
+    tool_id = compiler_digest.digest()
+    with open(glsl + '/list.txt', encoding='utf-8') as listing:
+        names = listing.read().split()
+    inventory = {'format': 1, 'compiler': tool_id.hex(), 'vertex': [], 'pixel': []}
+    for extension, flag, stage in (('.vert', b'-vs', 'vertex'), ('.frag', b'-ps', 'pixel')):
+        for name in names:
+            if name.endswith(extension):
+                with open(os.path.join(glsl, name), 'rb') as source:
+                    inventory[stage].append(hashlib.sha256(tool_id + flag + source.read()).hexdigest())
+    return inventory
+
+
+def write_shader_inventory(out, inventory=None):
+    inventory = inventory or shader_cache_inventory(out + '/glsl')
+    with open(out + '/shaders.gsh', 'rb') as pack:
+        inventory['pack_sha256'] = hashlib.file_digest(pack, 'sha256').hexdigest()
+    with open(out + '/shader-inventory.json', 'w', encoding='utf-8') as stream:
+        json.dump(inventory, stream, separators=(',', ':'))
+        stream.write('\n')
+
+
+shader_inventory_sources = None
+
+
+def inventory_matches(record, compiler, wanted):
+    if not isinstance(record, dict) or record.get('format') != 1 or record.get('compiler') != compiler:
+        return False
+    if not re.fullmatch(r'[0-9a-f]{64}', str(record.get('pack_sha256', ''))):
+        return False
+    keys = []
+    for stage in ('vertex', 'pixel'):
+        entries = record.get(stage)
+        if not isinstance(entries, list) or not all(key is None or (isinstance(key, str) and re.fullmatch(r'[0-9a-f]{64}', key)) for key in entries):
+            return False
+        keys.extend(entries)
+    return not wanted.isdisjoint(keys)
+
+
+def reuse_shader_programs(pack, record, missing):
+    data = open(pack, 'rb').read()
+    if hashlib.sha256(data).hexdigest() != record['pack_sha256']:
+        raise ValueError('shader inventory does not match its pack')
+    blocks = list(gfd_blocks(data))
+    if not blocks or blocks[-1][0] != GFD_END:
+        raise ValueError('shader pack is incomplete')
+    end = b''.join(blocks[-1][1:])
+    reused = 0
+    pending = []
+    for stage, kinds in (('vertex', (VS_HEAD, VS_PROG)), ('pixel', (PS_HEAD, PS_PROG))):
+        section = [[head + body for kind, head, body in blocks if kind == target] for target in kinds]
+        keys = record[stage]
+        if any(len(parts) != len(keys) for parts in section):
+            raise ValueError('shader inventory has the wrong program count')
+        pending.extend((key, kinds, head, program) for key, head, program in zip(keys, *section))
+    for key, kinds, head, program in pending:
+        if key not in missing or missing[key][3] != kinds:
+            continue
+        path = missing[key][0]
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as stream:
+            staging = stream.name
+            stream.write(data[:GFD_HEADER] + head + program + end)
+        try:
+            os.replace(staging, path)
+        finally:
+            if os.path.exists(staging):
+                os.remove(staging)
+        del missing[key]
+        reused += 1
+    return reused
+
+
 def compile_shaders(out, jobs):
     """out/glsl/list.txt, from shadergen, names every shader in order. All GLSL here declares its uniforms in blocks, and the renderer keeps the GPU in block mode."""
     glsl = out + '/glsl'
@@ -906,26 +986,32 @@ def compile_shaders(out, jobs):
     os.makedirs(tmp)
     cache = os.path.join(obj_cache(), 'shader-gfd-v1')
     os.makedirs(cache, exist_ok=True)
-    compiler_digest = hashlib.sha256()
-    dependencies = sorted(glob.glob(os.path.join(os.path.dirname(GLSLC), '*.dll')))
-    for filename in [GLSLC, *dependencies]:
-        with open(filename, 'rb') as tool:
-            compiler_digest.update(hashlib.file_digest(tool, 'sha256').digest())
-    tool_id = compiler_digest.digest()
     lookups = {}
     order, batches, outputs = [], [], []
     missing = {}
-    for flag, files in (('-vs', vs), ('-ps', ps)):
+    inventory = shader_cache_inventory(glsl)
+    for (flag, files), keys in zip((('-vs', vs), ('-ps', ps)), (inventory['vertex'], inventory['pixel'])):
         kinds = (VS_HEAD, VS_PROG) if flag == '-vs' else (PS_HEAD, PS_PROG)
-        for name in files:
-            with open(os.path.join(glsl, name), 'rb') as source:
-                key = hashlib.sha256(tool_id + flag.encode() + source.read()).hexdigest()
+        for name, key in zip(files, keys):
             path = os.path.join(cache, key + '.gsh')
             order.append(path)
             if path not in lookups:
                 lookups[path] = cached_shader_valid(path, kinds)
                 if not lookups[path]:
                     missing[path] = (flag, name, kinds)
+    if missing and shader_inventory_sources:
+        remaining = {os.path.basename(path)[:-4]: (path, flag, name, kinds)
+                     for path, (flag, name, kinds) in missing.items()}
+        for pack, record in shader_inventory_sources(inventory['compiler'], remaining.keys()):
+            try:
+                count = reuse_shader_programs(pack, record, remaining)
+                if count:
+                    print(f'Reused {count} compiled shaders from the Wii U SD inventory', flush=True)
+            except (OSError, ValueError, struct.error) as error:
+                print(f'Skipping unreadable shader inventory pack: {error}', flush=True)
+            if not remaining:
+                break
+        missing = {path: (flag, name, kinds) for path, flag, name, kinds in remaining.values()}
     for flag in ('-vs', '-ps'):
         pending = [(path, name, kinds) for path, (stage, name, kinds) in missing.items() if stage == flag]
         for i in range(0, len(pending), 100):
@@ -963,6 +1049,7 @@ def compile_shaders(out, jobs):
     shutil.rmtree(tmp)
     gsx = glsl + '/gsx.txt'  # shadergen: which vertex shaders draw a geometry shader's output
     check_registers(out + '/shaders.gsh', {int(x) for x in open(gsx).read().split()} if os.path.exists(gsx) else frozenset())
+    write_shader_inventory(out, inventory)
     print(f'shaders.gsh: {os.path.getsize(out + "/shaders.gsh") >> 10} KB, {len(vs)} vertex and {len(ps)} pixel shaders')
 
 

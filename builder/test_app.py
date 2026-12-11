@@ -2,6 +2,8 @@
 has its confirmed shader list: python builder/test_app.py"""
 import importlib.util
 import hashlib
+import io
+import sys
 from pathlib import Path
 import os
 import shutil
@@ -12,6 +14,26 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('app', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.py'))
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
+
+def fail_with_closed_log():
+    sys.stderr.close()
+    raise TypeError("'str' object is not callable")
+
+
+failure_output = io.StringIO()
+failure_output.reconfigure = lambda **kwargs: None
+failure_error = io.StringIO()
+failure_error.reconfigure = lambda **kwargs: None
+with mock.patch.object(sys, 'stderr', failure_error), mock.patch.object(sys, 'stdout', failure_output):
+    with mock.patch.object(app, 'quiet_children'):
+        try:
+            app.headless(fail_with_closed_log)
+        except SystemExit as error:
+            assert error.code == 1
+        else:
+            raise AssertionError('an uncaught build error did not fail the process')
+assert 'in fail_with_closed_log' in failure_output.getvalue()
+assert "@error TypeError: 'str' object is not callable" in failure_output.getvalue()
 
 base = tempfile.mkdtemp(prefix='app-cache-safety-')
 engine, work = os.path.join(base, 'engine'), os.path.join(base, 'work')
@@ -55,6 +77,23 @@ try:
         assert f.read() == '2', 'a failed cache cleanup advanced the engine stamp'
     app.fresh_cache(engine, work)
     assert not os.path.exists(cache), 'cleanup was not retried after the lock was released'
+
+    # The window now stores settings under 3DS2U; the old path remains a
+    # compatibility fallback, and the current setting takes precedence.
+    appdata = os.path.join(base, 'appdata')
+    current_build, legacy_build = os.path.join(base, 'current-build'), os.path.join(base, 'legacy-build')
+    os.makedirs(current_build)
+    os.makedirs(legacy_build)
+    for folder, selected in (('3Dii U Builder', legacy_build), ('3DS2U', current_build)):
+        os.makedirs(os.path.join(appdata, folder))
+        with open(os.path.join(appdata, folder, 'settings.json'), 'w', encoding='utf-8') as f:
+            import json
+            json.dump({'build_folder': selected}, f)
+    with mock.patch.dict(os.environ, {'APPDATA': appdata}):
+        assert app.chosen_build() == current_build
+        os.unlink(os.path.join(appdata, '3DS2U', 'settings.json'))
+        assert app.chosen_build() == legacy_build
+
     other = os.path.join(base, 'other-build-folder')
     other_cache = os.path.join(other, 'build_win_builder')
     os.makedirs(other_cache)

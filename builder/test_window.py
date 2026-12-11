@@ -18,9 +18,10 @@ if sys.platform == 'win32':
     os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')  # Qt ships no fonts for the offscreen platform
 sys.path.insert(0, HERE)
 
-from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QUrl, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QUrl, Qt, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QColor, QImage  # noqa: E402
 from PySide6.QtQuick import QQuickWindow  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 import shiboken6  # noqa: E402
 
 warnings = []
@@ -182,7 +183,7 @@ try:
     state.setTarget('card')
     state.st['card'] = ''
     settle('no card chosen')
-    real_otp_ok, gui.otp_ok, state.game = gui.otp_ok, lambda path: True, object()
+    real_otp_ok, gui.otp_ok, state.game = gui.otp_ok, lambda path: True, SimpleNamespace(title_id=0x0004000000033500)
     try:
         state.build()
         settle('Build with nowhere to put the game')
@@ -301,6 +302,34 @@ try:
     for t in [t for t in threading.enumerate() if t is not threading.main_thread()]:
         t.join(10)
     assert calls['started'] == 1, calls['started']
+
+    state.setLibraryList(True)
+    state.st['library'] = [dict(path=f'C:/game-{n}.3ds', name=f'Game {n}', id=f'{n:016x}', product='', icon='') for n in range(24)]
+    state.refresh_library()
+    win.setProperty('page', 'games')
+    win.setWidth(960)
+    win.setHeight(440)
+    win.setVisible(True)
+    win.requestActivate()
+    QTest.qWait(60)
+    settle('long game list')
+    games_flickable = win.findChild(QObject, 'gamesPage')
+    assert games_flickable and games_flickable.property('contentHeight') > games_flickable.property('height'), 'the long game list should scroll'
+    games_scrollbar = win.findChild(QObject, 'gamesScrollBar')
+    assert games_scrollbar and games_scrollbar.isVisible(), 'a long game list should show its scrollbar'
+    games_flickable.forceActiveFocus()
+    QTest.keyClick(win, Qt.Key_End)
+    settle('End scroll')
+    assert games_flickable.property('contentY') > 0, ('End did not move the game list', games_flickable.property('activeFocus'), win.isActive())
+    QTest.keyClick(win, Qt.Key_Home)
+    settle('Home scroll')
+    assert games_flickable.property('contentY') == 0, 'Home did not return to the top'
+    QTest.keyClick(win, Qt.Key_PageDown)
+    settle('Page Down scroll')
+    assert games_flickable.property('contentY') > 0, 'Page Down did not move the game list'
+    QTest.keyClick(win, Qt.Key_PageUp)
+    settle('Page Up scroll')
+    assert games_flickable.property('contentY') == 0, 'Page Up did not return to the top'
     assert not state.auto_check.isActive() and not calls['check'], 'a development build checked for updates by itself'
 
     fake['release'] = None
@@ -609,7 +638,7 @@ try:
         captured.append(argv)
         raise BuildCaptured  # stop before a process/thread/timer can be started
     try:
-        state.game = SimpleNamespace(path=os.path.join(base, 'test.3ds'), encrypted=lambda: False)
+        state.game = SimpleNamespace(path=os.path.join(base, 'test.3ds'), title_id=0x0004000000033500, encrypted=lambda: False)
         state.st.update(system=source, folder=dest, otp='unused test otp')
         with mock.patch.object(gui.pipeline, 'ARCHIVES', cached), mock.patch.object(gui, 'otp_ok', return_value=True), \
              mock.patch.object(gui.subprocess, 'Popen', side_effect=capture):
@@ -771,6 +800,12 @@ try:
                 assert state.stages == [name for name, _ in gui.pipeline.stages_for('homebrew', 'both') if name != 'Copying']
                 complete('@done homebrew update')
             state.clearQueue()
+            state.setOutputFormat('homebrew')
+            state.setHomebrewParts('full')
+            state.setSaveStates(True)
+            enqueue('Full game with checkpoints')
+            assert '--save-states' in state.jobs[0].argv
+            state.clearQueue()
             # Update choices and CLI flags belong to the queued job, not the form.
             state.setOutputFormat('wup-update')
             state.st.pop('wup_base_manifest', None)
@@ -778,9 +813,24 @@ try:
             assert not state.jobs and state.dialog['title'] == 'The installed base manifest is required'
             state.answer(True)
             manifest = os.path.join(base, 'matching.base.json')
-            with open(manifest, 'w', encoding='utf-8') as file:
-                file.write('{}')
-            for parts in ('binary', 'both'):
+            manifest_title = os.path.join(base, 'manifest-base')
+            os.makedirs(os.path.join(manifest_title, 'code'))
+            os.makedirs(os.path.join(manifest_title, 'content'))
+            with open(os.path.join(manifest_title, 'code', 'app.xml'), 'w', encoding='ascii') as file:
+                file.write('<app><title_version>0000</title_version></app>')
+            for name in ('code.bin', 'exheader.bin', 'romfs.bin', *gui.pipeline.wup_update.SHADER_FILES[:2]):
+                with open(os.path.join(manifest_title, 'content', name), 'wb') as file:
+                    file.write(name.encode('ascii'))
+            gui.pipeline.wup_update.remember_base(manifest, manifest_title, 0x000500001D054500)
+            state.setWupUpdateParts('binary')
+            state.setLibraryOutputFormat('wup-update-sd')
+            state.st['wup_base_manifest'] = manifest
+            enqueue('WUP update with separate shaders from Your games')
+            argv = state.jobs[0].argv
+            assert argv[argv.index('--wup-update-parts') + 1] == 'binary-sd'
+            assert state.st['wup_update_parts'] == 'binary'
+            state.clearQueue()
+            for parts in ('binary', 'binary-sd', 'both'):
                 state.setOutputFormat('wup-update')
                 state.setWupUpdateParts(parts)
                 state.st['wup_base_manifest'] = manifest
@@ -790,7 +840,7 @@ try:
                 assert job.argv[job.argv.index('--output-format') + 1] == 'wup-update'
                 assert job.argv[job.argv.index('--wup-update-parts') + 1] == parts
                 assert job.argv[job.argv.index('--wup-base-manifest') + 1] == manifest
-                assert '--otp' in job.argv and '--homebrew-parts' not in job.argv
+                assert '--otp' in job.argv and '--homebrew-parts' not in job.argv and '--save-states' not in job.argv
                 state.setOutputFormat('wup')
                 with mock.patch.object(gui.subprocess, 'Popen', return_value=worker):
                     state.startQueue()
@@ -904,6 +954,29 @@ try:
     state.setLayout('bogus')
     state.setLayout('modern')
     assert asked == ['simple', 'modern'] and json.load(open(settings))['layout'] == 'modern', asked
+    # If an upload ends before the other build, the free slot should start the next game.
+    queue_app = gui.App()
+    queue_app.set(parallelBuilds=True)
+    queue_app.jobs = [gui.BuildJob(name, ('builder',), base, False, {}, '', ftp='test')
+                      for name in ('Uploading', 'Background build', 'Next game')]
+    queue_app.refresh_queue()
+    with mock.patch.object(queue_app, 'spawn_build', return_value=mock.Mock()) as spawn, \
+         mock.patch.object(gui.threading, 'Thread'), mock.patch.object(queue_app, 'record'), \
+         mock.patch.object(queue_app, 'notify_done'):
+        queue_app.startQueue()
+        assert spawn.call_count == 2
+        queue_app.lines.put('@done local build')
+        queue_app.lines.put(None)
+        queue_app.poll()
+        assert queue_app.active_build.sent
+        queue_app.lines.put('@done remote build')
+        queue_app.lines.put(None)
+        queue_app.poll()
+        assert spawn.call_count == 3
+        assert queue_app.active_build.name == 'Next game'
+        assert queue_app.parallel_job.name == 'Background build'
+    queue_app.timer.stop()
+    queue_app.parallel_timer.stop()
     del engine  # before the App it shows, or its bindings read a gone app on the way out
     print('window ok')
 finally:

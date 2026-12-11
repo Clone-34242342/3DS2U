@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import shiboken6
@@ -46,8 +46,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, 'frozen', False)
 WIN = sys.platform == 'win32'
 NO_WINDOW = 0x08000000 if WIN else 0  # the build's compilers would each open a console window otherwise
-DUMPS = '3DS games (*.3ds *.cci *.cia *.cxi *.app);;All files (*.*)'
-DUMP_EXTS = ('.3ds', '.cci', '.cia', '.cxi', '.app')
+DUMPS = '3DS games (*.3ds *.cci *.cia *.cxi *.app *.3dsx);;All files (*.*)'
+DUMP_EXTS = ('.3ds', '.cci', '.cia', '.cxi', '.app', '.3dsx')
 STAGE_OF = {n: i for i, (n, _) in enumerate(pipeline.STAGES)}
 # What the art lines show of each choice: a word or two, so the Art menu's right column fits them whole
 NO_ART = "Game's icon"
@@ -132,8 +132,21 @@ def load_settings():
 
 
 def save_settings(s):
-    os.makedirs(os.path.dirname(settings_file()), exist_ok=True)
-    json.dump(s, open(settings_file(), 'w', encoding='utf-8'), indent=1)
+    path = Path(settings_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     prefix='.settings-', suffix='.tmp', delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(s, stream, indent=1)
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 # ---- the window's languages: lang/<code>.json maps each English text of the window to its translation. A text missing there stays English,
@@ -197,6 +210,7 @@ def playtest_body(h, result, notes, on):
     return (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)}\n'
             f'**Built:** {h.get("when", "")}\n**How it played:** {PLAY_RESULTS[result]}\n**On:** {PLAY_ON[on]}\n\n'
             f'**Notes:**\n{private(notes.strip()) or "(none)"}\n')
+PROJECT_URL = 'https://github.com/Clone-34242342/3DS-to-Wii-U-Converter'
 COMPAT_URL = 'https://raw.githubusercontent.com/J-Glitch2502/3dii-u/main/builder/compat.json'
 HISTORY_MAX = 40  # builds the Builds page remembers
 
@@ -240,6 +254,37 @@ def private(text):
     return text.replace(home, '%USERPROFILE%') if home and home != '~' else text
 
 
+def emulator_host_path(value):
+    """Map absolute Linux paths through Wine's Unix filesystem drive."""
+    if WIN and value.startswith('/') and not value.startswith('//') and under_wine():
+        return Path('Z:' + value)
+    return Path(value)
+
+
+def emulator_xdg_paths():
+    if WIN:
+        if not under_wine():
+            return None
+        host_home = (os.environ.get('THREEDII_HOST_HOME') or os.environ.get('HOME')
+                     or os.environ.get('WINEHOMEDIR', ''))
+        host_home = host_home.removeprefix('\\??\\')
+        if host_home[:3].lower() in ('z:\\', 'z:/'):
+            host_home = host_home[2:].replace('\\', '/')
+        if not host_home.startswith('/'):
+            return None
+    else:
+        host_home = str(Path.home())
+
+    def xdg(name, default):
+        override = os.environ.get('THREEDII_HOST_' + name) if WIN else None
+        value = override or os.environ.get('XDG_' + name) or host_home + default
+        return emulator_host_path(value)
+
+    return (emulator_host_path(host_home),
+            xdg('DATA_HOME', '/.local/share'),
+            xdg('CONFIG_HOME', '/.config'))
+
+
 def cemu_otp():
     """Find a usable OTP dump at Cemu's per-user, sandbox, or portable path."""
     home = Path.home()
@@ -252,10 +297,23 @@ def cemu_otp():
             roots.insert(0, home / 'Library' / 'Application Support' / 'Cemu')
         else:
             roots.append(home / '.var' / 'app' / 'info.cemu.Cemu' / 'data' / 'Cemu')
+    if host := emulator_xdg_paths():
+        host_home, data, config = host
+        roots.extend((data / 'Cemu', config / 'Cemu',
+                      host_home / '.var/app/info.cemu.Cemu/data/Cemu'))
     for name in ('Cemu.exe', 'Cemu', 'cemu'):
         if executable := shutil.which(name):
             directory = Path(executable).resolve().parent
             roots.extend((directory / 'portable', directory))
+    from xml.etree import ElementTree
+    for root in tuple(dict.fromkeys(roots)):
+        try:
+            mlc = ElementTree.parse(root / 'settings.xml').findtext('mlc_path', '').strip()
+        except (OSError, ElementTree.ParseError):
+            continue
+        if mlc:
+            directory = root / emulator_host_path(mlc)
+            roots.extend((directory, directory.parent))
     return next((str(root / 'otp.bin') for root in roots if otp_ok(root / 'otp.bin')), '')
 
 
@@ -267,10 +325,11 @@ def emulator_profiles():
         names = ('Azahar', 'Citra', 'Lime3DS', 'AzaharPlus')
         candidates = [(base / name, base / name / 'config') for name in names]
     else:
-        data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local' / 'share')
-        config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+        candidates = []
+    if host := emulator_xdg_paths():
+        home, data, config = host
         names = ('azahar-emu', 'citra-emu', 'lime3ds-emu', 'azaharplus-emu')
-        candidates = [(data / name, config / name) for name in names]
+        candidates.extend((data / name, config / name) for name in names)
         if sys.platform == 'darwin':
             support = home / 'Library' / 'Application Support'
             candidates += [(support / name, support / name / 'config')
@@ -290,7 +349,7 @@ def emulator_storage(data, ini, name):
     if ini:
         options = QSettings(str(ini), QSettings.Format.IniFormat)
         if options.value('Data Storage/use_custom_storage', False, type=bool):
-            override = Path(options.value(f'Data Storage/{name}_directory', '', type=str))
+            override = emulator_host_path(options.value(f'Data Storage/{name}_directory', '', type=str))
             if override.is_absolute():
                 return override
     return data / name
@@ -309,15 +368,46 @@ def emulator_paths():
         nand = emulator_storage(data, ini, 'nand')
         if ini:
             options = QSettings(str(ini), QSettings.Format.IniFormat)
-            roms.extend(options.value(key, '', type=str) for key in options.allKeys()
-                        if re.fullmatch(r'UI/Paths/gamedirs/\d+/path', key))
-            roms.extend(options.value('UI/Paths/' + key, '', type=str)
-                        for key in ('gamedir', 'gameListRootDir', 'romsPath', 'roms_path'))
+            roms.extend(path for path, _ in emulator_game_directories(ini))
+            roms.extend(str(emulator_host_path(value))
+                        for key in ('gamedir', 'gameListRootDir', 'romsPath', 'roms_path')
+                        if (value := options.value('UI/Paths/' + key, '', type=str)))
         system.extend(str(p) for p in (nand, data) if dumps.nand_titles(p))
         keys.extend(str(p) for p in (data / 'sysdata', data, nand, nand.parent)
                     if user_files.check_boot9(p / 'boot9.bin') is None)
     return (list(dict.fromkeys(p for p in roms if p and Path(p).is_absolute() and os.path.isdir(p))),
             list(dict.fromkeys(system)), list(dict.fromkeys(keys)))
+
+
+def emulator_game_directories(ini):
+    """Return Azahar game directories with each directory's deep-scan setting."""
+    options = QSettings(str(ini), QSettings.Format.IniFormat)
+    directories = []
+    for key in options.allKeys():
+        if re.fullmatch(r'UI/Paths/gamedirs/\d+/path', key):
+            path = emulator_host_path(options.value(key, '', type=str))
+            if path.is_absolute() and path.is_dir():
+                directories.append((str(path), options.value(key[:-4] + 'deep_scan', False, type=bool)))
+    return directories
+
+
+def emulator_scan_directories():
+    """Combine emulator profiles; deep scan wins if the same path appears twice."""
+    directories = {}
+    for _, ini in emulator_profiles():
+        if ini:
+            for path, recursive in emulator_game_directories(ini):
+                directories[path] = directories.get(path, False) or recursive
+    for path in emulator_paths()[0]:
+        directories.setdefault(path, True)  # legacy single-directory config has no deep-scan switch
+    return list(directories.items())
+
+
+def game_files_in_directory(folder, recursive=True):
+    for top, dirs, files in os.walk(folder):
+        if not recursive:
+            dirs[:] = []
+        yield from (os.path.join(top, name) for name in sorted(files) if name.lower().endswith(DUMP_EXTS))
 
 
 def emulator_folders(everywhere=True):
@@ -419,6 +509,14 @@ def sd_cards():
         for base in (f'/media/{user}', f'/run/media/{user}'):
             if os.path.isdir(base):
                 found += [(os.path.join(base, d), True) for d in sorted(os.listdir(base))]
+    if WIN and (host := emulator_xdg_paths()):
+        user = host[0].name
+        for mount in (f'/media/{user}', f'/run/media/{user}'):
+            try:
+                volumes = sorted(emulator_host_path(mount).iterdir())
+            except OSError:
+                continue
+            found.extend((str(volume), True) for volume in volumes if wiiu_card(volume))
     return sorted(found, key=lambda card: (not wiiu_card(card[0]), not card[1]))
 
 
@@ -880,6 +978,9 @@ class BuildJob:
     ftp: str = ''  # the Wii U's address, when the game is sent to it over the network once built (wiiu_ftp.py)
     sent: bool = False
     first_launch_shaders: str = ''
+    update_packages: list[str] = field(default_factory=list)
+    staged_folder: str = ''
+    staged_log: list[str] = field(default_factory=list)
     game_path: str = ''  # for the history: which game, to build it again
     title: str = ''  # its title ID, 16 hex digits
     started: float = 0.0
@@ -925,9 +1026,11 @@ class App(QObject):
     library = _p('QVariantList', 'library')
     keysOk, keysNeeded, keysText, otpOk, otpText = _p(bool, 'keysOk'), _p(bool, 'keysNeeded'), _p(str, 'keysText'), _p(bool, 'otpOk'), _p(str, 'otpText')
     sysOk, sysText = _p(bool, 'sysOk'), _p(str, 'sysText')
+    parallelBuilds = _p(bool, 'parallelBuilds')
     buildText, buildCustom = _p(str, 'buildText'), _p(bool, 'buildCustom')
     outputFormat, homebrewParts = _p(str, 'outputFormat'), _p(str, 'homebrewParts')
     launcherShaderStorage = _p(str, 'launcherShaderStorage')
+    saveStates = _p(bool, 'saveStates')
     compileShaderMisses = _p(bool, 'compileShaderMisses')
     shaderReport = _p(str, 'shaderReport')
     wupUpdateParts = _p(str, 'wupUpdateParts')
@@ -939,7 +1042,7 @@ class App(QObject):
     target, destText, cards = _p(str, 'target'), _p(str, 'destText'), _p('QVariantList', 'cards')
     building, view = _p(bool, 'building'), _p(str, 'view')
     buildName = _p(str, 'buildName')
-    queueItems, queuePending, queueRunning = _p('QVariantList', 'queueItems'), _p(int, 'queuePending'), _p(bool, 'queueRunning')
+    queueItems, queuePending, queueRunning, bulkScanning = _p('QVariantList', 'queueItems'), _p(int, 'queuePending'), _p(bool, 'queueRunning'), _p(bool, 'bulkScanning')
     stages, stage, failed, progress, detail = _p('QVariantList', 'stages'), _p(int, 'stage'), _p(bool, 'failed'), _p(float, 'progress'), _p(str, 'detail')
     log = _p(str, 'log', logChanged)
     resultText, where, dialog = _p(str, 'resultText'), _p(str, 'where'), _p('QVariant', 'dialog')
@@ -967,6 +1070,11 @@ class App(QObject):
     def __init__(self):
         super().__init__()
         self.st = load_settings()
+        if self.st.get('output_format') == 'launcher-shaders':
+            self.st['output_format'] = 'launcher-both'
+            self.st['library_formats'] = {path: ('launcher-both' if value == 'launcher-shaders' else value)
+                                          for path, value in self.st.get('library_formats', {}).items()}
+            save_settings(self.st)
         if not self.st.get('keys'):
             self.st['keys'] = decrypt.KEYS_DEFAULT
         decrypt.use_keys(self.st['keys'])
@@ -977,8 +1085,11 @@ class App(QObject):
         self.pad_art = self.game_sound = None  # the GamePad's start-up picture and the game's start-up sound (a .btsnd), paths
         self.save_in = None  # the folder of a 3DS save to pack into the build (saves.py)
         self.refused_key = None  # the SteamGridDB key it turned down, if it did (fetch_cover)
+        self._library_formats = dict(self.st.get('library_formats', {}))
+        self._bulk_discovery_pending = False
         self.proc, self.result, self.cancelled = None, None, False
         self.jobs, self.active_build = [], None
+        self.parallel_job = self.parallel_proc = None
         self.lines, self.log_lines, self.dialogs, self.flow = queue.Queue(), [], [], None
         compat, fetched = cached_compat()
         if compat is None:
@@ -1004,15 +1115,17 @@ class App(QObject):
                        note='Pick one of your 3DS games to start. The builder reads its name and icon, and asks about its update and DLC.',
                        updateText='None', hasUpdate=False, dlcText='None', hasDlc=False, modText='None', hasMod=False, mods=[], artText=NO_ART, hasArt=False, artUrl='', artOwn=False, iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), gameMenu=self.st.get('game_menu', True) is not False, library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        launcherShaderStorage=self.st.get('launcher_shader_storage') if self.st.get('launcher_shader_storage') in pipeline.launcher_shaders.DEVICES else pipeline.launcher_shaders.DEFAULT_DEVICE,
+                       saveStates=self.st.get('save_states', False),
                        compileShaderMisses=self.st.get('compile_shader_misses', True), shaderReport='',
-                       otpText='', sysOk=False, sysText='', outputFormat=self.st.get('output_format', 'wup') if self.st.get('output_format') in ('wup','wup-update','homebrew','launcher-shaders','launcher-module','launcher-both') else 'wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in ('binary','both') else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
+                       otpText='', sysOk=False, sysText='', outputFormat='wup', homebrewParts=self.st.get('homebrew_parts', 'full') if self.st.get('homebrew_parts') in ('full','binary','shaders','both') else 'full', wupBaseText=self.st.get('wup_base_manifest') or 'Choose the .base.json from the installed full WUP', hasWupBase=bool(self.st.get('wup_base_manifest')), wupUpdateParts=self.st.get('wup_update_parts','both') if self.st.get('wup_update_parts') in pipeline.wup_update.PARTS else 'both', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
-                       buildName='', queueItems=[], queuePending=0, queueRunning=False,
+                       buildName='', queueItems=[], queuePending=0, queueRunning=False, bulkScanning=False,
                        rootOk=bool(pipeline.ROOT) and os.path.isfile(os.path.join(pipeline.ROOT, 'tools', 'win', 'build3ds.py')),
                        compatList=compat_list,
                        faq=faq, themeMode=theme_mode if theme_mode in ('system', 'light', 'dark') else 'system', dark=False,
                        updateState='', updateTitle='', updateNotes='', updateProgress=0, updateMessage='', releaseTag=updater.own_tag(),
                        updateSetAside=False, buildText='', buildCustom=False,
+                       parallelBuilds=self.st.get('parallel_builds', True) is not False,
                        uiLanguage=language, systemLanguage=system_language(), strings=ui_strings(shown_language),
                        history=[], notify=self.st.get('notify', True) is not False, compatState='', compatFetched=fetched,
                        saveEditing=False, saveFiles=[], saveFile='', saveHex='', savePage=0, savePages=0, saveBackups=[], saveValue='',
@@ -1040,6 +1153,8 @@ class App(QObject):
         self.refresh_library()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
+        self.parallel_timer = QTimer(self)
+        self.parallel_timer.timeout.connect(self.poll_parallel)
         self.refresh_cards()
         self.refresh_files()
         self.refresh_build()
@@ -1458,8 +1573,9 @@ class App(QObject):
             return
         self.open_game(path, ask=False)
 
-    def open_game(self, path, ask=True):
-        self.st['last_dir'] = os.path.dirname(path)
+    def open_game(self, path, ask=True, remember=True):
+        if remember:
+            self.st['last_dir'] = os.path.dirname(path)
         d = self.open_dump(path)
         if d is None:
             return
@@ -1485,12 +1601,13 @@ class App(QObject):
         info = pipeline.profile_for(d) or pipeline.derived(d)
         known = info['status'] in ('Plays', 'Complete')  # compat.json: tested on a real Wii U, or finished there
         home = d.kind == 'home'
-        output_format = self.outputFormat
+        output_format = self._library_formats.get(d.path, 'wup')
+        update_parts = self.st.get('wup_update_parts', 'both')
+        if output_format == 'wup-update-sd':
+            output_format, update_parts = 'wup-update', 'binary-sd'
         if home:
             output_format = 'wup'
-        elif self.homeMenu:
-            output_format = self.st.get('output_format', 'wup')
-        self.set(hasGame=True, homeMenu=home, shaderReport=self._shader_reports.get(d.title_id, ''), outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
+        self.set(hasGame=True, homeMenu=home, wupUpdateParts=update_parts, shaderReport=self._shader_reports.get(d.title_id, ''), outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form', coverChoices=[], coverState='')
         self.restoring = True  # cleared and filled again from what's remembered, which stays as it is
         try:
@@ -1514,7 +1631,8 @@ class App(QObject):
         if saved is None and not home:  # nothing chosen yet: its cover art, fetched off the window's thread
             threading.Thread(target=self.fetch_cover, args=(d, info['name']), daemon=True).start()
         self.refresh_files()
-        self.remember_game(d, info['name'])
+        if remember:
+            self.remember_game(d, info['name'])
         if ask and not restored and not home:  # a game picked again from the library, or with its extras remembered, keeps quiet
             self.run_flow(self.extras())
 
@@ -1560,11 +1678,18 @@ class App(QObject):
             status = result.get('wiiu_status', 'Untested')
             last = next((h for h in self.st.get('history', []) if h.get('path') == g['path']), None)
             built = next((h for h in self.st.get('history', []) if h.get('path') == g['path'] and h.get('ok')), None)
-            shown.append(dict(path=g['path'], name=g['name'], icon=g['icon'], cover=cover, current=bool(self.game and self.game.path == g['path']),
+            output_formats = ['wup', 'wup-update-sd', 'wup-update', 'homebrew', 'launcher-module', 'launcher-both']
+            selected_format = self._library_formats.get(g['path'], 'wup')
+            if selected_format == 'launcher-shaders':
+                selected_format = 'launcher-both'
+            if selected_format not in output_formats:
+                selected_format = 'wup'
+            shown.append(dict(path=g['path'], name=g['name'], icon=g['icon'], cover=cover, current=bool(self.game and getattr(self.game, 'path', None) == g['path']),
                               status=status, cemu=result.get('cemu_status', 'Untested'), built=built is not None,
                               lastOk=bool(last and last.get('ok')), lastWhen=last.get('when', '') if last else '',
                               lastWhere=last.get('dest', '') if last else '',
-                              stale=bool(built and built.get('version') != VERSION)))  # built by an older Builder: a new build has its fixes
+                              stale=bool(built and built.get('version') != VERSION), outputFormat=selected_format,
+                              outputFormats=output_formats))  # built by an older Builder: a new build has its fixes
         self.set(library=shown)
 
     # ---- the builds that ended: kept in the settings for the Builds page and the library's tiles
@@ -1578,12 +1703,13 @@ class App(QObject):
                              duration=f'{secs // 60} min {secs % 60:02d} s' if secs >= 60 else f'{secs} s' if secs else ''))
         self.set(history=rows)
 
-    def record(self, job, ok, detail):
+    def record(self, job, ok, detail, lines=None):
         if not job.game_path:
             return
         entry = dict(name=job.name, path=job.game_path, title=job.title, ok=ok, when=time.strftime('%Y-%m-%d %H:%M'),
                      where=detail if ok else '', dest=f'Wii U {job.ftp}' if job.ftp else ('SD card ' if job.card else '') + job.destination, detail='' if ok else detail[:400],
-                     version=VERSION, seconds=int(time.time() - job.started) if job.started else 0)
+                     build_log='\n'.join((self.log_lines if lines is None else lines)[-300:])[-24000:], version=VERSION,
+                     seconds=int(time.time() - job.started) if job.started else 0)
         self.st['history'] = ([entry] + self.st.get('history', []))[:HISTORY_MAX]
         save_settings(self.st)
         self.refresh_history()
@@ -1616,7 +1742,7 @@ class App(QObject):
         said = PLAY_RESULTS[result]
         body = playtest_body(h, result, notes, on)
         from PySide6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' +
+        QDesktopServices.openUrl(QUrl(PROJECT_URL + '/issues/new?' +
                                       urlencode(dict(title=f'Playtest: {h.get("name", "")} - {said} on {PLAY_ON[on]}', body=body))))
 
     @Slot(result=int)
@@ -1631,10 +1757,200 @@ class App(QObject):
             self.openRecent(g['path'])
             if self.game and self.game.path == g['path']:
                 self.enqueueBuild()
-            added += len(self.jobs) - before
+            if len(self.jobs) != before:
+                added += 1
+                queued_ids.add(expected_base_id)
         if added:
             self.startQueue()
         return added
+
+    @Slot()
+    def massUpdateGames(self):
+        """Queue games with one unambiguous matching base manifest on the selected SD or Wii U FTP."""
+        if self.busy() or self._s['bulkScanning']:
+            return
+        self.refresh_cards()
+        card, address = self.st.get('card', ''), self.st.get('wiiu_address', '')
+        target = self._s['target']
+        if target == 'card' and not card:
+            self.tell('No SD card found', 'Insert the SD card or select Wii U FTP.', 'warn')
+            return
+        if target == 'wiiu' and not address:
+            self._bulk_discovery_pending = True
+            self.findWiiu()
+            return
+        if target not in ('card', 'wiiu'):
+            self.tell('Choose an update destination', 'Select SD card or Wii U FTP.', 'warn')
+            return
+        self.set(bulkScanning=True)
+
+        def work():
+            try:
+                if target == 'card':
+                    roots = (Path(card) / 'install', Path(card) / '3DS2U' / 'base-manifests')
+                    manifests = [str(path) for root in roots if root.is_dir() for path in root.rglob('*.base.json')]
+                else:
+                    manifests = wiiu_ftp.fetch_base_manifests(address, Path(self.build_folder()) / 'ftp-base-manifests')
+                self.updateEvent.emit('bulk-manifests', (target, address, manifests, ''))
+            except (OSError, wiiu_ftp.SendError) as error:
+                self.updateEvent.emit('bulk-manifests', (target, address, [], str(error)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def queue_manifest_updates(self, target, address, manifests, error):
+        self.set(bulkScanning=False)
+        if error:
+            self.tell('Could not read base manifests', error, 'error')
+            return
+        if self.busy():
+            return
+        if not manifests:
+            self.tell('No base manifests found', 'No matching .base.json files were found in the SD install folder or 3DS2U recovery folder.', 'warn')
+            return
+        by_id = {}
+        seen_bases = set()
+        for path in manifests:
+            try:
+                base_id = int(json.loads(Path(path).read_text(encoding='utf-8'))['base_title_id'], 16)
+                record = pipeline.wup_update.read_manifest(path, base_id)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            generation = (base_id, record['identity'], record.get('built_at'))
+            if generation not in seen_bases:
+                seen_bases.add(generation)
+                by_id.setdefault(base_id, []).append((path, record))
+        self.setTarget(target)
+        if target == 'wiiu':
+            self.setWiiuAddress(address)
+        wanted = {(record['inputs']['program_id'].lower(), record['inputs'].get('game_version', 0))
+                  for matches in by_id.values() for _, record in matches
+                  if isinstance(record['inputs'].get('program_id'), str)}
+        added, ambiguous = 0, 0
+        queued_ids, input_mismatches = set(), set()
+        for path in self.bulk_game_candidates(wanted):
+            self.open_game(path, ask=False, remember=False)
+            if not (self.game and self.game.path == path) or self.homeMenu:
+                continue
+            info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
+            try:
+                expected_base_id = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+            except ValueError:
+                continue
+            matches = by_id.get(expected_base_id, [])
+            if len(matches) > 1:
+                ambiguous += 1
+                continue
+            if len(matches) != 1 or expected_base_id in queued_ids:
+                continue
+            manifest, record = matches[0]
+            self.match_bulk_extras(record['inputs'])
+            if pipeline.installed_input_summary(self.game, self.update, self.dlc) != record['inputs']:
+                input_mismatches.add(expected_base_id)
+                continue
+            self.setLibraryOutputFormat('wup-update-sd')
+            self.st['wup_base_manifest'] = manifest
+            self.set(wupBaseText=manifest, hasWupBase=True)
+            before = len(self.jobs)
+            self.enqueueBuild()
+            added += len(self.jobs) - before
+            self.setLibraryOutputFormat(self._library_formats.get(path, 'wup'))
+        if added:
+            save_settings(self.st)
+            self.refresh_library()
+            self.startQueue()
+        if ambiguous:
+            self.tell('Some games were skipped', f'{ambiguous} game(s) had multiple base manifests. Keep only the one from the installed full WUP.'
+                      + (f' Queued {added} unambiguous game(s).' if added else ''), 'warn')
+        elif input_mismatches - queued_ids:
+            self.tell('Some installed inputs are missing',
+                      'These games need the original dump, update and DLC used for their installed WUP: '
+                      + ', '.join(f'{base:016X}' for base in sorted(input_mismatches - queued_ids)), 'warn')
+        elif not added:
+            self.tell('No matching games to update', 'No game in Your games has a single matching .base.json on this SD card.'
+                      if target == 'card' else 'No game in Your games has a single matching .base.json on the Wii U SD card.', 'warn')
+
+    def bulk_game_candidates(self, wanted):
+        """Find installed game revisions even if they fell out of the recent list."""
+        library = self.st.get('library', [])
+        ids = {title for title, _ in wanted}
+        paths = {g['path'] for g in library if g['id'].lower() in ids}
+        candidates = []
+        found = set()
+
+        def consider(path):
+            try:
+                dump = dumps.Dump(path)
+                revision = (f'{dump.title_id:016x}', dump.version)
+                dump.f.close()
+            except (OSError, ValueError, dumps.DumpError):
+                return
+            if revision in wanted:
+                candidates.append(path)
+                found.add(revision)
+
+        for path in sorted(paths):
+            consider(path)
+        if wanted <= found:
+            return candidates
+
+        folders = dict(emulator_scan_directories())
+        for g in library:
+            directory = Path(g['path']).parent
+            if directory.is_dir():
+                folders.setdefault(str(directory), False)
+                folders.setdefault(str(directory.parent), False)
+        for folder, recursive in folders.items():
+            for path in game_files_in_directory(folder, recursive):
+                if path not in paths:
+                    paths.add(path)
+                    consider(path)
+                if wanted <= found:
+                    return candidates
+        return candidates
+
+    def match_bulk_extras(self, inputs):
+        # For a bulk update, the installed manifest selects the update and DLC.
+        # Leave the game's remembered extras available for ordinary new builds.
+        candidates = None
+        self.restoring = True
+        try:
+            for kind in ('update', 'dlc'):
+                current = getattr(self, kind)
+                expected = inputs.get(kind)
+                if expected is None:
+                    if current:
+                        self.set_extra(kind, None)
+                    continue
+                if current and f'{current.title_id:016X}' == expected['title_id'] and current.version == expected['version']:
+                    continue
+                if candidates is None:
+                    candidates = self.nearby(inputs)
+                if kind in candidates:
+                    self.set_extra(kind, candidates[kind])
+        finally:
+            self.restoring = False
+
+    @Slot(int)
+    def showHistoryDetails(self, index):
+        rows = self.st.get('history', [])
+        if not 0 <= index < len(rows):
+            return
+        entry = rows[index]
+        details = '\n\n'.join(filter(None, (entry.get('detail'), entry.get('build_log'))))
+        if not details:
+            self.tell(entry['name'], 'No build output was saved for this entry.')
+            return
+
+        def show():
+            save = yield dict(title=entry['name'], message=details, yes='Save log', no='Close', tone='info')
+            if save:
+                path = QFileDialog.getSaveFileName(None, 'Save build log', '3DS2U-build.log', 'Log files (*.log);;All files (*)')[0]
+                if path:
+                    try:
+                        Path(path).write_text(private(details) + '\n', encoding='utf-8')
+                    except OSError as error:
+                        self.tell('Could not save the build log', str(error), 'error')
+
+        self.run_flow(show())
 
     @Slot(int)
     def reportProblem(self, index):
@@ -1645,21 +1961,62 @@ class App(QObject):
             return
         h = rows[index]
         from urllib.parse import urlencode
-        body = (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)} on '
-                f'{"Windows" if WIN else sys.platform}\n**When:** {h.get("when", "")}\n\n**What the build said:**\n```\n{private(h.get("detail", ""))}\n```\n\n'
-                '**What happened:**\n\n(Attach the build log from the Builds page, and window.log from Settings > Graphics > Open the log, if you can.)\n')
+        failure = private(h.get('detail', ''))
+        build_log = h.get('build_log') or h.get('detail', '')
+        if len(build_log) > 6000:
+            build_log = '[earlier build output omitted]\n' + build_log[-6000:]
+        issue_body = (f'**Game:** {h.get("name", "")} (`{h.get("title", "").upper()}`)\n**Builder:** {h.get("version", VERSION)} on '
+                      f'{"Windows" if WIN else sys.platform}\n**When:** {h.get("when", "")}\n\n**Failure summary:**\n```text\n{failure or "(not recorded)"}\n```\n\n'
+                      f'**Captured build output:**\n```text\n{private(build_log)}\n```\n\n'
+                      '**What happened:**\n\nPlease describe what you were doing when this failed. Attach `window.log` from Settings > Graphics > Open the log if relevant.\n')
         from PySide6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' + urlencode(dict(title=f'Build failed: {h.get("name", "")}', body=body))))
+        QDesktopServices.openUrl(QUrl(PROJECT_URL + '/issues/new?' + urlencode(dict(title=f'Build failed: {h.get("name", "")}', body=issue_body))))
 
     @Slot(str)
     def rebuildGame(self, path):
         """a game from the library built again with what's remembered for it"""
         if self.busy():
             return
+        previous_format = self._s['outputFormat']
+        selected_format = self._library_formats.get(path, 'wup')
+        if selected_format == 'launcher-shaders':
+            selected_format = 'launcher-both'
         if not (self.game and self.game.path == path):
             self.openRecent(path)
         if self.game and self.game.path == path:
+            self.setLibraryOutputFormat(selected_format)
+            self.refresh_cards()
+            if self._s['outputFormat'] in ('wup-update', 'launcher-shaders', 'launcher-module', 'launcher-both'):
+                info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
+                manifest = self.st.get('wup_base_manifest', '')
+                try:
+                    expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+                    pipeline.wup_update.read_manifest(manifest, expected)
+                except (OSError, ValueError):
+                    self.chooseWupBase()
+                manifest = self.st.get('wup_base_manifest', '')
+                try:
+                    expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+                    pipeline.wup_update.read_manifest(manifest, expected)
+                except (OSError, ValueError):
+                    self.tell('The installed base manifest is required',
+                              'Choose the .base.json from this game’s installed full WUP.', 'warn')
+                    return
             self.build()
+        else:
+            self.setLibraryOutputFormat(previous_format)
+
+    @Slot(str, str)
+    def setGameBuildFormat(self, path, value):
+        allowed = ('wup', 'wup-update-sd', 'wup-update', 'homebrew', 'launcher-module', 'launcher-both')
+        if value not in allowed:
+            return
+        self._library_formats[path] = value
+        self.st['library_formats'] = dict(self._library_formats)
+        save_settings(self.st)
+        if self.game and self.game.path == path:
+            self.setLibraryOutputFormat(value)
+        self.refresh_library()
 
     @Slot()
     def scanFolder(self):
@@ -1676,7 +2033,7 @@ class App(QObject):
         if not self._s['building']:
             self.find_system(False)
             unreadable_home = []
-            self.scan_game_folders(emulator_paths()[0],
+            self.scan_game_folders(emulator_scan_directories(),
                                    installed=emulator_installed_programs(unreadable_home=unreadable_home),
                                    unreadable_home=unreadable_home)
 
@@ -1718,23 +2075,23 @@ class App(QObject):
         if self._s['building']:
             return
         self.find_system(False)
-        folders = emulator_paths()[0] if not self.st.get('library') else []
+        folders = emulator_scan_directories()
         self.scan_game_folders(folders, installed=emulator_installed_programs(), quiet=True)
 
     def scan_game_folders(self, folders, *, installed=(), quiet=False, unreadable_home=()):
         found, locked = 0, 0
+        repaired = False
         entries = {entry['path']: entry for entry in self.st.get('library', [])}
         decrypt.use_keys(self.st['keys'])
         candidates = list(installed)
-        for folder in folders:
-            for top, dirs, files in os.walk(folder):
-                if top[len(folder):].count(os.sep) >= 2:
-                    dirs[:] = []
-                candidates.extend(os.path.join(top, n) for n in sorted(files) if n.lower().endswith(DUMP_EXTS))
+        for item in folders:
+            folder, recursive = item if isinstance(item, tuple) else (item, True)
+            candidates.extend(game_files_in_directory(folder, recursive))
         for path in dict.fromkeys(candidates):
             if found >= LIBRARY_MAX:
                 break
-            if path in entries:
+            previous = entries.get(path)
+            if previous and previous.get('icon'):
                 continue
             try:
                 d = dumps.Dump(path)
@@ -1747,10 +2104,15 @@ class App(QObject):
                 info = pipeline.profile_for(d) or pipeline.derived(d)
             except (OSError, ValueError, dumps.DumpError, decrypt.DecryptError):
                 continue
+            if previous:
+                if d.icon:
+                    entries[path] = {**previous, 'icon': icon_url(d.icon)}
+                    repaired = True
+                continue
             entries[path] = dict(path=path, name=info['name'], id=f'{d.title_id:016x}',
                                  product=d.product or '', icon=icon_url(d.icon) if d.icon else '')
             found += 1
-        if found:
+        if found or repaired:
             self.st['library'] = list(entries.values())[-LIBRARY_MAX:]
             save_settings(self.st)
             self.refresh_library()
@@ -1830,20 +2192,29 @@ class App(QObject):
             note += ' The playtest status applies to the game without this mod.'
         self.set(badge=badge, note=note, known=badge.startswith(('Plays', 'Complete')))
 
-    def nearby(self):
-        """updates and DLC for this game in the folder it came from"""
+    def nearby(self, exact=None):
+        """Find nearby update and DLC dumps, optionally matching an installed base."""
         found = {}
-        folder = os.path.dirname(self.game.path)
-        for n in sorted(os.listdir(folder))[:400]:
-            p = os.path.join(folder, n)
-            if p == self.game.path or not n.lower().endswith(DUMP_EXTS):
-                continue
+        folder = Path(self.game.path).parent
+        folders = (folder, folder.parent) if exact is not None else (folder,)
+        for directory in folders:
             try:
-                d = dumps.Dump(p)
-            except Exception:  # anything else in the folder
+                entries = sorted(directory.iterdir())[:400]
+            except OSError:
                 continue
-            if d.unique == self.game.unique and d.kind in ('update', 'dlc') and (d.kind not in found or d.version > found[d.kind].version):
-                found[d.kind] = d
+            for path in entries:
+                if str(path) == self.game.path or path.suffix.lower() not in DUMP_EXTS:
+                    continue
+                try:
+                    d = dumps.Dump(str(path))
+                except Exception:  # anything else in the folder, or a damaged dump
+                    continue
+                if d.unique != self.game.unique or d.kind not in ('update', 'dlc'):
+                    continue
+                if exact is not None and exact.get(d.kind) != dict(title_id=f'{d.title_id:016X}', version=d.version):
+                    continue
+                if d.kind not in found or d.version > found[d.kind].version:
+                    found[d.kind] = d
         return found
 
     def extras(self):
@@ -2439,6 +2810,20 @@ class App(QObject):
         threading.Thread(target=work, daemon=True).start()
 
     @Slot()
+    def findWiiu(self):
+        """Discover FTPiiU without blocking the Builder window."""
+        self.set(wiiuState=self.translate('Looking for a Wii U on this network...'))
+
+        def work():
+            try:
+                address = wiiu_ftp.discover(self.st.get('wiiu_address', ''))
+            except (OSError, ValueError) as error:
+                self.updateEvent.emit('wiiu-found', ('', str(error)))
+            else:
+                self.updateEvent.emit('wiiu-found', (address, ''))
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot()
     def findCoverChoices(self):
         """start-up art to choose from (covers.banner_choices), looked for off the window's thread"""
         if not self.game:
@@ -2670,13 +3055,37 @@ class App(QObject):
 
     @Slot(str)
     def setOutputFormat(self, value):
-        if self._s['building'] or value not in ('wup','wup-update','homebrew','launcher-shaders','launcher-module','launcher-both'): return
+        if self._s['building'] or value not in ('wup','wup-update','homebrew','launcher-module','launcher-both'): return
         if self.homeMenu:
             if value != 'wup-update':
                 self.set(outputFormat=value)
             return
+        if self.game:
+            self._library_formats[self.game.path] = value
+            self.st['library_formats'] = dict(self._library_formats)
+            self.refresh_library()
+            save_settings(self.st)
+            self.set(outputFormat=value)
+            return
         self.st['output_format'] = value
         self.set(outputFormat=value)
+        save_settings(self.st)
+
+    @Slot(str)
+    def setLibraryOutputFormat(self, value):
+        """Apply a game's saved format to the build form without changing the global default."""
+        if self._s['building']:
+            return
+        if value == 'wup-update-sd':
+            self.set(outputFormat='wup-update', wupUpdateParts='binary-sd')
+        elif value in ('wup', 'wup-update', 'homebrew', 'launcher-module', 'launcher-both'):
+            self.set(outputFormat=value, wupUpdateParts=self.st.get('wup_update_parts', 'both'))
+
+    @Slot(bool)
+    def setSaveStates(self, value):
+        if self._s['building']: return
+        self.st['save_states'] = value
+        self.set(saveStates=value)
         save_settings(self.st)
 
     @Slot(bool)
@@ -2688,7 +3097,7 @@ class App(QObject):
 
     @Slot(str)
     def setWupUpdateParts(self, value):
-        if self._s['building'] or value not in ('binary','both'): return
+        if self._s['building'] or value not in pipeline.wup_update.PARTS: return
         self.st['wup_update_parts'] = value
         self.set(wupUpdateParts=value)
         save_settings(self.st)
@@ -2740,6 +3149,7 @@ class App(QObject):
         if t not in ('card', 'folder', 'wiiu'):
             return
         self.st['target'] = t
+        save_settings(self.st)
         self.set(target=t)
         self.refresh_files()
 
@@ -2762,6 +3172,14 @@ class App(QObject):
         except OSError:
             free = 'not there yet'
         self.set(buildText=f'{short(folder, 60)}  ·  {free}', buildCustom=bool(self.st.get('build_folder')))
+
+    @Slot(bool)
+    def setParallelBuilds(self, enabled):
+        if self.busy():
+            return
+        self.st['parallel_builds'] = enabled
+        save_settings(self.st)
+        self.set(parallelBuilds=enabled)
 
     @Slot()
     def chooseBuild(self):
@@ -2992,6 +3410,26 @@ class App(QObject):
         if what == 'wiiu':
             self.set(wiiuState=self.translate(value))
             return
+        if what == 'wiiu-found':
+            address, error = value
+            if address:
+                self.setWiiuAddress(address)
+                if self._s['outputFormat'] in ('wup', 'wup-update'):
+                    self.setTarget('wiiu')
+                self.set(wiiuState=self.translate(f'Found Wii U at {address}.'))
+            else:
+                self.set(wiiuState=self.translate(error or 'No Wii U FTP server found. Check FTPiiU or enter its IP address.'))
+            if self._bulk_discovery_pending:
+                self._bulk_discovery_pending = False
+                if address:
+                    self.setTarget('wiiu')
+                    QTimer.singleShot(0, self.massUpdateGames)
+                else:
+                    self.tell('No update source found', error or 'Insert the SD card or start FTPiiU, then try again.', 'warn')
+            return
+        if what == 'bulk-manifests':
+            self.queue_manifest_updates(*value)
+            return
         if what == 'covers':
             title, found = value
             if self.game and f'{self.game.title_id:016x}' == title:
@@ -3047,6 +3485,22 @@ class App(QObject):
                 self.tell('The installed base manifest is required',
                           'Choose the .base.json saved beside the exact full WUP installed on the Wii U.', 'warn')
                 return
+            info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
+            try:
+                expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+                pipeline.wup_update.read_manifest(manifest, expected)
+            except (OSError, ValueError) as error:
+                self.tell('This is not the matching installed base',
+                          f'Choose the .base.json from this exact full WUP. {error}', 'warn')
+                return
+        if self._s['outputFormat'] == 'wup':
+            info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
+            try:
+                pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+            except ValueError as error:
+                self.tell('This WUP identity is unsupported',
+                          f'{error}. Choose Homebrew under Output format to build this game.', 'error')
+                return
         if not self._s['rootOk']:
             self.tell('The build engine is missing', 'The engine folder next to 3DS2U.exe holds the recompiler and its toolchain. Copy the '
                                                      'whole 3DS2U folder again, engine folder included.', 'error')
@@ -3055,7 +3509,7 @@ class App(QObject):
             self.tell('otp.bin is missing', 'Choose your Wii U\'s otp.bin: it should be exactly 1024 bytes.', 'warn')
             return
         ftp = self.st.get('wiiu_address', '') if self._s['target'] == 'wiiu' else ''
-        if self._s['target'] == 'wiiu' and self._s['outputFormat'] in ('homebrew', 'launcher-shaders', 'launcher-module', 'launcher-both'):
+        if self._s['target'] == 'wiiu' and self._s['outputFormat'] == 'homebrew':
             self.destWanted.emit()
             self.tell('Output destination', 'Choose a folder or SD card for this output.')
             return None
@@ -3082,6 +3536,10 @@ class App(QObject):
         card = self._s['target'] == 'card'
         argv += ['--game', self.game.path, '--output-format', self._s['outputFormat'],
                  '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys']]
+        if self._s['saveStates'] and not self.homeMenu and self._s['outputFormat'] in ('wup', 'homebrew') and not partial:
+            argv += ['--save-states']
+        if ftp:
+            argv += ['--shader-inventory-ftp', ftp]
         if self.shaderReport:
             argv += ['--runtime-shader-report', self.shaderReport]
         if self._s['outputFormat'] in ('wup', 'wup-update'): argv += ['--otp', self.st['otp']]
@@ -3096,6 +3554,8 @@ class App(QObject):
             argv += ['--wup-update-parts', self._s['wupUpdateParts'],
                      '--wup-update-version', str(self._s['wupUpdateVersion'])]
             argv += ['--wup-base-manifest', manifest]
+            if self._s['wupUpdateParts'] == 'binary-sd':
+                argv += ['--launcher-shader-storage', self._s['launcherShaderStorage']]
         elif self._s['outputFormat'] == 'homebrew': argv += ['--homebrew-parts', self._s['homebrewParts']]
         if not self._s['compileShaderMisses'] and not (self._s['outputFormat'] == 'homebrew' and self._s['homebrewParts'] == 'shaders'):
             argv += ['--precompiled-shaders-only']
@@ -3143,7 +3603,7 @@ class App(QObject):
 
     def refresh_queue(self):
         rows = [dict(name=job.name, status=job.status, detail=job.detail) for job in self.jobs]
-        self.set(queueItems=rows, queuePending=sum(job.status == 'Queued' for job in self.jobs))
+        self.set(queueItems=rows, queuePending=sum(job.status in ('Queued', 'Ready to send') for job in self.jobs))
 
     @Slot()
     def enqueueBuild(self):
@@ -3180,17 +3640,97 @@ class App(QObject):
     def start_next_build(self):
         if not self._s['queueRunning']:
             return
-        job = next((job for job in self.jobs if job.status == 'Queued'), None)
+        job = next((job for job in self.jobs if job.status in ('Queued', 'Ready to send')), None)
         if job is None:
-            self.set(queueRunning=False)
+            if self.parallel_job is None:
+                self.set(queueRunning=False)
             return
         job.status = 'Building'
         self.refresh_queue()
-        self.launch_build(job)
+        following = next((item for item in self.jobs if item.status == 'Queued'), None)
+        same_delivery = following and ((job.card and following.card) or (job.ftp and following.ftp))
+        overlap = self.parallelBuilds and (self.parallel_job is not None or same_delivery)
+        self.launch_build(job, self.parallel_build_args(job) if overlap else job.argv)
+        self.start_parallel()
+
+    def parallel_build_args(self, job):
+        return job.argv + ('--jobs', str(max(1, (os.cpu_count() or 2) // 4)))
+
+    def start_parallel(self):
+        active = self.active_build
+        if not self.parallelBuilds or not self.queueRunning or self.parallel_job or not active:
+            return
+        pending = next((item for item in self.jobs if item.status in ('Queued', 'Ready to send')), None)
+        if pending is None or pending.status != 'Queued':
+            return
+        job = pending
+        if not ((active.card and job.card) or (active.ftp and job.ftp)):
+            return
+        self.parallel_job = job
+        job.started = time.time()
+        job.status, job.detail = 'Building', 'Starting...'
+        self.parallel_lines = queue.Queue()
+        self.parallel_log, self.parallel_result = [], None
+        try:
+            self.parallel_proc = self.spawn_build(job, self.parallel_build_args(job))
+        except OSError as error:
+            self.parallel_lines.put('@error ' + ' '.join(str(error).splitlines()))
+            self.parallel_lines.put(None)
+        else:
+            threading.Thread(target=self.read, args=(self.parallel_proc, self.parallel_lines), daemon=True).start()
+        self.refresh_queue()
+        self.parallel_timer.start(100)
+
+    def poll_parallel(self):
+        job = self.parallel_job
+        if job is None:
+            return
+        previous = job.detail
+        while True:
+            try:
+                line = self.parallel_lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is None:
+                self.parallel_timer.stop()
+                self.parallel_job = self.parallel_proc = None
+                result = self.parallel_result
+                if job.status != 'Cancelled':
+                    success = bool(result and result.startswith('@done '))
+                    job.detail = result.partition(' ')[2] if result else (self.parallel_log[-1] if self.parallel_log else 'The build stopped.')
+                    if success and job.ftp:
+                        job.status = 'Ready to send'
+                        job.staged_folder = job.detail
+                        job.staged_log = self.parallel_log
+                    else:
+                        job.status = 'Done' if success else 'Failed'
+                        self.record(job, success, job.detail, self.parallel_log)
+                self.refresh_queue()
+                if not self.active_build:
+                    self.set(building=False)
+                    self.start_next_build()
+                else:
+                    self.start_parallel()
+                return
+            if line.startswith('@sd-shaders '):
+                job.first_launch_shaders = line.removeprefix('@sd-shaders ')
+            elif line.startswith('SD update exported to '):
+                job.update_packages.append(line.removeprefix('SD update exported to '))
+            elif line.startswith(('@done ', '@error ')):
+                self.parallel_result = line
+            elif line.startswith('@stage '):
+                job.detail = line[7:]
+            elif not line.startswith('@'):
+                self.parallel_log.append(line)
+                del self.parallel_log[:-500]
+                if line.strip():
+                    job.detail = short(line.strip(), 96, end=True)
+        if previous != job.detail:
+            self.refresh_queue()
 
     @Slot(int)
     def removeQueued(self, index):
-        if not self.busy() and 0 <= index < len(self.jobs) and self.jobs[index].status == 'Queued':
+        if not self.busy() and 0 <= index < len(self.jobs) and self.jobs[index].status in ('Queued', 'Ready to send'):
             del self.jobs[index]
             self.refresh_queue()
 
@@ -3200,9 +3740,10 @@ class App(QObject):
             self.jobs.clear()
             self.refresh_queue()
 
-    def launch_build(self, job):
+    def launch_build(self, job, argv=None):
         self.active_build = job
-        job.started = time.time()
+        if not job.staged_folder:
+            job.started = time.time()
         self.log_lines, self.result, self.cancelled = [], None, False
         parts = {'wup-update': job.wup_update_parts, 'homebrew': job.homebrew_parts,
                  'launcher-module': 'binary', 'launcher-shaders': 'shaders'}.get(job.output_format, 'full')
@@ -3212,15 +3753,18 @@ class App(QObject):
         self.upload_stop = threading.Event()
         self.set(building=True, buildName=job.name, view='building', stages=stages, stage=0,
                  failed=False, progress=0.0, detail='Starting...', log='', resultText='', where='')
+        if job.staged_folder:
+            self.log_lines = job.staged_log
+            self.lines.put('@done ' + job.staged_folder)
+            self.lines.put(None)
+            self.timer.start(100)
+            return
         if job.system_folder and not os.path.isdir(job.system_folder):
             self.lines.put('The selected 3DS system folder is unavailable. Using cached files; reconnect it or choose its new location under 3DS system files.')
         try:
             if not os.path.isdir(job.destination):
                 raise OSError(f'The destination is unavailable: {job.destination}')
-            # no stdin: under the C# window this process's own is the window's pipe (service.py), which a build must never share
-            self.proc = subprocess.Popen(job.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                         encoding='utf-8', errors='replace',
-                                         creationflags=NO_WINDOW, start_new_session=not WIN, env=job.env)
+            self.proc = self.spawn_build(job, argv if argv is not None else job.argv)
         except OSError as e:
             self.lines.put('@error ' + ' '.join(str(e).splitlines()))
             self.lines.put(None)
@@ -3228,28 +3772,51 @@ class App(QObject):
             threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
         self.timer.start(100)
 
-    def send_to_wiiu(self, folder, address, shaders=''):
+    def send_to_wiiu(self, folder, address, shaders='', output_format='wup', packages=None):
         """on a thread: the built game to the console's install folder; the copy on this PC goes once it's there"""
         try:
-            if shaders:
-                wiiu_ftp.send(shaders, address, cancelled=self.upload_stop.is_set, shader_inbox=True)
-            where = wiiu_ftp.send(folder, address, progress=lambda pc: self.lines.put(f'@progress {pc}'), cancelled=self.upload_stop.is_set)
-            self.lines.put(f"The game is on the Wii U's SD card in {where}.")
-            shutil.rmtree(folder, ignore_errors=True)
+            launcher = output_format.startswith('launcher-')
+            if launcher and not packages:
+                raise wiiu_ftp.SendError('The SD update packages were not listed by the build.')
+            transfers = [(shaders, True, 'Uploading SD shaders…')] if shaders else []
+            if launcher:
+                transfers.extend((package, True, 'Uploading SD update…') for package in packages)
+            else:
+                transfers.append((folder, False, 'Uploading WUP update…' if output_format == 'wup-update' else 'Uploading WUP…'))
+            for index, (path, shader_inbox, label) in enumerate(transfers):
+                self.lines.put(label)
+                def progress(pc):
+                    self.lines.put(f'@progress {(index * 100 + pc) / len(transfers)}')
+                where = wiiu_ftp.send(path, address, progress=progress,
+                                      cancelled=self.upload_stop.is_set, shader_inbox=shader_inbox)
+                progress(100)
+            self.lines.put(f"The {'update' if output_format.startswith('launcher-') else 'game'} is on the Wii U's SD card in {where}.")
+            if output_format.startswith('launcher-'):
+                for package in packages:
+                    shutil.rmtree(package, ignore_errors=True)
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
             self.lines.put('@done ' + where)
         except wiiu_ftp.SendError as e:
             self.lines.put('@error ' + str(e) + f' The build is still on this PC in {folder}.')
         finally:
             self.lines.put(None)
 
-    def read(self, proc):
+    def spawn_build(self, job, argv):
+        # The C# bridge owns stdin. Compilers must not inherit it.
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+                                creationflags=NO_WINDOW, start_new_session=not WIN, env=job.env)
+
+    def read(self, proc, lines=None):
+        lines = self.lines if lines is None else lines
         try:
             with proc.stdout:
                 for line in proc.stdout:
-                    self.lines.put(line.rstrip('\n'))
+                    lines.put(line.rstrip('\n'))
         finally:
             proc.wait()
-            self.lines.put(None)
+            lines.put(None)
 
     def poll(self):
         done, logged = False, False
@@ -3268,6 +3835,11 @@ class App(QObject):
                 elif line.startswith('@sd-shaders '):
                     if self.active_build is not None:
                         self.active_build.first_launch_shaders = line.removeprefix('@sd-shaders ')
+                elif line.startswith('SD update exported to '):
+                    if self.active_build is not None:
+                        if self.active_build.update_packages is None:
+                            self.active_build.update_packages = []
+                        self.active_build.update_packages.append(line.removeprefix('SD update exported to '))
                 elif line.startswith(('@done ', '@error ')):
                     self.result = line
                 else:
@@ -3285,9 +3857,12 @@ class App(QObject):
         job = self.active_build
         if job and job.ftp and not job.sent and not self.cancelled and self.result and self.result.startswith('@done '):
             job.sent = True  # built: now over the network, its lines coming through the same queue
+            job.status, job.detail = 'Uploading', 'Wii U FTP'
+            self.refresh_queue()
             self.proc, folder, self.result = None, self.result[6:], None
             self.set(stage=self._s['stages'].index('Sending to the Wii U'), progress=0.0, detail='Sending to the Wii U...')
-            threading.Thread(target=self.send_to_wiiu, args=(folder, job.ftp, job.first_launch_shaders), daemon=True).start()
+            threading.Thread(target=self.send_to_wiiu,
+                             args=(folder, job.ftp, job.first_launch_shaders, job.output_format, job.update_packages), daemon=True).start()
             return
         self.timer.stop()
         job, self.active_build = self.active_build, None
@@ -3325,6 +3900,8 @@ class App(QObject):
             self.notify_done(f'{job.name} didn\'t build', job.detail[:200])
         if job in self.jobs:
             self.refresh_queue()
+            if self.parallel_job:
+                self.set(building=True)
             self.start_next_build()
 
     @Slot()
@@ -3333,17 +3910,25 @@ class App(QObject):
         if getattr(self, 'upload_stop', None) and self.active_build and self.active_build.sent:
             self.cancelled = True
             self.upload_stop.set()
+        if self.parallel_job:
+            self.parallel_job.status = 'Cancelled'
+            self.stop_build_process(self.parallel_proc)
         if self.proc and self.proc.poll() is None:
             self.cancelled = True
             self.set(detail='Stopping...')
-            if WIN:  # the build's own compilers go too
-                subprocess.run(['taskkill', '/T', '/F', '/PID', str(self.proc.pid)], creationflags=NO_WINDOW, capture_output=True)
-            else:
-                import signal
-                try:
-                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            self.stop_build_process(self.proc)
+
+    def stop_build_process(self, proc):
+        if not proc or proc.poll() is not None:
+            return
+        if WIN:
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], creationflags=NO_WINDOW, capture_output=True)
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
     @Slot()
     def back(self):

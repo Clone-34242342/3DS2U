@@ -14,9 +14,11 @@ base = tempfile.mkdtemp()
 try:
     os.makedirs(os.path.join(base, 'keys'))
     appdata = os.path.join(base, 'appdata')
-    os.makedirs(os.path.join(appdata, '3Dii U Builder'))
-    json.dump({'keys': os.path.join(base, 'keys'), 'language': 'nl'}, open(os.path.join(appdata, '3Dii U Builder', 'settings.json'), 'w'))
-    env = dict(os.environ, APPDATA=appdata, PYTHONIOENCODING='utf-8', QT_QPA_PLATFORM='offscreen')
+    config_root = appdata if os.name == 'nt' else os.path.join(base, 'home', '.config')
+    settings = os.path.join(config_root, '3DS2U', 'settings.json')
+    os.makedirs(os.path.dirname(settings))
+    json.dump({'keys': os.path.join(base, 'keys'), 'language': 'nl'}, open(settings, 'w'))
+    env = dict(os.environ, APPDATA=appdata, HOME=os.path.join(base, 'home'), PYTHONIOENCODING='utf-8', QT_QPA_PLATFORM='offscreen')
     p = subprocess.Popen([sys.executable, os.path.join(HERE, 'app.py'), '--service'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True, encoding='utf-8', env=env)
 
@@ -54,8 +56,8 @@ try:
     assert asked and asked[0]['kind'] == 'open' and 'otp.bin' in asked[0]['filter'], asked
     send(t='quit')
     assert p.wait(30) == 0
-    settings = json.load(open(os.path.join(appdata, '3Dii U Builder', 'settings.json'), encoding='utf-8'))
-    assert settings['language'] == 'en', 'the call did not reach App'
+    saved_settings = json.load(open(settings, encoding='utf-8'))
+    assert saved_settings['language'] == 'en', 'the call did not reach App'
 
     # the C# window compiles with the compiler every Windows has
     if os.name == 'nt':

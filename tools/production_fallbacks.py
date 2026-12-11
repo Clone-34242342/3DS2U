@@ -101,9 +101,15 @@ def integrate(shaders, generator, work, jobs, *, generator_args=('--fallback',),
         for i,part in enumerate(parts[1:]):
             dest=temp/('merged-'+str(i)+'.bin');merge_packets(combined,part,dest);combined=dest
         final=temp/'corrected'
-        replace_generics(shaders,baseline/'full/fallback-shaders.bin',final)
+        replacement=replace_generics(shaders,baseline/'full/fallback-shaders.bin',final)
         # Only generic PS blocks change; exact shaders, VS and index are checked above.
         shutil.copy2(final/'shaders.gsh',shaders/'shaders.gsh')
+        inventory_path = shaders/'shader-inventory.json'
+        if inventory_path.is_file():
+            inventory = json.loads(inventory_path.read_text(encoding='utf-8'))
+            for index in replacement['replaced_programs']:
+                inventory['pixel'][index] = None
+            builder_module().write_shader_inventory(str(shaders), inventory)
         shutil.copy2(combined,shaders/'fallback-shaders.bin')
         report['pack_bytes']=(shaders/'fallback-shaders.bin').stat().st_size
         (shaders/'fallback-build-report.json').write_text(json.dumps(report,indent=2)+'\n')

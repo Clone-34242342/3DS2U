@@ -97,12 +97,19 @@ def fresh_cache(engine, work):
 
 def chosen_build():
     """the folder the player chose for building games (the window's settings, gui.py's settings_file), if it is still there"""
-    try:
-        with open(os.path.join(os.environ.get('APPDATA') or HERE, '3Dii U Builder', 'settings.json'), encoding='utf-8') as f:
-            p = json.load(f).get('build_folder') or ''
-        return p if os.path.isdir(p) else ''
-    except (OSError, ValueError, AttributeError):
-        return ''
+    base = os.environ.get('APPDATA') or HERE
+    # gui.settings_file follows credits.APP (3DS2U). Keep the previous location
+    # as a read-only migration fallback so an existing custom build drive is not
+    # silently forgotten after upgrading from the old app name.
+    for app_name in ('3DS2U', '3Dii U Builder'):
+        try:
+            with open(os.path.join(base, app_name, 'settings.json'), encoding='utf-8') as f:
+                p = json.load(f).get('build_folder') or ''
+            if p and os.path.isdir(p):
+                return p
+        except (OSError, ValueError, AttributeError):
+            continue
+    return ''
 
 
 def use_engine(root):
@@ -163,6 +170,7 @@ def run_script(argv):
 def headless(work):
     """The build and the scripts write to the window's log, never to the screen: an error is printed and ends the process. Left alone, the
     standalone app would show it in a box of its own and wait there for someone to close it, with the build hanging behind it."""
+    original_out, original_err = sys.stdout, sys.stderr
     try:
         quiet_children()
         # The window reads this as UTF-8. Left to Windows, Python writes the PC's own code page, and the first character that lacks (the ★
@@ -173,10 +181,21 @@ def headless(work):
         work()
     except SystemExit:
         raise
-    except BaseException:
+    except BaseException as error:
         import traceback
-        traceback.print_exc()
-        sys.stdout and sys.stdout.flush()
+        for stream in (original_err, original_out, sys.stderr, sys.stdout):
+            if stream is None or stream.closed:
+                continue
+            try:
+                traceback.print_exc(file=stream)
+                summary = ' '.join(str(error).splitlines())
+                if getattr(error, 'winerror', None) == 206:
+                    summary += (' Try a shorter Build folder in Settings > Storage and a shorter output path. '
+                                'The traceback in Builds > History > Details identifies where Windows rejected it.')
+                print(f'@error {type(error).__name__}: {summary}', file=stream, flush=True)
+                break
+            except (OSError, ValueError):
+                continue
         sys.exit(1)
 
 

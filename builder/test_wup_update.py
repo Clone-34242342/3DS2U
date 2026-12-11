@@ -83,17 +83,11 @@ class UpdateTests(unittest.TestCase):
    original = rom.read_bytes()
    out = root/'update'
 
-   def generate(content, *, read_ahead, romfs):
-    self.assertTrue(read_ahead)
-    self.assertEqual(romfs, rom)
-    (content/'course-music-ranges.txt').write_bytes(b'100 20 200 40 300 40\n')
-    (content/'per-file-read-ahead').touch()
-    return 1
-
-   with patch('mk7_romfs_hints.write_hints', side_effect=generate) as writer:
+   from mk7_romfs_hints import write_hints
+   with patch('mk7_romfs_hints.write_hints', wraps=write_hints) as writer:
     u.make_update(base, out, 'binary', base_manifest=manifest, contract='a'*64)
     self.assertEqual(writer.call_count, 1)
-    self.assertTrue((out/'content/course-music-ranges.txt').is_file())
+    self.assertEqual((out/'content/course-music-ranges.txt').read_bytes(), b'\n')
     self.assertTrue((out/'content/per-file-read-ahead').is_file())
     self.assertFalse((out/'content/romfs.bin').exists())
     links = json.loads((out/'.3dii-base-links.json').read_text())['files']
@@ -142,7 +136,8 @@ class UpdateTests(unittest.TestCase):
     self.assertNotIn('language.txt',links)
     self.assertNotIn('menu_shortcut.txt',links)
     self.assertNotIn('no_menu',links)
-    self.assertEqual('shaders.gsh' in links, parts=='binary')
+    self.assertEqual('shaders.gsh' in links, parts!='both')
+    self.assertEqual((out/'content/shaders.gsh').exists(), parts=='both')
     self.assertEqual((out/'content'/u.UPDATE_MARKER).read_bytes(),(base/'content'/u.BASE_MARKER).read_bytes())
     self.assertEqual(len((out/'content'/u.UPDATE_MARKER).read_bytes()),65)
     self.assertEqual((out/'content/menu_enabled.txt').read_bytes(),b'1\n')
@@ -150,6 +145,39 @@ class UpdateTests(unittest.TestCase):
     self.assertEqual(result.returncode,0,result.stderr)
     self.assertIn('round trip verified',result.stdout)
     u.make_update(base,out,parts,base_manifest=manifest,contract='a'*64)
+
+ def test_sd_shader_update_keeps_factory_module_and_execution_mode(self):
+  import json
+  import shutil
+  with tempfile.TemporaryDirectory() as d:
+   root = Path(d)
+   base, manifest = self.fixture(root)
+   factory = base/'content/converter-factory.rpl'
+   factory.write_bytes(b'checkpoint module')
+   archive = '0004009b00013302.romfs'
+   (base/'content'/archive).write_bytes(b'original firmware archive')
+   (base/'content'/'exefs_icon.bin').write_bytes(b'original icon')
+   for name in u.SHADER_FILES:
+    (base/'content'/name).unlink(missing_ok=True)
+   record = u.remember_base(manifest, base, 0x000500001d054500, contract='a'*64, execution_mode='resumable')
+   source = root/'new-runtime'
+   shutil.copytree(base, source)
+   (source/'content'/factory.name).unlink()
+   (source/'content'/archive).unlink()
+   (source/'content'/'manual.romfs').write_bytes(b'new local manual')
+   (source/'content'/'exefs_icon.bin').write_bytes(b'generated icon')
+   for name in u.SHADER_FILES:
+    (source/'content'/name).write_bytes(b'new shader compiled for the SD inbox')
+   out = root/'update'
+   u.make_update(source, out, 'binary-sd', base_manifest=manifest, contract='b'*64)
+   links = json.loads((out/'.3dii-base-links.json').read_text())['files']
+   self.assertEqual(links[factory.name], factory.stat().st_size)
+   self.assertEqual(links[archive], (base/'content'/archive).stat().st_size)
+   self.assertFalse((out/'content'/'manual.romfs').exists())
+   self.assertEqual(links['exefs_icon.bin'], len(b'original icon'))
+   self.assertEqual(u.read_manifest(manifest, 0x000500001d054500)['execution_mode'], 'resumable')
+   self.assertEqual(record['identity'], (out/'content'/u.UPDATE_MARKER).read_text().strip())
+   self.assertFalse(any((out/'content'/name).exists() for name in u.SHADER_FILES))
 
  def test_native_base_reinstall_changes_content_ids(self):
   import subprocess

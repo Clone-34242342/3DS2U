@@ -116,7 +116,8 @@ def bundle(rpx, title, output, name, tool, manifest, guide, *, exefs=None):
     images=[]
     for stem,option in [('iconTex','icon'),('bootTvTex','tv-image'),('bootDrcTex','drc-image')]:
         png=title/(stem+'.png');tga_png(title/'meta'/(stem+'.tga'),png);images.append(f'--{option}={png}')
-    temporary=output.with_name(output.name+'.'+os.urandom(12).hex()+'.new')
+    # wuhbtool receives this path directly. Keep staging names short on Windows.
+    temporary = output.parent / ('.wuhb-' + os.urandom(8).hex())
     marker=Path(str(output)+'.dev')/'active.txt'
     disabled=marker.with_name('active.disabled-by-full-build.'+os.urandom(12).hex())
     moved=False

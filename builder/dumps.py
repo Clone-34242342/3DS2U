@@ -8,6 +8,8 @@ info.json. An update adds its own code and exheader and update_romfs.bin, which 
 DLC adds dlc_<content index>.romfs per content and the records am:app hands out (runtime/services/misc.cpp).
 Download Play's optional content 2 is retained as dlp_child.romfs, for a future service; it is not executable support."""
 import hashlib
+import importlib.util
+import zlib
 import json
 import os
 import shutil
@@ -143,6 +145,68 @@ def ncch(src):
     return src
 
 
+def homebrew_metadata(stream, header):
+    """Read the 3DSX segment and optional asset bounds before extraction."""
+    if len(header) < 32:
+        raise DumpError('The 3DSX header is truncated.')
+    header_size, reloc_size, _, _, code, rodata, data, bss = struct.unpack_from('<HHIIIIII', header, 4)
+    size = os.fstat(stream.fileno()).st_size
+    if header_size not in (32, 44) or reloc_size != 8 or data < bss or not code or not rodata:
+        raise DumpError('Unsupported 3DSX segment layout.')
+    if sum((segment + 4095) & ~4095 for segment in (code, rodata, data)) > CODE_ROOM:
+        raise DumpError('The 3DSX segments exceed the guest code area.')
+    end = header_size + 3 * reloc_size + code + rodata + data - bss
+    if end > size or len(header) < header_size + 3 * reloc_size:
+        raise DumpError('The 3DSX segments are truncated.')
+    end += 4 * sum(struct.unpack_from('<6I', header, header_size))
+    if end > size:
+        raise DumpError('The 3DSX relocations are truncated.')
+    icon = None
+    if header_size == 44:
+        icon_at, icon_size, romfs_at = struct.unpack_from('<III', header, 32)
+        if icon_size:
+            if icon_size != 0x36c0 or icon_at < end or icon_at + icon_size > size:
+                raise DumpError('Invalid 3DSX icon bounds.')
+            stream.seek(icon_at)
+            icon = stream.read(icon_size)
+            if not icon.startswith(b'SMDH'):
+                raise DumpError('Invalid 3DSX icon.')
+        if romfs_at and not max(end, icon_at + icon_size) <= romfs_at < size:
+            raise DumpError('Invalid 3DSX RomFS bounds.')
+    return icon
+
+
+def read_homebrew_program(dump, destination, progress, retained):
+    directory = Path(os.environ.get('THREEDII_ROOT') or Path(__file__).resolve().parent.parent)
+    tools_dir = directory / 'third_party' / '3dsrecomp' / 'tools'
+    spec = importlib.util.spec_from_file_location('builder_3dsx_extract', tools_dir / 'extract.py')
+    extractor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(extractor)
+    dump.f.seek(0)
+    try:
+        extractor.extract_3dsx(dump.f.read(), destination, Path(dump.path).stem,
+                              'sdmc:/3ds/' + Path(dump.path).name, unpack_romfs=False)
+    except (struct.error, UnicodeError, SystemExit) as error:
+        raise DumpError(f'Could not relocate the 3DSX: {error}') from None
+    romfs = Path(destination) / 'romfs.bin'
+    if not romfs.is_file():
+        from mods import Dir, write_romfs
+        write_romfs(Dir(''), None, str(romfs))
+    if retained is not None:
+        retained.mkdir(parents=True)
+        shutil.copyfile(dump.path, retained / 'original.3dsx')
+    exheader = Path(destination) / 'exheader.bin'
+    ex = bytearray(exheader.read_bytes())
+    for offset in (0x1c8, 0x200):
+        struct.pack_into('<Q', ex, offset, dump.title_id)
+    exheader.write_bytes(ex)
+    info = program_info(ex)
+    (Path(destination) / 'info.json').write_text(json.dumps(info, indent=1), encoding='utf-8')
+    if progress:
+        progress(dump.size, dump.size)
+    return info
+
+
 class Dump:
     """A 3DS dump: what it is, read from its headers"""
     def __init__(self, path):
@@ -151,7 +215,17 @@ class Dump:
         head = self.f.read(0x200)
         self.cia = None
         self.version = 0
-        if len(head) >= 4 and u32(head, 0) == 0x2020:
+        self.homebrew = head.startswith(b'3DSX')
+        if self.homebrew:
+            try:
+                self.homebrew_icon = homebrew_metadata(self.f, head)
+            except DumpError:
+                self.f.close()
+                raise
+            self.size = os.fstat(self.f.fileno()).st_size
+            identity = self.homebrew_icon[8:0x208] if self.homebrew_icon else Path(path).stem.casefold().encode()
+            self.title_id = 0x000400000f000000 | ((zlib.crc32(identity) & 0xffff) << 8)
+        elif len(head) >= 4 and u32(head, 0) == 0x2020:
             self.f.seek(0)
             self.cia = Cia(self.f)
             self.title_id, self.version = self.cia.title_id, self.cia.version
@@ -166,7 +240,7 @@ class Dump:
             self._offset, self.size = 0, u32(head, 0x104) * MU
             self.title_id = struct.unpack_from('<Q', head, 0x118)[0]
         else:
-            raise DumpError('Not a 3DS dump this can read (.3ds, .cci, .cxi, .app or .cia).')
+            raise DumpError('Not a 3DS file this can read (.3ds, .cci, .cxi, .app, .cia or .3dsx).')
         self.kind = 'home' if self.title_id == HOME_MENU_ID else KINDS.get(self.title_id >> 32, 'other')
         self.name, self.publisher, self.product, self.icon = None, None, None, None
 
@@ -183,6 +257,8 @@ class Dump:
 
     def encrypted(self):
         """whether this needs decrypt.py first: the CIA's layer or the NCCH's is still on"""
+        if self.homebrew:
+            return False
         try:
             if self.kind == 'dlc' and self.cia:
                 for i, (_, _, _, _, offset) in enumerate(self.cia.contents):
@@ -199,6 +275,8 @@ class Dump:
 
     def optional_content_source(self, index, label):
         """Read the named NCSD partition or CIA content index."""
+        if self.homebrew:
+            return None
         if self.cia:
             matches = [c for c in self.cia.contents if c[1] == index and c[4] is not None]
             if not matches:
@@ -220,7 +298,10 @@ class Dump:
 
     def read_names(self):
         """name, publisher, product code and icon, from the program's header and ExeFS (decrypted on the fly if needed)"""
-        if self.encrypted():
+        if self.homebrew:
+            self.name, self.product = Path(self.path).stem, 'HB-'
+            smdh = self.homebrew_icon
+        elif self.encrypted():
             try:
                 self.product, smdh = decrypt.program_icon(self.path)
             except decrypt.DecryptError as e:
@@ -380,6 +461,8 @@ def ncch_logo(p, header):
 
 def extract_program(dump, out_dir, progress=None, romfs_name='romfs.bin', *, preserve_program=None):
     """A game's or an update's program, from a plain dump, into out_dir. Returns the info written to info.json."""
+    if getattr(dump, 'homebrew', False):
+        return read_homebrew_program(dump, out_dir, progress, preserve_program)
     p = dump.program()
     nh = p.pread(0, 0x200)
     ex = p.pread(0x200, 0x800)

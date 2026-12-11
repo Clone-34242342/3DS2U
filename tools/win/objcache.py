@@ -23,6 +23,10 @@ from wup_safety import check_output, NAND_DIRS
 MAX_BYTES = 2 << 30  # disk space is tight on the PCs this runs on
 
 
+class WorkspaceBusy(OSError):
+    """Another process holds a Builder lock."""
+
+
 def workspace_lock(*folders):
     """Hold the shared build folders until the process finishes or exits."""
     return file_locks(*(Path(folder) / '.3diiu-build.lock' for folder in folders))
@@ -52,7 +56,7 @@ def file_locks(*lock_paths):
                     import fcntl
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as e:
-                raise OSError(f'Another build is using {lock.parent}. Wait for it to finish and try again.') from e
+                raise WorkspaceBusy(f'Another build is using {lock.parent}. Wait for it to finish and try again.') from e
         yield
 
 

@@ -26,6 +26,8 @@ Run `python builder/app.py` with PySide6, Pillow, pyctr, pycryptodome and crypto
 5. **Output**: choose **WUP install** or **Homebrew (.wuhb)**. Homebrew supports full games and small executable/shader exports; see [Homebrew output and small exports](#homebrew-output-and-small-exports). **Put it on**: your SD card (cards set up for a Wii U come first), or a folder.
 6. **Build It!** It takes a while, longer for bigger games: the game's code is recompiled for the Wii U and its shaders are compiled ahead of time. You see each stage tick off. Your PC stays usable meanwhile, **Cancel** stops it cleanly, and **Details** shows everything the build prints.
    - To build several games, configure each one and press **Add to queue**. **Run queue** builds them in order using the options and destination each entry had when you added it. A failed build leaves a result in the list and the next one starts. **Stop queue** cancels the active build and leaves the waiting entries ready to run again. The list lasts until you close the Builder.
+   - **Settings → Storage → Parallel SD builds** is on by default. Two SD jobs can compile at once and share the compiler thread budget. Each card receives one copy at a time, and other jobs can compile while the card is busy. Turn the setting off to build in sequence.
+   - Use **Builds → History → Details → Save log** to export the saved output from a finished or failed build, including after a queue moves on.
 7. Put the card in your Wii U. Launch a complete Homebrew WUHB from the Aroma Menu, or install WUP output with **WUP Installer GX2**. Keep the existing install and save. If a rebuild changes the title ID, install it separately and transfer a backup of the old save before removing the old install. See [Native WUP updates](#native-wup-updates).
 
 **Games** in the bar on the left holds the games you picked before and the **Compatibility List**. **Help** covers what you need, app updates, and the light and dark themes.
@@ -87,7 +89,9 @@ when moving a base build to another PC. New full WUPs also embed the
 manifest as recovery data. Launching the installed title with a writable SD card
 copies a missing file to `SD:/3DS2U/base-manifests/`. Its filename contains the
 Wii U title ID and UTC build time, so a new build leaves earlier recovery copies
-available. An unavailable or read-only card leaves launch behavior unchanged.
+available. Sending a full WUP over FTP also publishes its validated sidecar to
+`SD:/3DS2U/base-manifests/`; this lets **Update all from SD or FTP** find it later.
+An unavailable or read-only card leaves launch behavior unchanged.
 
 The PC checks the selected 3DS update/DLC versions and the resulting game assets,
 including applied mods, against that base. Changes require a full base rebuild.
@@ -247,7 +251,7 @@ Windows 10 or 11 for now (Linux is planned):
   - The look is a console launcher's (2.1): frosted glass over soft drifting colour (the open game's art blurred behind it), a bar on top with the page and the time, a dock of the pages at the bottom, and a ring from cyan to pink round what's chosen. Your games shows big rows or tiles. Every press plays a short click and a calm ambient loop plays behind the window: `sounds.py` makes them from sine waves (no recorded sound comes with the app), keeps them as WAV files beside the settings, and mixes them into one waveOut stream of its own, as the app carries no Qt Multimedia. Settings switches each and sets how loud.
   - How the window is drawn (Settings > Graphics): Qt draws on the window's own thread (`QSG_RENDER_LOOP=basic`), as its render thread left a white window with some AMD drivers (an RX 580). Automatic is Direct3D 11; then OpenGL; then Safe, Qt's software painter, which always has light effects (no blur, shadows, masks or drifting colour; Light effects switches them off in the others too). A start whose window draws nothing in 10 s starts the app again in the next mode, and a start that never drew moves the next one on (`gui.starting_mode`). A variable set by hand (`QSG_RHI_BACKEND`, `QT_QUICK_BACKEND`, `QSG_RENDER_LOOP`) is left as it is. Every card starts in automatic. For a PC whose window stays white (players' AMD cards showed a white, "Not Responding" window), `3DS2U (safe mode).exe`, a copy of the app beside it (make_app.py), always starts in Safe (app.py). window.log has its first line, and the main graphics card, before Qt starts; if no frame comes in 15 s, faulthandler writes every thread's stack into it.
   - `window.log` beside the settings (`%APPDATA%Dii U Builder`) says which Windows, Qt, screens and graphics card, the API the window is drawn with, Qt's warnings and errors, and a crash's traceback, with the user's own folder written as `%USERPROFILE%`. Settings > Graphics > Open the log shows it; a problem report asks for it.
-  - Files dropped on the window open a game, or go with the open one (an update, DLC, or a mod as a `.zip` or folder). **Scan a folder** adds every game in a folder to Your games. What's chosen for a game (update, DLC, mod, language, art, sound, save) comes back when it's opened again.
+  - Files dropped on the window open a game, or go with the open one (an update, DLC, or a mod as a `.zip` or folder). **Scan a folder** adds every game in a folder to Your games. Each game row or tile has its own build-format selector; **Build** uses that saved choice. Home, End, Page Up and Page Down jump or page through a long library, and the scrollbar is visible while it overflows. **Update all from SD or FTP** matches each library game by its exact native WUP ID to one valid `.base.json` in `install/` or `3DS2U/base-manifests/`; ambiguous or invalid manifests are skipped rather than guessed. With FTP selected, a full WUP upload sends its validated manifest into `3DS2U/base-manifests/` too. What's chosen for a game (update, DLC, mod, language, art, sound, save) comes back when it's opened again.
   - A build that ends while the window isn't in front shows a Windows notification (Settings). The compatibility list is fetched again from this repository's main branch (`builder/compat.json`) by a released app, and on **Check now**; it's kept beside the settings for that app version.
   - The Saves tab edits the save brought along (`saveedit.py`): Edit copies it once into the Builder's own folder (`saves/<title id>/current` beside the settings), and every change goes to that copy, never to the player's Checkpoint or JKSM folder. Before each change the whole copy is backed up (the last 20 are kept, and any can be restored). A file can be replaced or saved elsewhere; a value at an offset read and written as an 8-, 16- or 32-bit little-endian number; the bytes shown as hex a page at a time and searched for text (ASCII or UTF-16) or bytes. **Export for 3DS** writes a dated folder Checkpoint restores. Fields for a particular game's save aren't known yet.
   - The Look and sound tab's **Game's jingle** takes the game's own HOME Menu jingle out of its banner (`jingle.py`: the CBMD's CWAV, PCM or DSP-ADPCM) as its start-up sound, and ▶ plays a start-up sound on the PC. **More choices** shows SteamGridDB's banners for the game (with a key), GameTDB's cover and libretro's title screen to pick from (`covers.banner_choices`).
@@ -372,8 +376,20 @@ To open the WUHB from 3DS HOME, run Aroma with RPXLoadingModule loaded.
 HOME opens the original SD bundle through Aroma, which selects the same
 save location as a launch from the Wii U Menu. Testing this handoff in
 Cemu requires Aroma module linking and the WUHB-aware launch handoff in
-the 3DS2U development build of Cemu. Standalone Nintendo 3DS
-homebrew executables (`.3dsx`) require a separate Builder input path.
+the 3DS2U development build of Cemu. Builder accepts Nintendo 3DS
+homebrew as `.3dsx` or compatible `.cia` input. For `.3dsx`, it relocates
+the executable and uses embedded icon and RomFS data when available.
+For an installed WUP, **WUP update + SD shaders** packages the runtime update
+and stages a separate shader pack under `3DS2U/inbox`. Use the manifest for the
+exact installed base. Builder preserves the installed module’s recorded execution
+mode and uses the classic ABI for legacy factory modules. The shader pack follows
+the console’s existing shader storage preference.
+
+Builder can reuse compiled programs from shader packs on a mounted SD card
+or over FTP. It checks the pack digest and matches the shader stage, source,
+and compiler before reusing a program. The console records a receipt under
+`3DS2U/shader-receipts` after a successful import.
+
 Binary-only exports skip shader compilation; shader-only exports skip game-code
 compilation. Partial exports contain no ROM assets and require an existing WUHB.
 The included **Homebrew import guide** explains the companion release layout,

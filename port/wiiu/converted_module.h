@@ -23,6 +23,7 @@ struct ConverterHost {
     double (*sqrt_double)(double);
     void (*probe_vram_write)(u32 address, u32 size);
     void (*track_vram_write)(u32 address, u32 size, int beginning);
+    void (*probe_dsp_read)(u32 address, u32 size);
 };
 
 struct ConverterModule {

@@ -235,7 +235,13 @@ namespace BuilderWindow
             root.Children.Add(frame);
             var top = TopBar();
             frame.Children.Add(top);
-            pageScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+            pageScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Visible, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false };
+            pageScroll.PreviewMouseWheel += (s, e) =>
+            {
+                if (page != "games") return;
+                pageScroll.ScrollToVerticalOffset(pageScroll.VerticalOffset - e.Delta * 1.8);
+                e.Handled = true;
+            };
             pageHost = new ContentControl { Focusable = false, IsTabStop = false };
             pageScroll.Content = pageHost;
             Grid.SetRow(pageScroll, 1);
@@ -562,6 +568,14 @@ namespace BuilderWindow
             {
                 if (e.Key == Key.Escape) { if (wizardOpen) EndWizard(); else CloseOverlay(); e.Handled = true; }
                 return;
+            }
+            if (page == "games" && !(Keyboard.FocusedElement is System.Windows.Controls.TextBox)
+                && !(Keyboard.FocusedElement is System.Windows.Controls.ComboBox))
+            {
+                if (e.Key == Key.Home) { pageScroll.ScrollToTop(); e.Handled = true; return; }
+                if (e.Key == Key.End) { pageScroll.ScrollToBottom(); e.Handled = true; return; }
+                if (e.Key == Key.PageUp) { pageScroll.PageUp(); e.Handled = true; return; }
+                if (e.Key == Key.PageDown) { pageScroll.PageDown(); e.Handled = true; return; }
             }
             if (e.Key == Key.O && Keyboard.Modifiers == ModifierKeys.Control && !IsBusy())
             {

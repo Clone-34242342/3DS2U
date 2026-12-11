@@ -131,10 +131,12 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(list(inbox.iterdir()), [])
 
         (game / 'code.bin').write_bytes(b'code.bin')
-        exported = pipeline.export_launcher_update(self.root, game, inputs, 'save', module=module, shaders=shaders, base=base)
+        exported = pipeline.export_launcher_update(self.root, game, inputs, 'usb', module=module, shaders=shaders, base=base)
         manifests = [json.loads((package / 'manifest.json').read_text()) for package in exported]
         self.assertEqual({m['kind'] for m in manifests}, {'module', 'shaders'})
         self.assertEqual({p for p in inbox.iterdir()}, set(exported))
+        shader_package = next(p for p in exported if p.name.startswith('shaders-'))
+        self.assertFalse((shader_package / 'config.json').exists())
 
     def test_preserved_programs_and_effective_content_have_distinct_hashes(self):
         from types import SimpleNamespace
@@ -292,7 +294,7 @@ EXE = '.exe'
 MEASURE = MEASURE_CONSOLE = False
 CRO_BASE = '08000000'
 context = threading.local()
-def Game(name, directory):
+def Game(name, directory, *, allow_session_states=True, save_states=False):
     return SimpleNamespace(dir=directory, mode='abi', extra_functions=directory + '/functions.txt', upstream_functions=None)
 def prepare_vertex_logs(*args): pass
 def build_shadergen(*args): return 'unused'
@@ -369,8 +371,10 @@ MEASURE = MEASURE_CONSOLE = False
 CRO_BASE = '08000000'
 context = threading.local()
 class Game:
-    def __init__(self, name, directory):
+    def __init__(self, name, directory, *, allow_session_states=True, save_states=False):
         self.dir, self.mode, self.mixed_called = directory, 'safe', False
+        self.allow_session_states = allow_session_states
+        if save_states: self.mode = 'resumable'
         self.extra_functions = directory + '/functions.txt'
         self.upstream_functions = os.path.dirname(BIN.rstrip(os.sep)) + '/upstream.txt'
         self.pipelines = 'upstream pipelines'
@@ -435,13 +439,13 @@ def build_shaders(g, args):
                 argv += (['--mixed'] if explicit else []) + (['--mod', 'mod.zip'] if changed else [])
                 module_base = number == len(cases) - 1
                 if module_base:
-                    argv += ['--module-base']
+                    argv += ['--module-base', '--save-states']
                 with ExitStack() as stack:
                     for owner, name, value in ((pipeline, 'ROOT', str(engine)), (pipeline, 'WORK', str(engine)),
                             (pipeline, 'BUILD', str(build)), (pipeline, 'WORK_GAMES', str(build / 'builder_work')),
                             (pipeline, 'ARCHIVES', str(build / 'archives')), (pipeline.sys, 'argv', argv), (pipeline.sys, 'platform', 'win32')):
                         stack.enter_context(mock.patch.object(owner, name, value))
-                    for owner, name, value in ((pipeline, 'profile_for', profile), (pipeline.user_files, 'check_otp', None),
+                    for owner, name, value in ((pipeline, 'profile_for', dict(profile, mixed=False) if module_base else profile), (pipeline.user_files, 'check_otp', None),
                             (pipeline.dumps, 'have_system_archives', True), (pipeline.dumps, 'archives_named', []),
                             (pipeline.dumps, 'add_update', {'program_id': 'synthetic'}), (pipeline.shaderlogs, 'restore', (0, 0)),
                             (pipeline.shutil, 'disk_usage', mock.Mock(free=1 << 40))):
@@ -455,13 +459,24 @@ def build_shaders(g, args):
                     retained = stack.enter_context(mock.patch.object(pipeline, 'package_conversion_inputs'))
                     stack.enter_context(mock.patch.object(pipeline, 'pack_wup'))
                     commands = stack.enter_context(mock.patch.object(pipeline.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '')))
+                    if number == 0:
+                        stack.enter_context(mock.patch.object(game, 'title_id', 0x0004000000030800))
+                        stack.enter_context(mock.patch.object(game, 'unique', 0x00030800))
+                        hints = mock.Mock(return_value=32)
+                        loader = stack.enter_context(mock.patch.object(
+                            pipeline, 'tool', return_value=types.SimpleNamespace(write_hints=hints)))
                     pipeline.main()
+                    if number == 0:
+                        loader.assert_called_once_with('mk7_romfs_hints')
+                        hints.assert_called_once()
                     built = pipeline.sys.modules['build3ds'].built
                     self.assertEqual(built.mixed_called, mixed)
                     expected_flags = '-DRECOMP_MODULES' if module_base else '-DRECOMP_PRECOMPILED_SHADERS_ONLY' if cold else None
                     self.assertEqual(built.runtime_flags, expected_flags)
                     self.assertEqual(built.module_runtime, module_base)
                     if module_base:
+                        self.assertEqual(built.mode, 'resumable')
+                        self.assertFalse(built.allow_session_states)
                         retained.assert_called_once()
                         self.assertEqual((Path(built.out) / 'title/content/converter-factory.rpl').read_bytes(), b'factory module')
                     self.assertTrue(built.pc_shaders_built)

@@ -183,3 +183,9 @@ When syncing 3DS2U with 3Dii U, fetch upstream main and check
 Creeper Boy's open pull requests for changes we can use. Prefer 3DS2U's
 existing behavior when implementations overlap. Review the combined
 result and run the relevant Builder and runtime checks before packaging.
+
+## Verify changes in the shipped build
+
+For a user-facing feature, trace the setting from each supported GUI through the Builder job and into the generated artifact. Add a regression check at the boundary where the feature could be lost. For an in-game feature, check the compiled runtime and game module together, since the running title may select a different module from the one in the package.
+
+Before handing off a release or hardware test, build from the intended checkout, record its revision and any local changes, and exercise the affected path in the actual packaged executable or emitted game. Report which artifact and platform passed and identify any hardware checks still outstanding. For an update, verify both the installed base identity and the update path that the running title will use.

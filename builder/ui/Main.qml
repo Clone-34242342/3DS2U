@@ -306,7 +306,15 @@ ApplicationWindow {
         contentHeight: col.implicitHeight + 40
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: pg.contentHeight > pg.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+        flickDeceleration: 4200
+        maximumFlickVelocity: 8500
+        ScrollBar.vertical: ScrollBar {
+            objectName: pg.objectName === "gamesPage" ? "gamesScrollBar" : "pageScrollBar"
+            policy: pg.contentHeight > pg.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            width: 18
+            background: Rectangle { radius: 9; color: pal.track; opacity: 0.55 }
+            contentItem: Rectangle { radius: 9; color: parent.pressed ? pal.ring2 : pal.accent; opacity: parent.active ? 0.95 : 0.68 }
+        }
         ColumnLayout {
             id: col
             width: Math.min(1160, pg.width - (win.narrow ? 40 : 80))
@@ -637,11 +645,33 @@ ApplicationWindow {
             // ---------------- your games
             Page {
                 id: gamesPage
+                objectName: "gamesPage"
                 anchors.fill: parent
                 visible: win.page === "games"
                 property string query: ""
                 property bool listMode: app.libraryList
                 readonly property var shown: app.library.slice().reverse().filter(g => !query || g.name.toLowerCase().indexOf(query.toLowerCase()) >= 0)
+                Shortcut { sequence: "Home"; context: Qt.WindowShortcut; enabled: win.page === "games" && !gamesSearch.activeFocus && !gamesFtpAddress.activeFocus; onActivated: gamesPage.contentY = 0 }
+                Shortcut { sequence: "End"; context: Qt.WindowShortcut; enabled: win.page === "games" && !gamesSearch.activeFocus && !gamesFtpAddress.activeFocus; onActivated: gamesPage.contentY = Math.max(0, gamesPage.contentHeight - gamesPage.height) }
+                Shortcut { sequence: "PgUp"; context: Qt.WindowShortcut; enabled: win.page === "games" && !gamesSearch.activeFocus && !gamesFtpAddress.activeFocus; onActivated: gamesPage.contentY = Math.max(0, gamesPage.contentY - gamesPage.height * 0.9) }
+                Shortcut { sequence: "PgDown"; context: Qt.WindowShortcut; enabled: win.page === "games" && !gamesSearch.activeFocus && !gamesFtpAddress.activeFocus; onActivated: gamesPage.scrollLibrary(gamesPage.height * 0.9) }
+                function scrollLibrary(delta) {
+                    contentY = Math.max(0, Math.min(contentHeight - height, contentY + delta))
+                }
+                WheelHandler {
+                    target: null
+                    acceptedDevices: PointerDevice.Mouse
+                    onWheel: event => {
+                        const delta = event.pixelDelta.y || event.angleDelta.y * 1.8
+                        if (!delta) {
+                            event.accepted = false
+                            return
+                        }
+                        gamesPage.cancelFlick()
+                        gamesPage.scrollLibrary(-delta)
+                        event.accepted = true
+                    }
+                }
                 UpdateCard { }
                 Panel {
                     padding: 14
@@ -649,6 +679,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 8
                         TextField {
+                            id: gamesSearch
                             width: 190; height: 44
                             placeholderText: tr("Search games")
                             Accessible.name: tr("Search games")
@@ -670,6 +701,49 @@ ApplicationWindow {
                         Btn { text: "☰"; tone: "chip"; selected: gamesPage.listMode; accessibleName: tr("Show as a list"); onClicked: app.setLibraryList(true) }
                     }
                 }
+                Panel {
+                    padding: 14
+                    title: tr("Destination")
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        enabled: !win.busy && !app.bulkScanning
+                        Btn { text: tr("SD card"); tone: "chip"; selected: app.target === "card"; onClicked: app.setTarget("card") }
+                        Btn { text: tr("Wii U FTP"); tone: "chip"; selected: app.target === "wiiu"; onClicked: app.setTarget("wiiu") }
+                        TextField {
+                            id: gamesFtpAddress
+                            visible: app.target === "wiiu"
+                            width: 160; height: 40
+                            text: app.wiiuAddress
+                            placeholderText: "192.168.1.23"
+                            Accessible.name: tr("The Wii U's address")
+                            color: pal.text; placeholderTextColor: pal.muted
+                            background: Rectangle { radius: 8; color: pal.panel2; border.color: parent.activeFocus ? pal.accent : pal.line }
+                            onEditingFinished: app.setWiiuAddress(text)
+                        }
+                        Btn { visible: app.target === "wiiu"; compact: true; text: tr("Find Wii U"); onClicked: app.findWiiu() }
+                        Btn {
+                            visible: app.target === "wiiu"
+                            compact: true; text: tr("Test")
+                            accessibleName: tr("Test the connection to the Wii U")
+                            onClicked: { app.setWiiuAddress(gamesFtpAddress.text); app.testWiiu() }
+                        }
+                        Btn {
+                            text: app.bulkScanning ? tr("Finding base manifests...") : tr("Update all from SD or FTP")
+                            enabled: app.target === "card" || app.target === "wiiu"
+                            onClicked: {
+                                if (app.target === "wiiu" && gamesFtpAddress.text !== app.wiiuAddress)
+                                    app.setWiiuAddress(gamesFtpAddress.text)
+                                app.massUpdateGames()
+                            }
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: app.target === "wiiu" && app.wiiuState ? tr(app.wiiuState) : app.destText
+                        color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
+                    }
+                }
                 // the list: a big row of glass a game, the one under the mouse ringed
                 ColumnLayout {
                     visible: gamesPage.listMode
@@ -681,7 +755,7 @@ ApplicationWindow {
                             id: row
                             required property var modelData
                             Layout.fillWidth: true
-                            implicitHeight: 116
+                            implicitHeight: 142
                             HoverHandler { id: rowHover }
                             Glass { anchors.fill: parent; radius: 26; strong: rowHover.hovered || row.modelData.current }
                             Ring { radius: 26; visible: rowHover.hovered || row.modelData.current }
@@ -719,6 +793,22 @@ ApplicationWindow {
                                     Label { anchors.verticalCenter: parent.verticalCenter; text: row.modelData.lastOk ? "♛" : "◇"; color: row.modelData.lastOk ? "#e8b923" : pal.muted; font.pixelSize: 20 }
                                 }
                                 Bar { width: parent.width; value: row.modelData.lastOk ? 1 : row.modelData.status === "Plays" || row.modelData.status === "Complete" ? 0.66 : 0.12 }
+                                ComboBox {
+                                    width: parent.width
+                                    property var formats: [
+                                        { key: "wup", label: tr("WUP install") },
+                                        { key: "wup-update-sd", label: tr("WUP update + SD shaders") },
+                                        { key: "wup-update", label: tr("WUP update") },
+                                        { key: "homebrew", label: tr("Homebrew") },
+                                        { key: "launcher-module", label: tr("SD update · Binary") },
+                                        { key: "launcher-both", label: tr("SD update · Both") }
+                                    ]
+                                    model: formats.map(format => format.label)
+                                    currentIndex: formats.findIndex(format => format.key === row.modelData.outputFormat)
+                                    enabled: !win.busy
+                                    Accessible.name: tr("Build as") + ": " + row.modelData.name
+                                    onActivated: index => app.setGameBuildFormat(row.modelData.path, formats[index].key)
+                                }
                                 Row {
                                     anchors.right: parent.right
                                     spacing: 6
@@ -786,6 +876,22 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     text: tr("Newer Builder: build again for its fixes")
                                     color: pal.accentText; font.pixelSize: 12; font.weight: Font.DemiBold; wrapMode: Text.WordWrap
+                                }
+                                ComboBox {
+                                    Layout.fillWidth: true
+                                    property var formats: [
+                                        { key: "wup", label: tr("WUP install") },
+                                        { key: "wup-update-sd", label: tr("WUP update + SD shaders") },
+                                        { key: "wup-update", label: tr("WUP update") },
+                                        { key: "homebrew", label: tr("Homebrew") },
+                                        { key: "launcher-module", label: tr("SD update · Binary") },
+                                        { key: "launcher-both", label: tr("SD update · Both") }
+                                    ]
+                                    model: formats.map(format => format.label)
+                                    currentIndex: formats.findIndex(format => format.key === modelData.outputFormat)
+                                    enabled: !win.busy
+                                    Accessible.name: tr("Build as") + ": " + modelData.name
+                                    onActivated: index => app.setGameBuildFormat(modelData.path, formats[index].key)
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 6
@@ -883,7 +989,6 @@ ApplicationWindow {
                                 { key: "wup-update", label: tr("WUP update") },
                                 { key: "homebrew", label: tr("Homebrew") },
                                 { key: "launcher-module", label: tr("SD update · Binary") },
-                                { key: "launcher-shaders", label: tr("SD update · Shaders") },
                                 { key: "launcher-both", label: tr("SD update · Both") }
                             ].filter(format => !app.homeMenu || format.key !== "wup-update")
                             property var keys: formats.map(format => format.key)
@@ -907,7 +1012,11 @@ ApplicationWindow {
                             text: gamePage.destinationOpen ? tr("Close") : tr("Choose")
                             accessibleName: gamePage.destinationOpen ? tr("Close") : tr("Choose destination")
                             enabled: !win.busy
-                            onClicked: gamePage.destinationOpen = !gamePage.destinationOpen
+                            onClicked: {
+                                gamePage.destinationOpen = !gamePage.destinationOpen
+                                if (gamePage.destinationOpen && gamePage.supportsFtp && !app.wiiuAddress)
+                                    app.findWiiu()
+                            }
                         }
                     }
                     ColumnLayout {
@@ -958,6 +1067,8 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        Btn { visible: gamePage.supportsFtp; compact: true; text: tr("Find Wii U over FTP"); onClicked: app.findWiiu() }
+                        Label { visible: gamePage.supportsFtp && app.wiiuState.length > 0; Layout.fillWidth: true; text: app.wiiuState; color: pal.muted; wrapMode: Text.WordWrap }
                     }
                     SRow {
                         visible: app.homeMenu
@@ -1336,6 +1447,16 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     spacing: 8
                                     SRow {
+                                        visible: !app.homeMenu && (app.outputFormat === "wup" || (app.outputFormat === "homebrew" && app.homebrewParts === "full"))
+                                        title: tr("Save states")
+                                        sub: tr("Add Save State and Load State to the in-game menu.")
+                                        CheckBox {
+                                            checked: app.saveStates
+                                            enabled: !app.building
+                                            onToggled: app.setSaveStates(checked)
+                                        }
+                                    }
+                                    SRow {
                                         visible: app.outputFormat !== "launcher-shaders" && (app.outputFormat !== "homebrew" || app.homebrewParts !== "shaders")
                                         title: tr("Shader compilation")
                                         sub: tr("The PC precompiles known shaders. The Wii U can compile supported shaders missing from the build.")
@@ -1357,9 +1478,9 @@ ApplicationWindow {
                                         visible: app.outputFormat === "wup-update"
                                         title: tr("WUP update contents")
                                         ComboBox {
-                                            model: [tr("Binary only"), tr("Binary + shaders")]
-                                            currentIndex: app.wupUpdateParts === "binary" ? 0 : 1
-                                            onActivated: index => app.setWupUpdateParts(index === 0 ? "binary" : "both")
+                                            model: [tr("Binary only"), tr("WUP update + SD shaders"), tr("Binary + shaders")]
+                                            currentIndex: ["binary", "binary-sd", "both"].indexOf(app.wupUpdateParts)
+                                            onActivated: index => app.setWupUpdateParts(["binary", "binary-sd", "both"][index])
                                         }
                                     }
                                     SRow {
@@ -1462,7 +1583,7 @@ ApplicationWindow {
                     Label { visible: app.view === "building"; text: app.detail; color: pal.muted; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
                     Label {
                         visible: app.view === "building" && app.notify
-                        text: tr("You get a Windows notification when it ends, also with the window minimised.")
+                        text: tr("Builder can notify you when the build finishes.")
                         color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
                     }
                     Flow {
@@ -1493,11 +1614,11 @@ ApplicationWindow {
                             required property int index
                             title: modelData.name
                             sub: tr(modelData.status) + (modelData.detail ? " · " + modelData.detail : "")
-                            dot: modelData.status === "Done" || modelData.status === "Building" ? "ok" : modelData.status === "Failed" ? "bad" : "idle"
+                            dot: modelData.status === "Done" || modelData.status === "Building" || modelData.status === "Uploading" ? "ok" : modelData.status === "Failed" ? "bad" : "idle"
                             Btn {
                                 compact: true; text: tr("Remove"); tone: "danger"
                                 accessibleName: "Remove " + modelData.name + " from the queue"
-                                visible: modelData.status === "Queued"
+                                visible: modelData.status === "Queued" || modelData.status === "Ready to send"
                                 enabled: !win.busy
                                 onClicked: app.removeQueued(index)
                             }
@@ -1527,6 +1648,7 @@ ApplicationWindow {
                                  + (modelData.dest ? " · " + modelData.dest : "") + (modelData.ok ? "" : "\n" + modelData.detail)
                             dot: modelData.ok ? "ok" : "bad"
                             Btn { compact: true; text: tr("Open folder"); visible: modelData.ok; onClicked: app.openHistoryFolder(index) }
+                            Btn { compact: true; text: tr("Details"); onClicked: app.showHistoryDetails(index) }
                             Btn { compact: true; text: tr("Report a problem"); tone: "ghost"; visible: !modelData.ok; onClicked: app.reportProblem(index) }
                             Btn { compact: true; text: tr("Build again"); accessibleName: tr("Build again") + ": " + modelData.name; enabled: !win.busy && !win.missingFiles; onClicked: app.rebuildGame(modelData.path) }
                         }
@@ -1863,6 +1985,7 @@ ApplicationWindow {
                                 onEditingFinished: app.setWiiuAddress(text)
                             }
                             Btn { compact: true; text: tr("Test"); accessibleName: tr("Test the connection to the Wii U"); onClicked: { app.setWiiuAddress(wiiuField.text); app.testWiiu() } }
+                            Btn { compact: true; text: tr("Find Wii U"); onClicked: app.findWiiu() }
                         }
                         Label { visible: app.wiiuState.length > 0; Layout.fillWidth: true; text: tr(app.wiiuState); color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
                     }
@@ -1874,6 +1997,10 @@ ApplicationWindow {
                             title: tr("Build folder"); sub: app.buildText
                             Btn { compact: true; text: tr("Folder"); accessibleName: "Choose a folder for building games"; enabled: !app.building; onClicked: app.chooseBuild() }
                             Btn { compact: true; text: tr("Default"); accessibleName: "Build in the usual folder"; visible: app.buildCustom; enabled: !app.building; onClicked: app.defaultBuild() }
+                        }
+                        SRow {
+                            title: tr("Parallel SD builds")
+                            Btn { compact: true; text: app.parallelBuilds ? tr("On") : tr("Off"); enabled: !win.busy; onClicked: app.setParallelBuilds(!app.parallelBuilds) }
                         }
                     }
                     Panel {

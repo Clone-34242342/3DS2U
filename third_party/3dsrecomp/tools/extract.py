@@ -19,7 +19,6 @@ import struct
 import sys
 import zlib
 
-import ctrcrypto
 
 MU = 0x200
 
@@ -152,7 +151,7 @@ HB_STACK = 0x100000  # the launcher's process stack is large; libctru's __stacks
 def page(n): return (n + 0xFFF) & ~0xFFF
 
 
-def extract_3dsx(d, outdir, name, argv0):
+def extract_3dsx(d, outdir, name, argv0, *, unpack_romfs=True):
     hsize, rsize, ver, flags, csize, rosize, dsize, bss = struct.unpack_from('<HHIIIIII', d, 4)
     smdh_off = smdh_size = fs_off = 0
     if hsize > 32:
@@ -233,7 +232,8 @@ def extract_3dsx(d, outdir, name, argv0):
         with open(os.path.join(outdir, 'romfs.bin'), 'wb') as f:
             f.write(img)
         info['romfs_size'] = len(img)
-        info['romfs_files'] = extract_romfs_files(img, os.path.join(outdir, 'romfs'))
+        if unpack_romfs:
+            info['romfs_files'] = extract_romfs_files(img, os.path.join(outdir, 'romfs'))
     return info
 
 
@@ -246,18 +246,19 @@ def main():
     UNPACK = '--no-unpack' not in sys.argv
 
     def opt(name): return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
-    keys = ctrcrypto.Keys(opt('--boot9'), opt('--keys'))
     os.makedirs(outdir, exist_ok=True)
     with open(src, 'rb') as fh:
         if fh.read(4) == b'3DSX':
             name = os.path.basename(src)
             argv0 = sys.argv[sys.argv.index('--argv0') + 1] if '--argv0' in sys.argv else 'sdmc:/3ds/' + name
             fh.seek(0)
-            info = extract_3dsx(fh.read(), outdir, os.path.splitext(name)[0], argv0)
+            info = extract_3dsx(fh.read(), outdir, os.path.splitext(name)[0], argv0, unpack_romfs=UNPACK)
             with open(os.path.join(outdir, 'info.json'), 'w') as o:
                 json.dump(info, o, indent=2)
             print(json.dumps(info, indent=2))
             return
+        import ctrcrypto
+        keys = ctrcrypto.Keys(opt('--boot9'), opt('--keys'))
         fh.seek(0)
         head = fh.read(0x200)
         ncch_off = 0

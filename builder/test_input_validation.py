@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -50,6 +51,59 @@ class TestInputValidation(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
+
+    def test_3dsx_without_romfs_extracts_and_truncated_header_fails(self):
+        source = self.root / 'Test app.3dsx'
+        payload = b'3DSX' + struct.pack('<HHIIIIII', 32, 8, 0, 0, 4, 4, 4, 0) + bytes(36)
+        source.write_bytes(payload)
+        output = self.root / 'unpacked'
+        output.mkdir()
+        dump = dumps.Dump(source)
+        with dump.f:
+            self.assertEqual(dump.read_names().name, 'Test app')
+            self.assertFalse(dump.encrypted())
+            info = dumps.extract_program(dump, str(output))
+            self.assertEqual(int(info['program_id'], 16), dump.title_id)
+            self.assertTrue(dumps.is_romfs(output / 'romfs.bin'))
+        source.write_bytes(payload[:-1])
+        with self.assertRaisesRegex(dumps.DumpError, 'truncated'):
+            dumps.Dump(source)
+
+    def test_entry_finder_follows_bounded_halfword_switch(self):
+        code = bytearray(0x1004)
+        header = bytearray(0x40)
+        struct.pack_into('<I', header, 0x18, 0x1000)
+        struct.pack_into('<I', code, 0x20, 0xE59F7058)  # ldr r7, table pointer
+        struct.pack_into('<5I', code, 0x40,
+                         0xE35A0001, 0x8A000020, 0xE08A300A, 0xE19730B3, 0xE08FF103)
+        struct.pack_into('<I', code, 0x80, 0x101000)
+        struct.pack_into('<2H', code, 0x1000, 6, 9)
+        for target in (0x70, 0x7C):
+            struct.pack_into('<I', code, target, 0xE3A03000)  # mov r3, #0
+        (self.root / 'code.bin').write_bytes(code)
+        (self.root / 'exheader.bin').write_bytes(header)
+        finder = Path(__file__).resolve().parents[1] / 'tools/find_entries.py'
+        subprocess.run([sys.executable, str(finder), str(self.root), '--write'],
+                       check=True, capture_output=True)
+        self.assertEqual((self.root / 'functions.txt').read_text().splitlines(),
+                         ['0x00100070', '0x0010007c'])
+
+    def test_entry_finder_follows_unrolled_arm_division(self):
+        code = bytearray(0x1000)
+        header = bytearray(0x40)
+        struct.pack_into('<I', header, 0x18, len(code))
+        struct.pack_into('<4I', code, 0x100, 0x10822082, 0xE3A00000, 0x108FF102, 0xE320F000)
+        for step in range(32):
+            shift = (31 - step) << 7
+            struct.pack_into('<3I', code, 0x110 + step * 12,
+                             0xE1530001 | shift, 0xE0A00000, 0x20433001 | shift)
+        (self.root / 'code.bin').write_bytes(code)
+        (self.root / 'exheader.bin').write_bytes(header)
+        finder = Path(__file__).resolve().parents[1] / 'tools/find_entries.py'
+        subprocess.run([sys.executable, str(finder), str(self.root), '--write'],
+                       check=True, capture_output=True)
+        self.assertEqual((self.root / 'functions.txt').read_text().splitlines(),
+                         [f'0x{0x100110 + step * 12:08x}' for step in range(32)])
 
     def test_exefs_names(self):
         cases = (([b'../guard'], 'invalid'), ([b'g\\ard'], 'invalid'), ([b'x:stream'], 'invalid'),

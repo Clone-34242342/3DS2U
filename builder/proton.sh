@@ -23,6 +23,9 @@ fi
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam"
 export STEAM_COMPAT_DATA_PATH=${THREEDII_PROTON_DATA:-"${XDG_DATA_HOME:-$HOME/.local/share}/3dii-u-builder/proton"}
 export SteamAppId=0 SteamGameId=0
+export THREEDII_HOST_HOME="$HOME"
+export THREEDII_HOST_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export THREEDII_HOST_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 mkdir -p -- "$STEAM_COMPAT_DATA_PATH"
 # Qt imports Windows' icuuc.dll name; Proton supplies the same exports in
 # icu.dll. Keep this alias in the Builder's own prefix, never in the package.

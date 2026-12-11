@@ -82,7 +82,7 @@ namespace BuilderWindow
   </Style>
 
   <ControlTemplate x:Key='thumb' TargetType='Thumb'>
-    <Border x:Name='t' CornerRadius='4' Background='{thumb}' Margin='2'/>
+    <Border x:Name='t' CornerRadius='6' Background='{thumb}' Margin='1'/>
     <ControlTemplate.Triggers>
       <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='t' Property='Background' Value='{thumbHover}'/></Trigger>
       <Trigger Property='IsDragging' Value='True'><Setter TargetName='t' Property='Background' Value='{StaticResource ring}'/></Trigger>
@@ -93,8 +93,8 @@ namespace BuilderWindow
     <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='RepeatButton'><Border Background='Transparent'/></ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style TargetType='ScrollBar'>
-    <Setter Property='Width' Value='10'/>
-    <Setter Property='MinWidth' Value='10'/>
+    <Setter Property='Width' Value='14'/>
+    <Setter Property='MinWidth' Value='14'/>
     <Setter Property='Margin' Value='0,4,3,4'/>
     <Setter Property='Template'>
       <Setter.Value>

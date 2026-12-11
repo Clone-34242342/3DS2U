@@ -94,9 +94,11 @@ namespace BuilderWindow
             ContentControl list = null;
             var search = Ui.Field(gamesQuery, tr("Search games"), 190, q => { gamesQuery = q; if (list != null) Refresh(list); });
             search.Height = 44;
-            var actions = Section(() => Line(
+            var actions = Section(() => Flow(
                 P(tr("Scan a folder"), "secondary", () => app.Call("scanFolder"), !IsBusy(), false),
                 P(tr("Scan emulator games"), "secondary", () => app.Call("scanEmulatorGames"), !IsBusy(), false),
+                P(tr("Find Wii U"), "secondary", () => app.Call("findWiiu"), !IsBusy(), false),
+                P(tr("Update all from SD or FTP"), "secondary", () => app.Call("massUpdateGames"), !IsBusy() && !app.B("bulkScanning"), false),
                 P("+ " + tr("Add game"), "primary", () => app.CallThen("chooseGame", r => { if (app.B("hasGame")) Go("game"); }), !IsBusy(), false),
                 P("▦", "chip", () => app.Call("setLibraryList", false), true, false, !app.B("libraryList")),
                 P("☰", "chip", () => app.Call("setLibraryList", true), true, false, app.B("libraryList"))), With(Busy, "libraryList"));
@@ -256,7 +258,7 @@ namespace BuilderWindow
         {
             string name = Conv.F(g, "name"), path = Conv.F(g, "path");
             bool current = Conv.FB(g, "current");
-            var tile = new Grid { Width = 200, Margin = new Thickness(0, 0, 16, 16) };
+            var tile = new Grid { Width = 200, Height = 366, Margin = new Thickness(0, 0, 16, 16) };
             var glass = Ui.Glass(26, current);
             tile.Children.Add(glass);
             var ring = new Border { CornerRadius = new CornerRadius(26), BorderBrush = Pal.Ring(true), BorderThickness = new Thickness(3), Visibility = Ui.Vis(current), IsHitTestVisible = false };
@@ -283,6 +285,13 @@ namespace BuilderWindow
             var bt = Ui.Text(BuiltText(g), 12, Conv.F(g, "lastWhen").Length > 0 && !Conv.FB(g, "lastOk") ? "dangerFg" : "muted", null, false, false);
             info.Children.Add(bt);
             if (Conv.FB(g, "stale")) info.Children.Add(Ui.Text(tr("Newer Builder: build again for its fixes"), 12, "accentText", FontWeights.SemiBold));
+            var formatKeys = new[] { "wup", "wup-update", "homebrew", "launcher-module", "launcher-both" };
+            var formatLabels = new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew"), tr("SD update · Binary"), tr("SD update · Both") };
+            var format = Ui.Combo(formatLabels, Math.Max(0, Array.IndexOf(formatKeys, Conv.F(g, "outputFormat"))),
+                                  i => app.Call("setGameBuildFormat", path, formatKeys[i]), 178);
+            format.IsEnabled = !busy;
+            format.ToolTip = tr("Build as") + ": " + name;
+            info.Children.Add(format);
             var buttons = new Grid { Margin = new Thickness(0, 8, 0, 0) };
             buttons.ColumnDefinitions.Add(new ColumnDefinition());
             buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -311,7 +320,7 @@ namespace BuilderWindow
         {
             string name = Conv.F(g, "name"), path = Conv.F(g, "path");
             bool current = Conv.FB(g, "current");
-            var row = new Grid { Height = 116, Margin = new Thickness(0, 0, 0, 14) };
+            var row = new Grid { Height = 146, Margin = new Thickness(0, 0, 0, 14) };
             var glass = Ui.Glass(26, current);
             row.Children.Add(glass);
             var ring = new Border { CornerRadius = new CornerRadius(26), BorderBrush = Pal.Ring(true), BorderThickness = new Thickness(3), Visibility = Ui.Vis(current), IsHitTestVisible = false };
@@ -335,6 +344,13 @@ namespace BuilderWindow
             var bar = Ui.Bar(Conv.FB(g, "lastOk") ? 1 : st == "Plays" || st == "Complete" ? 0.66 : 0.12);
             bar.Margin = new Thickness(0, 8, 0, 8);
             right.Children.Add(bar);
+            var formatKeys = new[] { "wup", "wup-update", "homebrew", "launcher-module", "launcher-both" };
+            var formatLabels = new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew"), tr("SD update · Binary"), tr("SD update · Both") };
+            var format = Ui.Combo(formatLabels, Math.Max(0, Array.IndexOf(formatKeys, Conv.F(g, "outputFormat"))),
+                                  i => app.Call("setGameBuildFormat", path, formatKeys[i]), 320);
+            format.IsEnabled = !busy;
+            format.ToolTip = tr("Build as") + ": " + name;
+            right.Children.Add(format);
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             var o = P(tr("Options"), "secondary", () => OpenGame(path), !busy); o.Margin = new Thickness(0, 0, 6, 0);
             var b = P(Conv.FB(g, "built") ? tr("Rebuild") : tr("Build"), "primary", () => app.Call("rebuildGame", path), !busy && !missing); b.Margin = new Thickness(0, 0, 6, 0);
@@ -454,7 +470,7 @@ namespace BuilderWindow
                     "saveText", "hasSave", "saveEditing", "saveFiles", "saveFile", "saveValue", "saveFound", "saveHex", "savePage", "savePages", "saveBackups",
                     "artStyle", "hasArt", "artUrl", "tileUrl", "icon", "gameName", "coverState", "coverChoices", "artText", "artOwn", "iconText", "hasIconArt",
                     "padArtText", "hasPadArt", "bezelText", "hasBezel", "autoBezel", "bezelUrl", "hasGameSound", "soundSet",
-                    "outputFormat", "shaderReport", "wupBaseText", "wupUpdateParts", "wupUpdateVersion", "wupBaseVersion", "homebrewParts", "cards", "target", "wiiuAddress", "destText",
+                    "outputFormat", "saveStates", "shaderReport", "wupBaseText", "wupUpdateParts", "wupUpdateVersion", "wupBaseVersion", "homebrewParts", "cards", "target", "wiiuAddress", "wiiuState", "destText",
                     "gameLanguages", "gameLanguage", "gameMenu"));
             col.Children.Add(body);
             card.Child = col;
@@ -612,9 +628,9 @@ namespace BuilderWindow
         void DestTab(StackPanel p)
         {
             var fmt = app.S("outputFormat");
-            var keys = new[] { "wup", "wup-update", "homebrew", "launcher-module", "launcher-shaders", "launcher-both" };
+            var keys = new[] { "wup", "wup-update", "homebrew", "launcher-module", "launcher-both" };
             var labels = new[] { tr("WUP install"), tr("WUP update"), tr("Homebrew"), tr("SD update · Binary"),
-                                 tr("SD update · Shaders"), tr("SD update · Both") };
+                                 tr("SD update · Both") };
             Ui.Row(p, tr("Output format"), null, null, false, Ui.Combo(labels, Array.IndexOf(keys, fmt), i => app.Call("setOutputFormat", keys[i])));
             string shaderReport = app.S("shaderReport");
             Ui.Row(p, tr("Wii U shader report"), shaderReport.Length > 0 ? shaderReport : tr("Import a capture from a slow scene"), null, true,
@@ -625,7 +641,7 @@ namespace BuilderWindow
             if (fmt == "wup-update")
             {
                 Ui.Row(p, tr("WUP update contents"), null, null, true,
-                    Ui.Combo(new[] { tr("Binary only"), tr("Binary + shaders") }, app.S("wupUpdateParts") == "binary" ? 0 : 1, i => app.Call("setWupUpdateParts", i == 0 ? "binary" : "both")));
+                    Ui.Combo(new[] { tr("Binary only"), tr("WUP update + SD shaders"), tr("Binary + shaders") }, Array.IndexOf(new[] { "binary", "binary-sd", "both" }, app.S("wupUpdateParts")), i => app.Call("setWupUpdateParts", new[] { "binary", "binary-sd", "both" }[i])));
             }
             if (fmt == "wup" || fmt == "wup-update")
             {
@@ -648,6 +664,9 @@ namespace BuilderWindow
                 Ui.Row(p, tr("Homebrew contents"), null, null, true,
                     Ui.Combo(new[] { tr("Full game"), tr("Binary only"), tr("Shaders only"), tr("Binary + shaders") }, Array.IndexOf(hk, app.S("homebrewParts")), i => app.Call("setHomebrewParts", hk[i])));
             }
+            if (!app.B("homeMenu") && (fmt == "wup" || (fmt == "homebrew" && app.S("homebrewParts") == "full")))
+                Ui.Row(p, tr("Save states"), tr("Add Save State and Load State to the in-game menu."), null, true,
+                    Ui.Toggle(app.B("saveStates"), on => app.Call("setSaveStates", on), tr("Save states")));
             var target = app.S("target");
             foreach (var c in app.L("cards"))
             {
@@ -657,7 +676,8 @@ namespace BuilderWindow
             }
             if (app.L("cards").Length == 0) { var t = Ui.Text(tr("No SD card found. Put one in, then look again."), 13, "muted"); t.Margin = new Thickness(0, 8, 0, 0); p.Children.Add(t); }
             p.Children.Add(Choice(tr("Straight to the Wii U, over the network"), app.S("wiiuAddress").Length > 0 ? tr("Wii U at") + " " + app.S("wiiuAddress") + " · ftpiiu" : tr("Set the Wii U's address in Settings"),
-                                  target == "wiiu", () => app.Call("setTarget", "wiiu"), P(tr("Settings"), "secondary", () => Go("settings"))));
+                                  target == "wiiu", () => app.Call("setTarget", "wiiu"), P(tr("Find Wii U"), "secondary", () => app.Call("findWiiu"))));
+            if (app.S("wiiuState").Length > 0) p.Children.Add(Ui.Text(tr(app.S("wiiuState")), 12, "muted"));
             p.Children.Add(Choice(tr("A folder on this PC"), null, target == "folder", () => app.Call("setTarget", "folder"), P(tr("Choose folder"), "secondary", () => app.Call("chooseFolder"))));
             var dest = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
             var again = P(tr("Look again"), "secondary", () => app.Call("refreshCards"));
@@ -845,6 +865,7 @@ namespace BuilderWindow
                     var path = Conv.F(h, "path");
                     Ui.Row(c, Conv.F(h, "name"), sub, ok ? "ok" : "bad", i > 0,
                            Visible(P(tr("Open folder"), "secondary", () => app.Call("openHistoryFolder", index)), ok),
+                           P(tr("Details"), "secondary", () => app.Call("showHistoryDetails", index)),
                            Visible(P(tr("Report a problem"), "ghost", () => app.Call("reportProblem", index)), !ok),
                            Visible(P(tr("How did it play?"), "ghost", () => OpenPlayReport(index, Conv.F(h, "name"))), ok),
                            P(tr("Build again"), "secondary", () => app.Call("rebuildGame", path), !busy && !missing));
@@ -1153,7 +1174,7 @@ namespace BuilderWindow
                 var c = Ui.Panel(h, tr("Wii U on the network"), tr("Games can go straight to the Wii U's SD card. On the Wii U: Aroma with the ftpiiu plugin on (L + D-Pad Down + Minus opens the plugin menu). Its address is shown there."));
                 var field = Ui.Field(app.S("wiiuAddress"), "192.168.1.23", 170);
                 field.LostKeyboardFocus += (s, e) => app.Call("setWiiuAddress", field.Text);
-                c.Children.Add(Flow(field, P(tr("Test"), "secondary", () => { app.Call("setWiiuAddress", field.Text); app.Call("testWiiu"); })));
+                c.Children.Add(Flow(field, P(tr("Test"), "secondary", () => { app.Call("setWiiuAddress", field.Text); app.Call("testWiiu"); }), P(tr("Find Wii U"), "secondary", () => app.Call("findWiiu"))));
                 if (app.S("wiiuState").Length > 0) c.Children.Add(Ui.Text(tr(app.S("wiiuState")), 12, "muted"));
                 return h;
             }, "wiiuAddress", "wiiuState"));
@@ -1163,8 +1184,11 @@ namespace BuilderWindow
                 var c = Ui.Panel(h, tr("Storage"), null);
                 Ui.Row(c, tr("Build folder"), app.S("buildText"), null, false, P(tr("Folder"), "secondary", () => app.Call("chooseBuild"), !app.B("building")),
                     Visible(P(tr("Default"), "secondary", () => app.Call("defaultBuild"), !app.B("building")), app.B("buildCustom")));
+                Ui.Row(c, tr("Parallel SD builds"), "", null, true,
+                    P(app.B("parallelBuilds") ? tr("On") : tr("Off"), "secondary",
+                      () => app.Call("setParallelBuilds", !app.B("parallelBuilds")), !IsBusy()));
                 return h;
-            }, "buildText", "buildCustom", "building"));
+            }, "buildText", "buildCustom", "building", "parallelBuilds", "queueRunning"));
             right.Children.Add(Section(() =>
             {
                 var h = new StackPanel();

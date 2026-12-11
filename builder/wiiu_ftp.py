@@ -2,8 +2,15 @@
 the plugin menu, L + D-Pad Down + Minus). It serves the SD card at /fs/vol/external01; older homebrew servers at /sd. The game goes into the
 card's install folder, where WUP Installer GX2 finds it, and a copy there already is replaced only once the new one is all there."""
 import ftplib
+import hashlib
+import ipaddress
+import json
 import os
 import posixpath
+import re
+import tempfile
+import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,18 +25,19 @@ class SendError(Exception):
 
 def connect(host, port=21):
     """a logged-in connection to the console, and the folder its SD card is at"""
+    ftp = ftplib.FTP(timeout=TIMEOUT)
     try:
-        ftp = ftplib.FTP(timeout=TIMEOUT)
         ftp.connect(host, port)
         ftp.login()  # ftpiiu takes anyone
-    except (OSError, ftplib.Error, EOFError) as e:
-        raise SendError(f'The Wii U at {host} didn\'t answer ({e}). Is it on, on the same network, with ftpiiu running?') from None
-    for root in ROOTS:
-        try:
-            ftp.cwd(root)
-            return ftp, root
-        except ftplib.Error:
-            continue
+        for root in ROOTS:
+            try:
+                ftp.cwd(root)
+                return ftp, root
+            except ftplib.error_perm:
+                continue
+    except FTP_ERRORS as error:
+        ftp.close()
+        raise SendError(f"The Wii U at {host} didn't answer ({error}). Is it on, on the same network, with ftpiiu running?") from None
     ftp.close()
     raise SendError('The Wii U answered, but its SD card isn\'t there. Is a card in it?')
 
@@ -39,6 +47,138 @@ def check(host):
     ftp, root = connect(host)
     ftp.close()
     return f'The Wii U answers. Games go to {root}/install.'
+
+
+def discover(known=''):
+    """Find an FTPiiU server on the PC's local IPv4 networks, without writing to it."""
+    addresses = set()
+    try:
+        addresses.update(info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.connect(('8.8.8.8', 80))  # selects the outbound interface; sends no packet
+            addresses.add(udp.getsockname()[0])
+    except OSError:
+        pass
+    candidates = []
+    if known:
+        try:
+            if check(known):
+                return known
+        except SendError:
+            pass
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if ip.is_private and not ip.is_loopback:
+            candidates.extend(str(host) for host in ipaddress.ip_network(f'{ip}/24', strict=False).hosts()
+                              if str(host) != address)
+
+    def probe(host):
+        try:
+            with socket.create_connection((host, 21), timeout=0.25):
+                pass
+            check(host)  # require an FTP login and the Wii U SD-card root
+            return host
+        except (OSError, SendError):
+            return None
+
+    hosts = list(dict.fromkeys(candidates))
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        futures = [pool.submit(probe, host) for host in hosts]
+        for future in as_completed(futures):
+            if found := future.result():
+                for pending in futures:
+                    pending.cancel()
+                return found
+    return ''
+
+
+def fetch_base_manifests(host, cache_dir):
+    """Read manifests beside WUPs and recovered under 3DS2U on the SD card."""
+    ftp, root = connect(host)
+    results = []
+    try:
+        folders = (posixpath.join(root, 'install'), posixpath.join(root, '3DS2U', 'base-manifests'))
+        seen = set()
+        for folder in folders:
+            try:
+                entries = ftp.nlst(folder)
+            except ftplib.error_perm as error:
+                if str(error).startswith('550'):
+                    continue  # the recovery folder is made on first game launch
+                raise
+            for entry in entries:
+                remote = entry if entry.startswith('/') else posixpath.join(folder, entry)
+                if not remote.lower().endswith('.base.json') or remote in seen:
+                    continue
+                seen.add(remote)
+                data = bytearray()
+
+                def collect(chunk):
+                    data.extend(chunk)
+                    if len(data) > 8 << 20:
+                        raise SendError('A base manifest on the Wii U is larger than 8 MiB.')
+
+                ftp.retrbinary('RETR ' + remote, collect)
+                name = hashlib.sha256(remote.encode('utf-8')).hexdigest()[:16] + '.base.json'
+                target = Path(cache_dir) / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                results.append(str(target))
+    except FTP_ERRORS as error:
+        raise SendError(f'Could not read base manifests from the Wii U SD card: {error}') from None
+    finally:
+        ftp.close()
+    return results
+
+
+def fetch_shader_inventory(host, program_id, matches):
+    """Read only matching compiled shader packs from the console SD inbox."""
+    ftp, root = connect(host)
+    folder = posixpath.join(root, '3DS2U', 'inbox')
+    pattern = re.compile(fr'(?:\.imported-)?shaders-{program_id}-[a-z0-9_]+', re.IGNORECASE)
+
+    def receive(remote, write, limit):
+        count = 0
+        def collect(chunk):
+            nonlocal count
+            count += len(chunk)
+            if count > limit:
+                raise ValueError('shader inventory file exceeds its size limit')
+            write(chunk)
+        ftp.retrbinary('RETR ' + remote, collect)
+
+    try:
+        for entry in sorted(ftp.nlst(folder), reverse=True):
+            name = posixpath.basename(entry.rstrip('/'))
+            if not pattern.fullmatch(name):
+                continue
+            remote = posixpath.join(folder, name)
+            try:
+                data = bytearray()
+                receive(remote + '/shader-inventory.json', data.extend, 2 << 20)
+                try:
+                    record = json.loads(data)
+                except ValueError:
+                    continue
+                if not matches(record):
+                    continue
+                with tempfile.TemporaryDirectory(prefix='3ds2u-shader-inventory-') as temporary:
+                    pack = Path(temporary) / 'shaders.gsh'
+                    with pack.open('wb') as stream:
+                        receive(remote + '/shaders.gsh', stream.write, 128 << 20)
+                    yield pack, record
+            except ftplib.error_perm:
+                continue
+            except ftplib.error_temp as error:
+                if not str(error).startswith('450 No such file'):
+                    raise
+    except (ValueError, *FTP_ERRORS) as error:
+        raise SendError(f'Could not read the Wii U shader inventory: {error}') from None
+    finally:
+        ftp.close()
 
 
 def directory_exists(ftp, path):
@@ -62,6 +202,64 @@ def clear_staging(ftp, path):
         ftp.cwd(parent)
         ftp.rename(path, posixpath.join(parent, f'.{name.lstrip(".")}.stale-{uuid4().hex[:12]}'))
 
+
+def publish_base_manifest(ftp, root, folder):
+    """Keep the exact full-WUP manifest available for future updates over FTP."""
+    source = Path(folder).with_name(Path(folder).name + '.base.json')
+    if not source.is_file():
+        return
+    try:
+        record = json.loads(source.read_text(encoding='utf-8'))
+        base_id = int(record['base_title_id'], 16)
+        from wup_update import read_manifest, sd_manifest_name
+        record = read_manifest(source, base_id)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SendError(f'The WUP base manifest is invalid and was not uploaded: {error}') from None
+
+    parent = root
+    for segment in ('3DS2U', 'base-manifests'):
+        parent = posixpath.join(parent, segment)
+        if not directory_exists(ftp, parent):
+            ftp.mkd(parent)
+
+    filename = sd_manifest_name(record)
+    target = posixpath.join(parent, filename)
+    scratch = posixpath.join(parent, '.' + filename + '-' + uuid4().hex[:12] + '.part')
+    previous = posixpath.join(parent, '.' + filename + '-' + uuid4().hex[:12] + '.previous')
+    published = False
+    try:
+        with source.open('rb') as stream:
+            ftp.storbinary('STOR ' + scratch, stream)
+        try:
+            existing = {posixpath.basename(name) for name in ftp.nlst(parent)}
+        except ftplib.error_perm as error:
+            if not str(error).startswith('550'):
+                raise
+            existing = set()
+        replacing = filename in existing
+        if replacing:
+            ftp.rename(target, previous)
+        try:
+            ftp.rename(scratch, target)
+            published = True
+        except FTP_ERRORS:
+            if replacing:
+                try:
+                    ftp.rename(previous, target)
+                except FTP_ERRORS:
+                    pass
+            raise
+        if replacing:
+            try:
+                ftp.delete(previous)
+            except FTP_ERRORS:
+                pass
+    finally:
+        if not published:
+            try:
+                ftp.delete(scratch)
+            except FTP_ERRORS:
+                pass
 
 def publish_home_catalog(ftp, root, folder):
     """Send the packaged title's HOME assets before exposing its installer."""
@@ -103,6 +301,7 @@ def publish_home_catalog(ftp, root, folder):
             ftp.rename(target, previous)
         try:
             ftp.rename(scratch, target)
+            published = True
         except FTP_ERRORS:
             if replacing:
                 ftp.rename(previous, target)
@@ -186,6 +385,13 @@ def send(folder, host, progress=None, cancelled=None, *, shader_inbox=False):
                 remove_tree(ftp, previous)
             except FTP_ERRORS:
                 pass  # The next send can clean up after a successful publish.
+        if not shader_inbox:
+            try:
+                publish_base_manifest(ftp, root, folder)
+            except FTP_ERRORS + (SendError,) as error:
+                raise SendError(
+                    f'The WUP is already on the Wii U at {final}, but its matching base manifest could not be published: {error}. '
+                    f'The local build is still available at {folder}.') from None
         return final
     except FTP_ERRORS as e:
         raise SendError(f'Sending stopped: {e}. Try again to recover any previous copy and resend.') from None

@@ -238,7 +238,7 @@ class BuilderLifecycle(unittest.TestCase):
             self.assertEqual(sentinel.read_bytes(), b'synthetic sentinel')
             self.assertTrue((work / 'g_0004000000086300' / 'code.bin').is_file())
             self.assertEqual({p.name for p in (self.root / 'output').iterdir()},
-                             {'Game_0004000000086300_NativeWUP', 'Game_0004000000086300_NativeWUP.base.json', '3dii-u'})
+                             {'Game_0004000000086300_NativeWUP', 'Game_0004000000086300_NativeWUP.base.json', '3DS2U'})
 
     def test_workspace_lock_precedes_refresh_and_releases_on_exit(self):
         def child(mode):
@@ -254,10 +254,11 @@ class BuilderLifecycle(unittest.TestCase):
             cache.mkdir(parents=True)
             sentinel = cache / 'existing.o'
             sentinel.touch()
-            denied = subprocess.run(child('--probe'), capture_output=True, text=True, timeout=15)
-            self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
-            self.assertIn('Another build is using', denied.stdout)
-            self.assertTrue(sentinel.is_file())
+            overlap = subprocess.run(child('--probe'), capture_output=True, text=True, timeout=15)
+            self.assertEqual(overlap.returncode, 23, overlap.stdout + overlap.stderr)
+            self.assertIn('Building in a separate workspace:', overlap.stdout)
+            self.assertEqual((build / 'parallel_1' / 'engine_stamp.txt').read_text(), 'new')
+            self.assertTrue(sentinel.is_file(), 'the parallel build refreshed the active workspace')
             script = self.root / 'script.py'
             script.write_text('print("frozen script dispatched")')
             embedded = subprocess.run(child('--embedded-child'), capture_output=True, text=True, timeout=10,

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import wave
 from types import SimpleNamespace
+from unittest import mock
 
 
 def array_of(data):
@@ -28,6 +29,7 @@ import covers  # noqa: E402
 import jingle  # noqa: E402
 import saveedit  # noqa: E402
 import wiiu_ftp  # noqa: E402
+import wup_update  # noqa: E402
 
 base = tempfile.mkdtemp()
 try:
@@ -187,6 +189,7 @@ try:
         tree = {'/fs/vol/external01': None, '/fs/vol/external01/install/Old': None, '/fs/vol/external01/install/Old/x': b'old'}
         blocked_renames = set()
         fail_transfer = False
+        fail_manifest_transfer = False
         unlisted = set()
 
         def __init__(self, timeout=None):
@@ -209,10 +212,16 @@ try:
                 raise ftplib.error_perm('550 exists')
             self.tree[path] = None
 
+        def retrbinary(self, cmd, callback, blocksize=8192):
+            path = cmd[5:]
+            if path not in self.tree or self.tree[path] is None:
+                raise ftplib.error_perm('550 no')
+            callback(self.tree[path])
+
         def storbinary(self, cmd, f, blocksize=8192, callback=lambda data: None):
             data = f.read()
             self.tree[cmd[5:]] = data
-            if self.fail_transfer:
+            if self.fail_transfer or (self.fail_manifest_transfer and 'base-manifests' in cmd):
                 raise OSError('connection lost during transfer')
             callback(data)
 
@@ -345,7 +354,56 @@ try:
     assert wiiu_ftp.send(wup, '10.0.0.2') == final
     assert FakeFTP.tree[remote + '1d055f00.banner.bin'] == b'CBMD replaced'
 
+    # Sending a full base WUP must also publish its exact sidecar for later FTP-only updates.
+    base_title = Path(wup) / 'base-title'
+    content = base_title / 'content'
+    (content / 'code').mkdir(parents=True)
+    (content / 'meta').mkdir()
+    for name in ('code.bin', 'exheader.bin', 'romfs.bin', 'shaders.gsh', 'shaders.idx'):
+        (content / name).write_bytes(name.encode())
+    (content / 'code' / 'app.xml').write_text('<app><title_version>0000</title_version></app>', encoding='utf-8')
+    (base_title / 'code').mkdir(exist_ok=True)
+    (base_title / 'code' / 'app.xml').write_text('<app><title_version>0000</title_version></app>', encoding='utf-8')
+    manifest = Path(wup).with_name(Path(wup).name + '.base.json')
+    record = wup_update.remember_base(manifest, base_title, 0x000500001D030800,
+                                      inputs={'program_id': '0004000000030800'}, contract='test')
+    wiiu_ftp.send(wup, '10.0.0.2')
+    remote_manifest = '/fs/vol/external01/3DS2U/base-manifests/' + manifest.name
+    assert json.loads(FakeFTP.tree[remote_manifest])['identity'] == record['identity']
+    recovered = wiiu_ftp.fetch_base_manifests('10.0.0.2', Path(base) / 'ftp-manifests')
+    assert len(recovered) == 1
+    assert wup_update.read_manifest(recovered[0], 0x000500001D030800)['identity'] == record['identity']
+    FakeFTP.fail_manifest_transfer = True
+    try:
+        wiiu_ftp.send(wup, '10.0.0.2')
+        raise AssertionError('a failed base-manifest upload was reported as a complete send')
+    except wiiu_ftp.SendError as error:
+        assert 'already on the Wii U' in str(error) and 'local build is still available' in str(error)
+        assert FakeFTP.tree['/fs/vol/external01/install/Old/title.tmd'] == tmd
+        assert not any('/base-manifests/.' in name and name.endswith('.part') for name in FakeFTP.tree)
+    FakeFTP.fail_manifest_transfer = False
+
     assert wiiu_ftp.check('10.0.0.2').startswith('The Wii U answers')
+    assert wiiu_ftp.discover('10.0.0.2') == '10.0.0.2', 'manual address validation should avoid a network scan'
+
+    class FakeUdp:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def connect(self, address): pass
+        def getsockname(self): return ('10.0.0.1', 12345)
+
+    class FakeSocket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+
+    def fake_connect(address, timeout=None):
+        if address == ('10.0.0.42', 21): return FakeSocket()
+        raise OSError('closed')
+
+    with mock.patch.object(wiiu_ftp.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('10.0.0.1', 0))]), \
+         mock.patch.object(wiiu_ftp.socket, 'socket', side_effect=lambda *args, **kwargs: FakeUdp()), \
+         mock.patch.object(wiiu_ftp.socket, 'create_connection', side_effect=fake_connect):
+        assert wiiu_ftp.discover() == '10.0.0.42', 'automatic FTP discovery should find a Wii U in the local subnet'
     try:
         wiiu_ftp.send(wup, 'nowhere')
         raise AssertionError('a Wii U that is not there took the game')

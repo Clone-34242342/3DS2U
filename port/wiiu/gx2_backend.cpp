@@ -849,7 +849,8 @@ void load_shader_tables() {
     }
     if (pack_error) FATAL("shaders.gsh: %s\n", pack_error);
     const auto &gsh = paths[0];
-    OSReport("[3dii-u shader] loaded pack: %s\n", gsh.c_str());
+    LOG("[gx2] loaded shader pack %016llx from %s\n",
+        static_cast<unsigned long long>(shipped_set_id), gsh.c_str());
     if (gfd_resident.empty()) {
         gfd_file = fopen(gsh.c_str(), "rb");
         if (!gfd_file) FATAL("shaders.gsh is missing\n");
@@ -1299,7 +1300,7 @@ bool share_depth_block(GX2Surface &f) {
 
 // The top screen is drawn at 1200x720, three times the 3DS's, and the blit scales it up to the TV, as most Wii U games' pictures are (the user's choice, 2026-11-06). Under half the
 // pixels of 1800x1080, targets small enough for nearly all to fit in fast memory, and a whole-number scale, so 3DS pixel edges never land on TV pixel centres.
-// The options menu's RESOLUTION line also offers 240, 440 and 480 rows, for a GPU with less to do (settings.ini, from the next start).
+// The options menu's RESOLUTION line also offers 240, 440, 480 and 1080 rows (settings.ini, from the next start).
 // "top1080" (a file in the data folder, or a test run's flag) draws at 1800x1080 again, to compare.
 u32 top_rows = 720;
 int start_resolution = 720;  // settings.ini's resolution as this start took it: the menu says when a change waits for the next
@@ -5925,7 +5926,8 @@ static void tv_buffer_to_mem2() {
 // GPU (2026-11-13); this has 44% of the pixels, and WHB's 8 MB of fast memory for its 1080 buffer goes to the game's targets. Not with
 // "top1080" or "tv1080" (debug flags). Again after the HOME Menu, which takes the foreground memory the scan buffer is in.
 static bool tv_to_720() {
-    if (!GfxHeapAllocForeground || wiiu::debug_flag("top1080") || wiiu::debug_flag("tv1080")) return false;
+    if (!GfxHeapAllocForeground || start_resolution == 1080 ||
+        wiiu::debug_flag("top1080") || wiiu::debug_flag("tv1080")) return false;
     const GX2TVScanMode mode = GX2GetSystemTVScanMode();
     if (mode != GX2_TV_SCAN_MODE_1080I && mode != GX2_TV_SCAN_MODE_1080P) return false;
     uint32_t size = 0, unk = 0;
@@ -6005,6 +6007,7 @@ void gfx_thread_init() {
     ring_end = RING_SIZE / 3;
     tv_cb = WHBGfxGetTVColourBuffer();
     drc_cb = WHBGfxGetDRCColourBuffer();
+    top_rows = start_resolution = g_settings.resolution;
     tv_720 = tv_to_720();
     tv_buffer_to_mem2();
     OSReport("[3dii-u startup] loading shader tables\n");
@@ -6064,7 +6067,6 @@ void gfx_thread_init() {
     screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
     tv_layout = std::clamp(g_settings.tv_layout, 0, screens::kTvLayouts - 1);
     pad_layout = std::clamp(g_settings.pad_layout, 0, screens::kPadLayouts - 1);
-    top_rows = start_resolution = g_settings.resolution == 240 || g_settings.resolution == 440 || g_settings.resolution == 480 ? g_settings.resolution : 720;  // "top1080" below can still change top_rows
     if (wiiu::debug_flag("dynres")) dyn_test = true;
     if (wiiu::debug_flag("uberall")) uber_all = true;
     if (wiiu::debug_flag("glslforce")) glsl_force = true;
@@ -6077,7 +6079,7 @@ void gfx_thread_init() {
     }
     prof_laps = !wiiu::debug_flag("nolaps");
     if (wiiu::debug_flag("kstats")) kernel::kstats.ipc = true;  // SVCs, switches and service requests per frame, on the log
-    if (wiiu::debug_flag("top1080")) {
+    if (top_rows == 1080 || wiiu::debug_flag("top1080")) {
         top_rows = 1080;
         LOG("[gx2] top screen drawn at 1800x1080\n");
     }
@@ -6269,10 +6271,11 @@ static void next_pad_layout(int dir) {
 
 // the rows the top screen is drawn at (top_rows), from the next start: the targets already made keep their size
 static void next_resolution(int dir) {
-    const int choices[] = {240, 440, 480, 720};
-    const int *it = std::find(choices, choices + 4, g_settings.resolution);
-    const int index = it == choices + 4 ? 3 : it - choices;
-    g_settings.resolution = choices[(index + (dir > 0 ? 1 : 3)) % 4];
+    constexpr int choices[] = {240, 440, 480, 720, 1080};
+    constexpr int count = std::size(choices);
+    const int *it = std::find(std::begin(choices), std::end(choices), g_settings.resolution);
+    const int index = it == std::end(choices) ? 3 : it - choices;
+    g_settings.resolution = choices[(index + (dir > 0 ? 1 : count - 1)) % count];
     wiiu::settings_due = true;
 }
 
@@ -7003,6 +7006,10 @@ struct ConsoleHost : vcmenu::Host {
 
 // (GPU thread, at start) the pack's data, if the title has one: the menu itself is made as it opens, its pictures at the first
 static void vc_load() {
+#ifdef RECOMP_RESUMABLE
+    // The legacy VC menu uses SD backups, while this runtime has real checkpoints.
+    return;
+#endif
     wiiu::romfs_begin();
     const std::vector<u8> data = read_whole("fs:/vol/content/vcmenu/data.lua", 0);
     wiiu::romfs_end();

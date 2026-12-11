@@ -61,9 +61,21 @@ typedef u16 __attribute__((aligned(1), may_alias)) u16_u;
 typedef u32 __attribute__((aligned(1), may_alias)) u32_u;
 typedef u64 __attribute__((aligned(1), may_alias)) u64_u;
 
-#define RD8(a) (*(u8 *)(M + (u32)(a)))
-#define RD16(a) (*(u16_u *)(M + (u32)(a)))
-#define RD32(a) (*(u32_u *)(M + (u32)(a)))
+#if defined(RECOMP_GAME_MODULE) && defined(RECOMP_DSP_READ_PROBE)
+void rt_probe_dsp_read(u32 address, u32 size);
+static inline u32 probe_dsp_read(u32 address, u32 size) {
+    if ((address >= 0x1ff50000u && address < 0x1ff78000u) ||
+        (address < 0x1ff50000u && size > 0x1ff50000u - address))
+        rt_probe_dsp_read(address, size);
+    return address;
+}
+#else
+#define probe_dsp_read(a, size) (a)
+#endif
+
+#define RD8(a) (*(u8 *)(M + probe_dsp_read((u32)(a), 1)))
+#define RD16(a) (*(u16_u *)(M + probe_dsp_read((u32)(a), 2)))
+#define RD32(a) (*(u32_u *)(M + probe_dsp_read((u32)(a), 4)))
 #ifdef RECOMP_VRAM_PROBE
 void rt_probe_vram_write(u32 address, u32 size, int beginning);
 
