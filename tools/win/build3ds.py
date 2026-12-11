@@ -671,9 +671,17 @@ def build_game_module(g, args):
         items.append(('gs_native', native_geometry, work + '/gs_native.o', [*flags, '-O2']))
     compile_all(items, args.jobs, 'game module', False)
     elf, module = work + '/module.elf', g.out + '/module.rpl'
+    response = work + '/module-link.rsp'
+    # Large games exceed CreateProcess's command-line limit with one argument
+    # per object. GCC expands this file itself and passes it on to the linker.
+    with open(response, 'w', encoding='utf-8', newline='\n') as stream:
+        for _, _, obj, _ in items:
+            path = obj.replace('\\', '/') if WINDOWS else obj
+            quoted = path.replace('\\', '\\\\').replace('"', '\\"')
+            stream.write(f'"{quoted}"\n')
     targets = [
         (flags[0], [f'-specs={WUT}/share/wut.specs', '-mcpu=750', '-meabi', '-mhard-float',
-                    '-nostdlib', '-Wl,-e,rpl_entry', *(item[2] for item in items),
+                    '-nostdlib', '-Wl,-e,rpl_entry', f'@{response}',
                     *(['-lm'] if native_geometry else []), '-lgcc', '-o', elf]),
         ('elf2rpl' + EXE, ['--rpl', elf, module]),
     ]
