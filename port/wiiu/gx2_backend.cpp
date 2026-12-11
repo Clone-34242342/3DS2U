@@ -1303,7 +1303,36 @@ bool share_depth_block(GX2Surface &f) {
 // The options menu's RESOLUTION line also offers 240, 440, 480 and 1080 rows (settings.ini, from the next start).
 // "top1080" (a file in the data folder, or a test run's flag) draws at 1800x1080 again, to compare.
 u32 top_rows = 720;
-int start_resolution = 720;  // settings.ini's resolution as this start took it: the menu says when a change waits for the next
+int start_resolution = 720;
+int start_resolution_preference = 720;
+bool start_resolution_locked;
+int tv_mode_rows = 720;
+
+static int tv_render_limit(GX2TVScanMode mode, u32 buffer_rows) {
+    switch (mode) {
+    case GX2_TV_SCAN_MODE_480I:
+    case GX2_TV_SCAN_MODE_480P:
+    case GX2_TV_SCAN_MODE_576I:
+        return 480;  // A progressive internal target is also used for interlaced output.
+    case GX2_TV_SCAN_MODE_720P:
+        return 720;
+    case GX2_TV_SCAN_MODE_1080I:
+    case GX2_TV_SCAN_MODE_1080P:
+        return 1080;
+    default:
+        return buffer_rows >= 1080 ? 1080 : buffer_rows >= 720 ? 720 : 480;
+    }
+}
+
+static int selected_resolution() {
+    return g_settings.resolution_locked ? g_settings.resolution :
+           std::min(g_settings.resolution, tv_mode_rows);
+}
+
+static bool resolution_pending() {
+    return start_resolution_preference != g_settings.resolution ||
+           start_resolution_locked != bool(g_settings.resolution_locked);
+}
 
 // The screens' render targets are drawn larger: the top screen for the size above, the bottom one 1:1 on the GamePad. The game
 // renders some of them twice as wide and scales them down (cheap antialiasing), so the two axes scale differently.
@@ -4435,7 +4464,11 @@ bool dyn_test;  // a file named "dynres" in the data folder: changes level every
 // At full size, half a second of that goes to the lower level. There, nothing says how much room there is, so it tries full size again after a while, and each try that
 // fails (back below within 20 seconds) makes the next wait twice as long, up to about 3 minutes.
 void dyn_res_update() {
-    if (dyn_force >= 0 || (top_rows <= 720 && !dyn_720)) {  // at 1080p ("top1080"), or when asked: 720p targets fit, and mostly draw at full size
+    static u32 flips, hold = 20, low_windows, since_raise = ~0u, test_windows;
+    static u32 missed_windows;
+    static OSTime window_start;
+    const OSTime now = OSGetSystemTime();
+    if (dyn_force >= 0 || start_resolution_locked || (top_rows <= 720 && !dyn_720)) {
         // Returning from a forced lower level must also restore full size
         // when automatic scaling is disabled at the selected resolution.
         const u32 wanted = dyn_force >= 0 ? (u32)dyn_force : 0;
@@ -4443,18 +4476,31 @@ void dyn_res_update() {
             if (kMeasure) LOG("[gx2] top screen held at %s size\n", wanted ? "the lower" : "full");
             dyn_level = wanted;
         }
+        flips = dyn_waited = missed_windows = 0;
+        window_start = now;
+        return;
+    }
+    if (!window_start) {
+        window_start = now;
         dyn_waited = 0;
         return;
     }
-    static u32 flips, hold = 20, low_windows, since_raise = ~0u, test_windows;
     if (++flips < 16) return;
     const float wait_ms = OSTicksToMicroseconds((u64)dyn_waited) / 1000.0f / flips;
+    const float frame_ms = OSTicksToMicroseconds(now - window_start) / 1000.0f / flips;
+    window_start = now;
     flips = dyn_waited = 0;
+    // Ever Oasis targets 30 FPS. GPU back-pressure can coexist with that
+    // cadence, so require sustained missed deadlines before dropping 1080p.
+    const bool check_cadence = top_rows == 1080 && g_game.program_id == 0x00040000001a4800ULL;
+    const bool gpu_waiting = wait_ms > 3;
+    const bool missing_deadlines = gpu_waiting && frame_ms > 35.5f;
+    missed_windows = check_cadence && !dyn_level && missing_deadlines ? missed_windows + 1 : 0;
     u32 level = dyn_level;
     if (dyn_test) {
         if (++test_windows % 16 == 0) level = !level;
     } else if (!level) {
-        if (wait_ms > 3) {
+        if (gpu_waiting && (!check_cadence || missed_windows >= 2)) {
             level = 1;
             low_windows = 0;
             if (since_raise < 40) hold = std::min(hold * 2, 320u);
@@ -4463,14 +4509,15 @@ void dyn_res_update() {
             hold = 20;
             since_raise = ~0u;
         }
-    } else if (wait_ms > 3) {
+    } else if (gpu_waiting) {
         low_windows = 0;
     } else if (++low_windows >= hold) {
         level = 0;
         since_raise = 0;
     }
     if (level != dyn_level) {
-        LOG("[gx2] top screen to %s size, the CPU waited %.1f ms a frame for the GPU\n", level ? "the lower" : "full", wait_ms);
+        LOG("[gx2] top screen to %s size, the CPU waited %.1f ms a frame for the GPU (%.1f ms per present)\n",
+            level ? "the lower" : "full", wait_ms, frame_ms);
         dyn_level = level;
     }
 }
@@ -4710,7 +4757,7 @@ void apply_darkmoon_profile() {
     cap_game = 30;
     cap_fps = p.fps;
     dyn_low = p.scale;
-    dyn_force = p.force;
+    dyn_force = start_resolution_locked ? -1 : p.force;
 }
 static std::atomic<bool> bypass_frame_cap{false};
 void frame_cap_wait() {
@@ -6007,7 +6054,14 @@ void gfx_thread_init() {
     ring_end = RING_SIZE / 3;
     tv_cb = WHBGfxGetTVColourBuffer();
     drc_cb = WHBGfxGetDRCColourBuffer();
-    top_rows = start_resolution = g_settings.resolution;
+    start_resolution_preference = g_settings.resolution;
+    start_resolution_locked = g_settings.resolution_locked;
+    const GX2TVScanMode scan_mode = GX2GetSystemTVScanMode();
+    tv_mode_rows = tv_render_limit(scan_mode, tv_cb->surface.height);
+    top_rows = start_resolution = selected_resolution();
+    LOG("[gx2] resolution %s: TV mode %u (%dp), preference %dp, render %dp\n",
+        start_resolution_locked ? "locked" : "auto", unsigned(scan_mode), tv_mode_rows,
+        start_resolution_preference, start_resolution);
     tv_720 = tv_to_720();
     tv_buffer_to_mem2();
     OSReport("[3dii-u startup] loading shader tables\n");
@@ -6276,6 +6330,7 @@ static void next_resolution(int dir) {
     const int *it = std::find(std::begin(choices), std::end(choices), g_settings.resolution);
     const int index = it == std::end(choices) ? 3 : it - choices;
     g_settings.resolution = choices[(index + (dir > 0 ? 1 : count - 1)) % count];
+    g_settings.resolution_locked = 0;
     wiiu::settings_due = true;
 }
 
@@ -6445,7 +6500,13 @@ void menu_input(u32 pressed, bool toggle) {
     if (menu_item == 3 && dir) next_language(dir);
     if (menu_item == 4 && dir) next_tv_layout(dir);
     if (menu_item == 5 && dir) next_pad_layout(dir);
-    if (menu_item == 6 && dir) next_resolution(dir);
+    if (menu_item == 6) {
+        if (dir) next_resolution(dir);
+        else if (pressed & VPAD_BUTTON_X) {
+            g_settings.resolution_locked = !g_settings.resolution_locked;
+            wiiu::settings_due = true;
+        }
+    }
     if (menu_item == 7 && (dir || (pressed & VPAD_BUTTON_A))) {  // the frame rate counter (draw_fps), kept in settings.ini
         g_settings.show_fps = !g_settings.show_fps;
         wiiu::settings_due = true;
@@ -6541,15 +6602,16 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     static const char *const k_languages[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
                                                 "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
     static const char *const k_tv_layouts[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
-                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (16:9)"};
-    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (16:9)"};
+                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (STRETCH)"};
+    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (STRETCH)"};
     char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40];
     snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
     snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
     snprintf(lang, sizeof lang, "LANGUAGE: %s", k_languages[menu_language()]);
     snprintf(tv, sizeof tv, "TV: %s", k_tv_layouts[tv_layout % screens::kTvLayouts]);
     snprintf(pad, sizeof pad, "GAMEPAD: %s", k_pad_layouts[pad_layout % screens::kPadLayouts]);
-    snprintf(res, sizeof res, "RESOLUTION: %dP", g_settings.resolution);
+    snprintf(res, sizeof res, "%s %dP (SET %dP)",
+        g_settings.resolution_locked ? "LOCKED" : "AUTO", selected_resolution(), g_settings.resolution);
     if (has_darkmoon_profile()) {
         const char *modes[] = {"BALANCED", "SHARP", "FAST"};
         snprintf(cap, sizeof cap, "MODE: %s", modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)]);
@@ -6579,7 +6641,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
                                "SHARP: FULL RESOLUTION, 30 FPS LIMIT", "FAST: UNCAPPED; TIMING MAY CHANGE"};
         hint = hints[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
     }
-    if (menu_item == 6 && g_settings.resolution != start_resolution) hint = "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
+    if (menu_item == 6) hint = resolution_pending() ? "X: AUTO/LOCK   APPLIES NEXT START" : "X: AUTO/LOCK";
 #ifdef RECOMP_RESUMABLE
     const int state_item = rows.states;
     if (menu_item == state_item || menu_item == state_item + 1)
@@ -6627,14 +6689,15 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     static const char *const k_languages[12] = {"Japanese", "English", "French",  "German",     "Italian", "Spanish",
                                                 "Chinese",  "Korean",  "Dutch",   "Portuguese", "Russian", "Chinese (Taiwan)"};
     static const char *const k_tv_layouts[screens::kTvLayouts] = {"Top Screen",      "Side by Side",  "Stacked",           "Big Top + Small",
-                                                                  "Bottom Screen",   "Big Bottom + Small", "Top Screen (16:9 stretch)"};
-    static const char *const k_pad_layouts[screens::kPadLayouts] = {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top Screen (16:9 stretch)"};
+                                                                  "Bottom Screen",   "Big Bottom + Small", "Top Screen (Stretch)"};
+    static const char *const k_pad_layouts[screens::kPadLayouts] = {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top Screen (Stretch)"};
     const auto rows = menu_rows();
     const int count = rows.count(), quit = rows.quit;
-    char speed[16], vol[16], res[16], cap[16];
+    char speed[16], vol[16], res[40], cap[16];
     snprintf(speed, sizeof speed, "%d%%", menu_speed);
     snprintf(vol, sizeof vol, "%d%%", menu_volume);
-    snprintf(res, sizeof res, "%dp", g_settings.resolution);
+    snprintf(res, sizeof res, "%s %dp (set %dp)",
+        g_settings.resolution_locked ? "Locked" : "Auto", selected_resolution(), g_settings.resolution);
     if (cap_fps) snprintf(cap, sizeof cap, "%u fps", (unsigned)cap_fps);
     else snprintf(cap, sizeof cap, "Off");
     const char *labels[20] = {"Back to Game", "Game Speed", "Volume", "Language", "TV Display", "GamePad Display", "Resolution", "FPS Counter", "Frame Limit"};
@@ -6769,7 +6832,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const char *hint = nullptr;
     if (menu_item == 3 && menu_language() != kernel::cfg_language()) hint = "The game changes language when it next starts.";  // a game takes its language as it starts
     if (menu_item == 5 && (pad_layout == 1 || pad_layout == 4)) hint = "Touch is off in top-only layouts.";
-    if (menu_item == 6 && g_settings.resolution != start_resolution) hint = "The resolution changes when the game next starts.";  // targets keep their size
+    if (menu_item == 6) hint = resolution_pending() ? "X: Auto/Lock. Applies next start." : "X: Auto/Lock.";
     if (hint) {
         const float hx = wide_bar + at(16), hy = bmid - note * k / 2;
         text(hint, hx + at(1), hy + at(1), note, 0.04f, 0.07f, 0.16f);

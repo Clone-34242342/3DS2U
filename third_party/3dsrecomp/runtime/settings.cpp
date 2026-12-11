@@ -65,6 +65,8 @@ void settings_load() {
     num("tv_layout", s.tv_layout);
     num("pad_layout", s.pad_layout);
     num("resolution", s.resolution);
+    num("resolution_locked", s.resolution_locked);
+    s.resolution_locked = s.resolution_locked != 0;
     num("smooth", s.smooth);
     s.scale = std::clamp(s.scale, 0, 4);
     s.layout = std::max(s.layout, 0);  // (the frontend clamps it to its layouts)
@@ -98,7 +100,7 @@ void settings_save() {
       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
       << "\ntex_filter=" << s.tex_filter << "\nstack_items=" << s.stack_items << "\nlanguage=" << s.language
       << "\nwiiu_render_mode=" << s.wiiu_render_mode << "\nsmooth=" << s.smooth
-      << "\ntv_layout=" << s.tv_layout << "\npad_layout=" << s.pad_layout << "\nresolution=" << s.resolution << "\n";
+      << "\ntv_layout=" << s.tv_layout << "\npad_layout=" << s.pad_layout << "\nresolution=" << s.resolution << "\nresolution_locked=" << s.resolution_locked << "\n";
 }
 
 // ---- saves

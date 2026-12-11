@@ -20,13 +20,13 @@ static int failures;
         }                                              \
     } while (0)
 
-static bool inside(const Rect &r, unsigned w, unsigned h) { return r.w && r.h && r.x + r.w <= w && r.y + r.h <= h; }
+static bool inside(const Rect &r, unsigned w, unsigned h) { return r.w && r.h && r.x <= w && r.y <= h && r.w <= w - r.x && r.h <= h - r.y; }
 static bool overlap(const Rect &a, const Rect &b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
 // the 3DS's top screen is 400x240, its bottom one 320x240: a rect of either keeps that shape within a pixel or two of rounding
 static bool shaped(const Rect &r, int which) { return abs((int)(r.w * 240) - (int)(r.h * (which ? 320 : 400))) <= 2 * 240; }
 
 int main() {
-    const unsigned tvs[][2] = {{854, 480}, {1280, 720}, {1920, 1080}};
+    const unsigned tvs[][2] = {{640, 480}, {854, 480}, {1280, 720}, {1920, 1080}};
     for (const auto &tv : tvs)
         for (int layout = 0; layout < screens::kTvLayouts; layout++) {
             Rect r[2];
@@ -44,6 +44,11 @@ int main() {
             CHECK(shown[0] == (layout != 4) && shown[1] == (layout != 0 && layout != 6), "TV layout %d shows top %d bottom %d", layout, shown[0], shown[1]);
             if (shown[0] && shown[1]) CHECK(!overlap(r[0], r[1]), "TV %ux%u layout %d: the screens overlap", tv[0], tv[1], layout);
         }
+
+    Rect top_4x3;
+    CHECK(screens::tv_rect(0, 0, 640, 480, top_4x3) &&
+          top_4x3.x == 0 && top_4x3.y == 48 && top_4x3.w == 640 && top_4x3.h == 384,
+          "4:3 top-only should center the largest aspect-correct image");
 
     const unsigned dw = 854, dh = 480;
     for (int layout = 0; layout < screens::kPadLayouts; layout++) {

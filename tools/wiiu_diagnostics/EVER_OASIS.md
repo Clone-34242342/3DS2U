@@ -134,3 +134,35 @@ System Settings calls VPADGetTPCalibratedPoint in place on the normal
 touch record of a copied VPADStatus at 0x021b9044 before passing it to
 SwkbdCalc. The filtered fields are preserved by that wrapper. It selects
 keyboard client version 3 before Create.
+
+## 1080p rendering and dynamic resolution
+
+The Wii U generated a 1920×1080 TV framebuffer with the top screen occupying
+1800×1080 at its original aspect ratio. In the inspected scene the 512×400
+guest target initially allocated at 1152×2304, including padding and with
+the 3DS axes rotated. The live target listing later reported 768×1536 at
+dynamic level 1, corresponding to the 720-row tier.
+
+The previous automatic policy selected level 1 after one 16-present window
+with over 3 ms of ring-segment GPU wait per frame. In the stationary plant
+scene the lower tier averaged 29.98 FPS over three two-second windows.
+The forced full tier averaged 29.2 FPS across eleven windows, including
+the window in which the full-resolution screenshot was requested. The
+two windows before the screenshot request averaged 29.8 FPS, and the
+third averaged 29.3 FPS. This is a scene-specific comparison and the GPU
+wait figure measures back-pressure, rather than total GPU execution time.
+
+The Ever Oasis 1080p candidate additionally checks actual present cadence.
+A downgrade needs two consecutive 16-present windows with over 3 ms of GPU
+wait and a mean present interval above 35.5 ms. This leaves room to stay
+sharp near 30 FPS and retains fallback when the GPU consistently cannot
+keep up. Other titles continue using their existing thresholds.
+
+Hardware validation of the cadence candidate matched the installed USB
+RPX size (6,156,410 bytes). Automatic scaling dropped once at 37.4 ms per
+present with 27.8 ms of GPU wait, then returned to full scale at 33.3 ms
+per present. The next thirteen cadence windows averaged 29.98 FPS over
+26.085 seconds. The largest gap was 62.3 ms. A later live target listing
+showed both main color and depth surfaces at level 0 (1152×2304 internal
+allocation), and the TV capture measured 1920×1080. The capture was in
+the Oasis hub. The earlier forced-tier comparison was in the plant scene.

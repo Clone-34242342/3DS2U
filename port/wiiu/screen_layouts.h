@@ -26,6 +26,14 @@ inline int next_tv_layout(int layout, int dir) {
 // where screen `which` (0 the top, 1 the bottom) goes on a TV of tw x th; false where the layout leaves it off the TV
 inline bool tv_rect(int layout, int which, uint32_t tw, uint32_t th, Rect &r) {
     auto fit = [&](float w, float h) { return std::min(tw / w, th / h); };  // the scale of a w x h arrangement that fills the TV one way
+    const auto center_single = [&](uint32_t width, uint32_t height) {
+        if (uint64_t(tw) * height < uint64_t(th) * width) {
+            const uint32_t h = uint64_t(tw) * height / width;
+            return Rect{0, (th - h) / 2, tw, h};
+        }
+        const uint32_t w = uint64_t(th) * width / height;
+        return Rect{(tw - w) / 2, 0, w, th};
+    };
     switch (layout) {
     case 1: {  // side by side: 720x240
         const float k = fit(720, 240);
@@ -51,9 +59,9 @@ inline bool tv_rect(int layout, int which, uint32_t tw, uint32_t th, Rect &r) {
         if (which) return false;
         r = Rect{0, 0, tw, th};
         return true;
-    case 4:  // the bottom screen alone, as tall as the TV
+    case 4:  // bottom screen alone, preserving aspect ratio
         if (!which) return false;
-        r = Rect{(tw - th * 4 / 3) / 2, 0, th * 4 / 3, th};
+        r = center_single(320, 240);
         return true;
     case 5: {  // the bottom screen large, the top one at half its scale beside its upper half: 520x240
         const float k = fit(520, 240);
@@ -61,9 +69,9 @@ inline bool tv_rect(int layout, int which, uint32_t tw, uint32_t th, Rect &r) {
         r = which == 1 ? Rect{x0, y, (uint32_t)(320 * k), (uint32_t)(240 * k)} : Rect{x0 + (uint32_t)(320 * k), y, (uint32_t)(200 * k), (uint32_t)(120 * k)};
         return true;
     }
-    default:  // the top screen alone, as tall as the TV
+    default:  // top screen alone, preserving aspect ratio
         if (which) return false;
-        r = Rect{(tw - th * 5 / 3) / 2, 0, th * 5 / 3, th};
+        r = center_single(400, 240);
         return true;
     }
 }
