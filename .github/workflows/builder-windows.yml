@@ -19,6 +19,10 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
       - name: Fetch and verify the published toolchain bundle
         shell: pwsh
         run: |
@@ -28,6 +32,7 @@ jobs:
       - name: Package Builder
         shell: pwsh
         run: |
+          $env:THREEDII_PACKAGER_CXX = 'C:/msys64/mingw64/bin/g++.exe'
           python -m pip install -r builder/requirements-windows.txt
           python builder/package_desktop.py --base C:\builder-base\3DS2U --out C:\builder-dist --release $env:BUILDER_RELEASE
       - uses: actions/upload-artifact@v4

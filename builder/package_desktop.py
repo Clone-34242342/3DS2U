@@ -6,11 +6,24 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 
 import make_app
 
 ROOT = Path(make_app.ROOT)
 HERE = Path(make_app.HERE)
+
+
+def current_shadergen(directory):
+    sys.path.insert(0, str(ROOT / 'tools/win'))
+    import build3ds
+
+    build3ds.WORK = directory.as_posix()
+    if compiler := os.environ.get('THREEDII_PACKAGER_CXX'):
+        build3ds.HOST_CXX = [compiler]
+    if os.environ.get('THREEDII_SHADERGEN'):
+        raise ValueError('Unset THREEDII_SHADERGEN so the release builds the current generator')
+    return build3ds.build_shadergen(types.SimpleNamespace(jobs=4))
 
 
 def copy_engine(base, destination):
@@ -27,6 +40,8 @@ def copy_engine(base, destination):
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+    generator = current_shadergen(destination.parent.parent / '_shadergen')
+    shutil.copy2(generator, destination / 'bin' / Path(generator).name)
     (destination / 'stamp.txt').write_text(str(time.time_ns()), encoding='ascii')
     return sum(item.stat().st_size for item in destination.rglob('*') if item.is_file())
 
