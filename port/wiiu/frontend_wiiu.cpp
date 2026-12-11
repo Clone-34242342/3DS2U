@@ -597,9 +597,11 @@ static int hid_thread(int, void *) {
         if (!wiiu::keyboard_open()) wiiu::menu_input(presses, toggle_menu);
         if (tap && !presses && !toggle_menu && menu_was_open && wiiu::menu_open() && !wiiu::network_menu::active()) wiiu::menu_touch(px, py);
         const bool menu_took_input = menu_was_open || wiiu::menu_open();
+        const bool keyboard_was_open = wiiu::keyboard_open();
         if (!menu_took_input) {
             wiiu::keyboard_poll();
-            wiiu::mii_selector_input(presses, tap, px, py);
+            if (!keyboard_was_open && !wiiu::keyboard_open())
+                wiiu::mii_selector_input(presses, tap, px, py);
         }
 #ifdef RECOMP_MODULES
         if (!leaving && wiiu::menu_wants_converter_home() && queue_converter_return()) leaving = true;
@@ -629,7 +631,7 @@ static int hid_thread(int, void *) {
             }
         }
         wiiu::input_override(buttons, touch, tx, ty);
-        if (menu_took_input) {
+        if (menu_took_input || keyboard_was_open || wiiu::keyboard_open()) {
             buttons = 0;
             cx = cy = 0;
             touch = false;

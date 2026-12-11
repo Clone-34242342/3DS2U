@@ -92,3 +92,45 @@ To repeat with the runtime console (one client at a time): request `stats` once 
 - `git diff --check`: passed.
 
 Only source, test code, explanatory text, selected user-authorized gameplay screenshots and bounded performance excerpts are included. ROMs, update files, generated game code, game executables, compiled game shader packs, keys and raw session/memory dumps remain local. The renderer depth changes are scoped to the tested US title; the shader control-flow correction is shared and needs wider title coverage.
+
+## Native keyboard touch on Wii U
+
+The Ever Oasis hardware trace places the H tap at calibrated (493, 486) in
+the VPAD 1280×720 coordinate space, or (329, 324) on the 854×480 capture.
+The lower-left samples also map inside the visible Back button. Preserve the
+console's calibration and keep the guest 3DS touch transform out of this path.
+
+On the captured USA retail keyboard module, the exported Calc at
+0x02063e50 passes ControllerInfo's VPAD pointer to the internal controller
+update. The keyboard converts the normal and two filtered samples by calling
+VPADGetTPCalibratedPoint at relocated call sites 0x0210bc94, 0x0210bd48 and
+0x0210bda0. It stores those coordinates as floats and passes the selected
+point to 0x0210978c, which compares it with a configured rectangle and
+subtracts the rectangle origin. The comparison occurs before the point is
+dispatched to the keyboard UI. These addresses describe the captured
+firmware and must not be runtime constants. The dimensions and origin of
+that rectangle during Ever Oasis remain to be confirmed.
+
+There is a second path at 0x020311c4 in the same module. It copies the
+normal touch record from the VPAD sample at offset 0x52, converts the
+coordinates to floats, then centers and scales them against 1280×720
+at 0x02031368–0x020313cc. There is no calibration call between that
+copy and the transform. The candidate supplies a system-calibrated
+normal sample to Calc and preserves the two raw filtered samples.
+The general pointer path also has a fallback that calibrates the
+normal sample, so the hardware retest must cover both touch and D-pad
+operation before making this change permanent.
+
+The installed USB update RPX was 6,156,417 bytes, matching diagnostic
+package 20261211_022734_v1. The calibrated candidate 20261211_023642_v1
+produced a 6,156,308-byte RPX. The earlier touch results therefore do not
+validate the calibrated candidate. H, Back, and OK taps reached the
+expected calibrated regions in the diagnostic build. D-pad and A accepted nine UTF-16 units.
+The console logged DisappearInputForm and Destroy 244 ms apart and the
+game kept drawing afterward, confirming the original OK teardown crash
+did not recur in that run.
+
+System Settings calls VPADGetTPCalibratedPoint in place on the normal
+touch record of a copied VPADStatus at 0x021b9044 before passing it to
+SwkbdCalc. The filtered fields are preserved by that wrapper. It selects
+keyboard client version 3 before Create.

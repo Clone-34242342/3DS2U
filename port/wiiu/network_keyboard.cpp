@@ -14,7 +14,7 @@
 namespace wiiu::network_keyboard {
 namespace {
 std::mutex mutex;
-bool requested, opened, finished, ok, native_created;
+bool requested, opened, closing, finished, ok, native_created;
 std::string heading,text,original;
 unsigned maximum=128;
 bool password, numpad, game_input;
@@ -22,6 +22,7 @@ swkbd::Request rules;
 VPADStatus pad{};
 void *memory;
 FSClient *client;
+OSDynLoad_Module audio_module{};
 // Cemu renders its implementation of the system keyboard in the host UI.
 // Its exports omit the Wii U allocator and rendering entry points.
 struct HostKeyboard {
@@ -139,6 +140,10 @@ bool draw(void (*target)(bool)){
             host.create(nullptr, unsigned(nn::swkbd::RegionType::USA), 0, nullptr);
         } else {
             OSDynLoad_Release(module);
+            // The keyboard releases its audio dependency on Destroy. AX can
+            // still have an active interrupt thread using sndcore2.
+            if (!audio_module && OSDynLoad_Acquire("sndcore2.rpl", &audio_module) != OS_DYNLOAD_OK)
+                return unavailable();
             const auto bytes=nn::swkbd::GetWorkMemorySize(0);
             // WUT reports 25.5 MiB on retail Wii U. Let the allocator decide
             // whether the system keyboard's full workspace fits.
@@ -185,10 +190,11 @@ bool draw(void (*target)(bool)){
             return unavailable();
         }
         opened=true;
+        closing=false;
     }
     if (host.appear) {
         const bool accepted = host.accepted(nullptr);
-        const bool canceled = (pad.trigger & VPAD_BUTTON_B) != 0;
+        const bool canceled = (!game_input || rules.can_cancel) && (pad.trigger & VPAD_BUTTON_B) != 0;
         pad.trigger = 0;
         if (accepted || canceled) {
             text = accepted ? narrow(host.value(), maximum) : std::string{};
@@ -201,14 +207,22 @@ bool draw(void (*target)(bool)){
         }
         return true;
     }
-    nn::swkbd::ControllerInfo info;info.vpad=&pad;
-    if (game_input) {
+    VPADStatus input = pad;
+    if (closing) input = {};
+    if (game_input && !rules.can_cancel) {
+        input.hold &= ~VPAD_BUTTON_B;
+        input.trigger &= ~VPAD_BUTTON_B;
+        input.release &= ~VPAD_BUTTON_B;
+    }
+    nn::swkbd::ControllerInfo info;info.vpad=&input;
+    if (game_input && !closing) {
         const char16_t *current = nn::swkbd::GetInputFormString();
         const std::u16string_view value(current ? current : u"");
         const bool nonblank = value.find_first_not_of(u' ') != std::u16string_view::npos;
         const bool length_ok = value.size() <= maximum &&
             (rules.valid != 1 || !value.empty()) &&
-            ((rules.valid != 2 && rules.valid != 3) || nonblank) &&
+            (rules.valid != 2 || nonblank) &&
+            (rules.valid != 3 || value.empty() || nonblank) &&
             (rules.valid != 4 || value.size() == maximum);
         const auto digits = std::count_if(value.begin(), value.end(), [](char16_t c) { return c >= u'0' && c <= u'9'; });
         const bool characters_ok = (!rules.no_at || value.find(u'@') == std::u16string_view::npos) &&
@@ -217,15 +231,34 @@ bool draw(void (*target)(bool)){
             (!rules.digits_limited || digits <= rules.max_digits);
         nn::swkbd::SetEnableOkButton(length_ok && characters_ok);
     }
+    // The native keyboard reads tpNormal directly for key hit testing in
+    // its 1280x720 coordinate space. It calibrates the filtered samples
+    // itself for the controller pointer, so leave those samples raw.
+    if (input.tpNormal.touched) {
+        VPADTouchData calibrated{};
+        VPADGetTPCalibratedPoint(VPAD_CHAN_0, &calibrated, &input.tpNormal);
+        input.tpNormal = calibrated;
+    }
     nn::swkbd::Calc(info);pad.trigger=0;
     if(nn::swkbd::IsNeedCalcSubThreadFont())nn::swkbd::CalcSubThreadFont();
     if(nn::swkbd::IsNeedCalcSubThreadPredict())nn::swkbd::CalcSubThreadPredict();
-    const bool accept=nn::swkbd::IsDecideOkButton(nullptr);
-    if(accept||nn::swkbd::IsDecideCancelButton(nullptr)){
+    const bool accept=!closing && nn::swkbd::IsDecideOkButton(nullptr);
+    if(!closing && (accept || ((!game_input || rules.can_cancel) && nn::swkbd::IsDecideCancelButton(nullptr)))){
         text.clear();
         if(accept&&game_input)text=narrow(nn::swkbd::GetInputFormString(),maximum);
         else if(accept){const char16_t *p=nn::swkbd::GetInputFormString();for(unsigned i=0;p&&i<maximum&&p[i];i++){unsigned c=p[i];if(c>=32&&c<127)text+=char(c);}}
-        ok=accept;nn::swkbd::DisappearInputForm();release_native();opened=false;finished=true;return true;
+        ok=accept;
+        closing=true;
+        nn::swkbd::DisappearInputForm();
+        return true;
+    }
+    if (closing && nn::swkbd::GetStateInputForm() == nn::swkbd::State::Hidden &&
+        nn::swkbd::GetStateKeyboard() == nn::swkbd::State::Hidden) {
+        release_native();
+        closing=false;
+        opened=false;
+        finished=true;
+        return true;
     }
     if(target)target(true);
     nn::swkbd::DrawTV();

@@ -1756,7 +1756,7 @@ class App(QObject):
             before = len(self.jobs)
             self.openRecent(g['path'])
             if self.game and self.game.path == g['path']:
-                self.enqueueBuild()
+                self.enqueue_with_manifest()
             if len(self.jobs) != before:
                 added += 1
                 queued_ids.add(expected_base_id)
@@ -1783,18 +1783,22 @@ class App(QObject):
             self.tell('Choose an update destination', 'Select SD card or Wii U FTP.', 'warn')
             return
         self.set(bulkScanning=True)
+        cache = Path(self.build_folder()) / 'ftp-base-manifests'
 
         def work():
             try:
-                if target == 'card':
-                    roots = (Path(card) / 'install', Path(card) / '3DS2U' / 'base-manifests')
-                    manifests = [str(path) for root in roots if root.is_dir() for path in root.rglob('*.base.json')]
-                else:
-                    manifests = wiiu_ftp.fetch_base_manifests(address, Path(self.build_folder()) / 'ftp-base-manifests')
+                manifests = self.destination_manifests(target, address if target == 'wiiu' else card, cache)
                 self.updateEvent.emit('bulk-manifests', (target, address, manifests, ''))
             except (OSError, wiiu_ftp.SendError) as error:
                 self.updateEvent.emit('bulk-manifests', (target, address, [], str(error)))
         threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def destination_manifests(target, destination, cache):
+        if target == 'wiiu':
+            return wiiu_ftp.fetch_base_manifests(destination, cache)
+        roots = (Path(destination) / 'install', Path(destination) / '3DS2U' / 'base-manifests')
+        return [str(path) for root in roots if root.is_dir() for path in root.rglob('*.base.json')]
 
     def queue_manifest_updates(self, target, address, manifests, error):
         self.set(bulkScanning=False)
@@ -1806,6 +1810,11 @@ class App(QObject):
         if not manifests:
             self.tell('No base manifests found', 'No matching .base.json files were found in the SD install folder or 3DS2U recovery folder.', 'warn')
             return
+        by_id = self.manifests_by_title(manifests)
+        self.queue_matched_updates(target, address, by_id)
+
+    @staticmethod
+    def manifests_by_title(manifests):
         by_id = {}
         seen_bases = set()
         for path in manifests:
@@ -1818,6 +1827,9 @@ class App(QObject):
             if generation not in seen_bases:
                 seen_bases.add(generation)
                 by_id.setdefault(base_id, []).append((path, record))
+        return by_id
+
+    def queue_matched_updates(self, target, address, by_id):
         self.setTarget(target)
         if target == 'wiiu':
             self.setWiiuAddress(address)
@@ -1850,7 +1862,7 @@ class App(QObject):
             self.st['wup_base_manifest'] = manifest
             self.set(wupBaseText=manifest, hasWupBase=True)
             before = len(self.jobs)
-            self.enqueueBuild()
+            self.enqueue_with_manifest()
             added += len(self.jobs) - before
             self.setLibraryOutputFormat(self._library_formats.get(path, 'wup'))
         if added:
@@ -1986,22 +1998,6 @@ class App(QObject):
         if self.game and self.game.path == path:
             self.setLibraryOutputFormat(selected_format)
             self.refresh_cards()
-            if self._s['outputFormat'] in ('wup-update', 'launcher-shaders', 'launcher-module', 'launcher-both'):
-                info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
-                manifest = self.st.get('wup_base_manifest', '')
-                try:
-                    expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
-                    pipeline.wup_update.read_manifest(manifest, expected)
-                except (OSError, ValueError):
-                    self.chooseWupBase()
-                manifest = self.st.get('wup_base_manifest', '')
-                try:
-                    expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
-                    pipeline.wup_update.read_manifest(manifest, expected)
-                except (OSError, ValueError):
-                    self.tell('The installed base manifest is required',
-                              'Choose the .base.json from this game’s installed full WUP.', 'warn')
-                    return
             self.build()
         else:
             self.setLibraryOutputFormat(previous_format)
@@ -3123,6 +3119,7 @@ class App(QObject):
             self.st['wup_base_manifest'] = path
             self.set(wupBaseText=path, hasWupBase=True)
             save_settings(self.st)
+        return path
 
     @Slot()
     def clearWupBase(self):
@@ -3430,6 +3427,9 @@ class App(QObject):
         if what == 'bulk-manifests':
             self.queue_manifest_updates(*value)
             return
+        if what == 'single-manifest':
+            self.finish_manifest_lookup(*value)
+            return
         if what == 'covers':
             title, found = value
             if self.game and f'{self.game.title_id:016x}' == title:
@@ -3473,8 +3473,81 @@ class App(QObject):
     # ---- building
     @Slot()
     def build(self):
+        self.prepare_individual_build()
+
+    def prepare_individual_build(self, enqueue=False):
+        if self._s['bulkScanning']:
+            return
+        if self.game and not self.busy() and self._s['outputFormat'] in (
+                'wup-update', 'launcher-shaders', 'launcher-module', 'launcher-both'):
+            target = self._s['target']
+            if target in ('card', 'wiiu'):
+                self.lookup_manifest(target, enqueue)
+                return
+        self.submit_individual_build(enqueue)
+
+    def submit_individual_build(self, enqueue):
+        if enqueue:
+            self.enqueue_with_manifest()
+        else:
+            self.build_with_manifest()
+
+    def build_with_manifest(self):
         if job := self.build_job():
             self.launch_build(job)
+
+    def lookup_manifest(self, target, enqueue):
+        self.refresh_cards()
+        destination = self.st.get('wiiu_address' if target == 'wiiu' else 'card', '')
+        if not destination:
+            self.tell('Choose an update destination',
+                      'Enter the Wii U FTP address.' if target == 'wiiu' else 'Insert the SD card.', 'warn')
+            return
+        info = pipeline.profile_for(self.game) or pipeline.derived(self.game)
+        try:
+            expected = pipeline.native_output_id(int(info['title_id'], 16), self.game.title_id)
+        except ValueError as error:
+            self.tell('This WUP identity is unsupported', str(error), 'error')
+            return
+        selected = (self.game.path, self._s['outputFormat'], target, destination)
+        cache = Path(self.build_folder()) / 'ftp-base-manifests'
+        self.set(bulkScanning=True)
+
+        def work():
+            try:
+                paths = self.destination_manifests(target, destination, cache)
+                matches = self.manifests_by_title(paths).get(expected, [])
+                self.updateEvent.emit('single-manifest', (selected, expected, matches, '', enqueue))
+            except (OSError, wiiu_ftp.SendError) as error:
+                self.updateEvent.emit('single-manifest', (selected, expected, [], str(error), enqueue))
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_manifest_lookup(self, selected, expected, matches, error, enqueue):
+        self.set(bulkScanning=False)
+        _, _, target, _ = selected
+        destination = self.st.get('wiiu_address' if target == 'wiiu' else 'card', '')
+        if self.busy() or not self.game or selected != (
+                self.game.path, self._s['outputFormat'], self._s['target'], destination):
+            return
+        if error:
+            self.tell('Could not read base manifests', error, 'error')
+            return
+        if len(matches) != 1:
+            # A manual choice is only needed when the destination has no
+            # matching manifest or has more than one installed build identity.
+            if self.chooseWupBase():
+                self.submit_individual_build(enqueue)
+            return
+        path, record = matches[0]
+        self.match_bulk_extras(record['inputs'])
+        if pipeline.installed_input_summary(self.game, self.update, self.dlc) != record['inputs']:
+            self.tell('Some installed inputs are missing',
+                      f'The original dump, update and DLC are required for {expected:016X}.', 'warn')
+            return
+        self.st['wup_base_manifest'] = path
+        self.set(wupBaseText=path, hasWupBase=True)
+        save_settings(self.st)
+        self.submit_individual_build(enqueue)
 
     def build_job(self):
         if not self.game or self.busy() or self._s['updateState'] == 'restarting':
@@ -3607,6 +3680,9 @@ class App(QObject):
 
     @Slot()
     def enqueueBuild(self):
+        self.prepare_individual_build(enqueue=True)
+
+    def enqueue_with_manifest(self):
         job = self.build_job()
         if not job:
             return
