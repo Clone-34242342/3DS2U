@@ -1,4 +1,5 @@
 // dsp::DSP: the service side. The audio processing itself (HLE of the DSP firmware) is in runtime/audio/.
+#include "../audio/dsp_shared.h"
 #include "../audio_iface.h"
 #include "../service.h"
 #include "services.h"
@@ -79,10 +80,29 @@ struct Dsp : Service {
         case 0x0020:  // ForceHeadphoneOut
             ipc.ok();
             break;
-        case 0x000C:  // ConvertProcessAddressFromDspDram
+        case 0x000C: {  // ConvertProcessAddressFromDspDram
+            const u32 word = ipc[1];
+            const u32 offset = (word << 1) + 0x40000;
+            const u32 address = mem::DSP_BASE + offset;
+            if (g_verbose >= 3) {
+                using namespace audio::hle;
+                const bool second = offset >= kRegion1;
+                const u32 region = second ? kRegion1 : kRegion0;
+                const u32 field = offset - region;
+                const char *name = "other";
+                if (field >= offsetof(SharedMemory, final_samples) &&
+                    field < offsetof(SharedMemory, final_samples) + sizeof(SharedMemory::final_samples))
+                    name = "final PCM";
+                else if (field >= offsetof(SharedMemory, intermediate) &&
+                         field < offsetof(SharedMemory, intermediate) + sizeof(SharedMemory::intermediate))
+                    name = "aux PCM";
+                rt_log("[dsp] map word=%08x guest=%08x region=%u field=%08x (%s)\n",
+                       word, address, unsigned(second), field, name);
+            }
             ipc.ok(2);
-            ipc.set(2, (ipc[1] << 1) + mem::DSP_BASE + 0x40000);
+            ipc.set(2, address);
             break;
+        }
         case 0x000D: {  // WriteProcessPipe(channel, size, static buffer)
             u32 ch = ipc[1], size = ipc[2], src = ipc[4];
             audio::pipe_write(ch, gptr(src), size);

@@ -18,6 +18,8 @@ struct MenuSound {
 void play_menu_sound(const MenuSound &s, float volume);
 void stop_menu_sounds();
 void menu_click();
+bool adpcm_ahead_requested();
+void set_debug_dsp_test(bool enabled);
 void report_output_timing();  // audio thread only; bounded queue/recovery summary
 }
 

@@ -6232,10 +6232,11 @@ static overlay::Rows menu_rows() {
 #endif
         menu_can_open_converter_home,
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
-        true);
+        true,
 #else
-        false);
+        false,
 #endif
+        true);
 }
 static volatile bool menu_is_open;
 static volatile int menu_item, menu_speed = 100, menu_volume = 100;
@@ -6460,6 +6461,10 @@ void menu_input(u32 pressed, bool toggle) {
         wiiu::settings_due = true;
     }
 #endif
+    if (menu_item == rows.dsp_test && (dir || (pressed & VPAD_BUTTON_A))) {
+        const bool enabled = dir ? dir > 0 : !audio::adpcm_ahead_requested();
+        audio::set_debug_dsp_test(enabled);
+    }
 #ifdef RECOMP_RESUMABLE
     if (pressed & VPAD_BUTTON_A) {
         const int save_item = rows.states;
@@ -6518,10 +6523,11 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     draw_rect(w, h, 127, 60, 727, 470, 0, 0, 1, 1);
     set_blit_colors(0, 0, 0, 0.42f, 0.27f, 0.08f);
     draw_rect(w, h, 127, 60, 727, 104, 0, 0, 1, 1);
-    const int count = menu_rows().count();
-    const float rowh = count > 12 ? 24 : count > 10 ? 27 : count == 10 ? 33 : 36, top = 114;  // a tenth line (the frame limit): closer together, in the same box
+    const auto rows = menu_rows();
+    const int count = rows.count();
+    const float rowh = count > 13 ? 314.0f / count : count > 10 ? 27 : count == 10 ? 33 : 36, top = 114;
     set_blit_colors(0, 0, 0, 1.0f, 0.45f, 0.0f);
-    draw_rect(w, h, 145, top + menu_item * rowh - 4, 709, top + menu_item * rowh + (count > 10 ? 27 : count == 10 ? 32 : 38), 0, 0, 1, 1);
+    draw_rect(w, h, 145, top + menu_item * rowh - 4, 709, top + menu_item * rowh + rowh - 1, 0, 0, 1, 1);
     GX2SetPixelTexture(&font_tex, 0);
     GX2SetPixelSampler(&lut_sampler, 0);
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
@@ -6549,6 +6555,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const char *items[16] = {"BACK TO THE GAME", line, vol, lang, tv, pad, res, g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF"};
     int item_count = 8;
     if (cap_game) items[item_count++] = cap;
+    items[item_count++] = audio::adpcm_ahead_requested() ? "ENABLE DEBUG DSP TEST: ON" : "ENABLE DEBUG DSP TEST: OFF";
 #ifdef RECOMP_RESUMABLE
     items[item_count++] = "SAVE STATE";
     items[item_count++] = checkpoint::has_state() ? "LOAD STATE" : "LOAD STATE (EMPTY)";
@@ -6571,7 +6578,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     }
     if (menu_item == 6 && g_settings.resolution != start_resolution) hint = "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
 #ifdef RECOMP_RESUMABLE
-    const int state_item = cap_game ? 9 : 8;
+    const int state_item = rows.states;
     if (menu_item == state_item || menu_item == state_item + 1)
         if (const char *result = checkpoint::result_message()) hint = result;
 #endif
@@ -6642,6 +6649,8 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
 #endif
     labels[rows.smooth] = "Screen Filter";
     values[rows.smooth] = screen_smooth.load(std::memory_order_relaxed) ? "Smooth" : "Sharp";
+    labels[rows.dsp_test] = "Enable Debug DSP Test";
+    values[rows.dsp_test] = audio::adpcm_ahead_requested() ? "On" : "Off";
     labels[rows.network] = "Network Settings";
     if (rows.home >= 0) labels[rows.home] = "Close Game and Return to 3DS HOME";
     if (rows.storage >= 0) labels[rows.storage] = "Shared Storage";

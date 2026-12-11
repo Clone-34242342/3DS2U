@@ -622,10 +622,12 @@ static void build_romfs_index() {
 }
 
 #ifdef __WIIU__
-// Hold the first read of each Mario Kart 7 music stream in memory.
+// Mario Kart 7 opens BCSTM streams with a 0x140-byte read, including
+// the normal and final-lap versions. Cache the prefix without loading audio data.
+constexpr size_t kTrackMusicPrefixBytes = 0x140;
 struct StreamHeader {
     u64 offset;
-    std::array<u8, 64> bytes;
+    std::array<u8, kTrackMusicPrefixBytes> bytes;
 };
 static std::vector<StreamHeader> track_music_headers;
 
@@ -654,6 +656,7 @@ static OSEvent course_music_signal;
 static OSThread course_music_thread;
 static std::atomic<bool> course_music_worker_started;
 static CourseMusic requested_course_music{};
+static u64 course_music_queued_ns;
 static u64 course_music_generation;
 
 static std::atomic<unsigned> foreground_romfs_reads;
@@ -698,12 +701,15 @@ static int cache_course_music(int, void*) {
     while (!romfs_workers_stopping) {
         OSWaitEvent(&course_music_signal);
         if (romfs_workers_stopping) break;
+        u64 picked;
         CourseMusic request;
-        u64 generation;
+        u64 generation, queued;
         {
             std::lock_guard<std::mutex> lock(course_music_mutex);
             request = requested_course_music;
             generation = course_music_generation;
+            queued = course_music_queued_ns;
+            picked = real_ns();
         }
         if (last == generation) continue;
         last = generation;
@@ -753,11 +759,12 @@ static int cache_course_music(int, void*) {
             std::lock_guard<std::mutex> lock(course_music_mutex);
             if (romfs_workers_stopping || course_music_generation != last) break;
         }
-        LOG("[course-music] course %llx: async normal %u/%u bytes, final %u/%u bytes in %llu ms\n",
+        LOG("[course-music] course %llx: async normal %u/%u bytes, final %u/%u bytes in %llu ms, queue to worker %llu us\n",
             (unsigned long long)request.offset,
             (unsigned)loaded[0], (unsigned)request.stream_size[0],
             (unsigned)loaded[1], (unsigned)request.stream_size[1],
-            (unsigned long long)((real_ns() - started) / 1000000));
+            (unsigned long long)((real_ns() - started) / 1000000),
+            (unsigned long long)((picked - queued) / 1000));
     }
     close(fd);
     free(buffer);
@@ -813,6 +820,7 @@ static void warm_course_music(u64 offset) {
         std::lock_guard<std::mutex> lock(course_music_mutex);
         if (requested_course_music.stream_offset[0] == it->stream_offset[0]) return;
         requested_course_music = *it;
+        course_music_queued_ns = real_ns();
         ++course_music_generation;
     }
     OSSignalEvent(&course_music_signal);
@@ -1031,7 +1039,7 @@ static void preload_track_music_headers() {
 }
 
 static bool read_track_music_header(void *dst, u64 offset, u32 size) {
-    if (size > 64 || track_music_headers.empty()) return false;
+    if (size > kTrackMusicPrefixBytes || track_music_headers.empty()) return false;
     auto it = std::upper_bound(track_music_headers.begin(), track_music_headers.end(), offset,
         [](u64 at, const StreamHeader &header) { return at < header.offset; });
     if (it == track_music_headers.begin()) return false;

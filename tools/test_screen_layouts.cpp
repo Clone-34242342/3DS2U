@@ -126,6 +126,11 @@ int main() {
                 CHECK(modern.quit == modern.network + 1 + home, "the remaining actions overlap");
                 CHECK(modern.home == (home ? modern.quit - 1 : -1), "HOME visibility is wrong");
                 CHECK(modern.network == modern.states + 2 * states, "checkpoint controls overlap another action");
+                const wiiu::overlay::Rows debug(cap, states, true, home, true, true);
+                CHECK(debug.dsp_test == debug.smooth + 1 && debug.states == debug.dsp_test + 1,
+                      "the DSP test overlaps another setting");
+                CHECK(debug.hit(427, int(debug.top(debug.dsp_test) + debug.height() / 2)) == debug.dsp_test,
+                      "tap missed the DSP test");
                 for (int row = 0; row < modern.count(); ++row) {
                     const int middle = (int)(modern.top(row) + modern.height() / 2);
                     CHECK(modern.hit(427, middle) == row, "tap missed menu row %d", row);

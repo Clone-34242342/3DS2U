@@ -15,6 +15,8 @@
 #include "rt.h"
 #include "fake_audio_sdk.h"
 
+extern "C" { u8 *g_mem; }
+
 namespace hal {
 std::unordered_map<void *, size_t> blocks;
 size_t allocated, peak, voices, full_flushes;
@@ -22,7 +24,8 @@ AXVoice *channels[8]{};
 int fail_alloc_at, fail_voice_at, alloc_attempts, voice_attempts, init_calls, quit_calls;
 uint64_t now, stop, consumed, fraction, supplied;
 int ppm;
-bool quitting_clock;
+bool quitting_clock, dsp_trial, default_mixer_override;
+unsigned mixer;
 std::atomic<bool> hold_offsets{}, entered_offsets{}, release_offsets{};
 void *allocate(size_t align, size_t size) {
     if (++alloc_attempts == fail_alloc_at) return nullptr;
@@ -63,11 +66,28 @@ void rt_log(const char *format, ...) { va_list args; va_start(args, format); vfp
 #undef free
 #undef memalign
 
-void AXInitWithParams(const AXInitParams *) { hal::init_calls++; }
+bool wiiu::debug_flag(const char *name) {
+    if (!strcmp(name, "ax-dsp-mixer")) return hal::dsp_trial;
+    if (!strcmp(name, "ax-default-mixer")) return hal::default_mixer_override;
+    return false;
+}
+
+void audio::report_dsp_timing() {}
+
+void AXInitWithParams(const AXInitParams *) {
+    hal::init_calls++;
+    hal::mixer = AX_VOICE_RENDERER_AUTO;
+}
+int AXSetDefaultMixerSelect(unsigned mixer) {
+    const unsigned previous = hal::mixer;
+    hal::mixer = mixer;
+    return previous;
+}
 void AXQuit() { hal::quit_calls++; }
 AXVoice *AXAcquireVoice(unsigned, void *, void *) {
     if (++hal::voice_attempts == hal::fail_voice_at) return nullptr;
     auto *voice = new AXVoice{};
+    voice->renderer = hal::mixer;
     for (auto &channel : hal::channels)
         if (!channel) { channel = voice; hal::voices++; return voice; }
     assert(false && "HAL voice limit exceeded");
@@ -80,7 +100,20 @@ void AXFreeVoice(AXVoice *voice) {
 }
 void AXVoiceBegin(AXVoice *voice) { assert(voice); }
 void AXVoiceEnd(AXVoice *voice) { assert(voice); }
+AXAuxCallback fake_aux_callback;
+int AXGetAuxCallback(unsigned, unsigned, unsigned, AXAuxCallback *fn, void **context) {
+    *fn = fake_aux_callback;
+    *context = nullptr;
+    return 0;
+}
+int AXRegisterAuxCallback(unsigned, unsigned, unsigned, AXAuxCallback fn, void *) {
+    fake_aux_callback = fn;
+    return 0;
+}
+unsigned AXGetInputSamplesPerFrame() { return 144; }
+bool AXIsVoiceRunning(AXVoice *v) { return v->playing; }
 void AXSetVoiceType(AXVoice *, unsigned) {}
+void AXSetVoiceAdpcm(AXVoice *, AXVoiceAdpcm *) {}
 void AXSetVoiceState(AXVoice *voice, unsigned state) { voice->playing = state == AX_VOICE_STATE_PLAYING; }
 void AXSetVoiceVe(AXVoice *, const AXVoiceVeData *) {}
 void AXSetVoiceDeviceMix(AXVoice *, unsigned, unsigned, const AXVoiceDeviceMixData *) {}
@@ -95,7 +128,7 @@ void AXGetVoiceOffsets(AXVoice *voice, AXVoiceOffsets *offsets) {
 }
 void AXSetVoiceSrcType(AXVoice *, unsigned) {}
 void AXSetVoiceSrcRatio(AXVoice *voice, float ratio) {
-    if (voice == click_voice) assert(ratio == 1.0f);
+    if (voice == click_voice || (voice == adpcm_probe_voice && !adpcm_probe_audible)) assert(ratio == 1.0f);
     else assert(ratio > 0.68f && ratio < 0.69f);
 }
 unsigned AXGetInputSamplesPerSec() { return 48000; }
@@ -251,6 +284,117 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 4 && !strcmp(argv[1], "--startup")) return startup_probe(argv[2], atoi(argv[3]));
     audio::init();
+    assert(voice[0]->renderer == AX_VOICE_RENDERER_AUTO && voice[1]->renderer == AX_VOICE_RENDERER_AUTO);
+    audio::shutdown();
+    hal::dsp_trial = true;
+    audio::init();
+    assert(voice[0]->renderer == AX_VOICE_RENDERER_DSP && voice[1]->renderer == AX_VOICE_RENDERER_DSP);
+    audio::shutdown();
+    hal::default_mixer_override = true;
+    audio::init();
+    assert(voice[0]->renderer == AX_VOICE_RENDERER_AUTO && voice[1]->renderer == AX_VOICE_RENDERER_AUTO);
+    hal::dsp_trial = hal::default_mixer_override = false;
+    assert(audio::set_output_renderer(false));
+    assert(hal::voices == 2 && voice[0]->renderer == AX_VOICE_RENDERER_CPU);
+    start_voices();
+    voice[0]->offsets.currentOffset = 123;
+    hal::fail_voice_at = hal::voice_attempts + 2;
+    assert(!audio::set_output_renderer(true));
+    assert(hal::voices == 2 && voice[0]->renderer == AX_VOICE_RENDERER_CPU && voice[0]->playing);
+    assert(audio::set_output_renderer(true));
+    assert(hal::voices == 2 && voice[0]->renderer == AX_VOICE_RENDERER_DSP && voice[1]->playing);
+    assert(voice[0]->offsets.currentOffset == 123 && voice[1]->offsets.currentOffset == 123);
+    assert(audio::set_adpcm_probe(true));
+    const u8 adpcm[kAdpcmProbeBytes]{};
+    const s16 coefficients[16]{};
+    audio::probe_adpcm_buffer(adpcm, kAdpcmProbeSamples, coefficients, 0, 0);
+    assert(hal::voices == 3 && adpcm_probe_voice->playing);
+    assert(adpcm_probe_voice->offsets.currentOffset == 2 &&
+           adpcm_probe_voice->offsets.endOffset == kAdpcmProbeBytes * 2 - 1);
+    assert(fake_aux_callback);
+    s32 aux[kProbeAxFrameSamples]{};
+    s32 *channels[] = {aux};
+    aux[3] = -1234;
+    fake_aux_callback(channels, nullptr);
+    assert(aux[3] == 0 && adpcm_probe_capture_samples == 1 && adpcm_probe_capture_peak == 1234);
+    adpcm_probe_written = 0;
+    fake_aux_callback(channels, &adpcm_probe_written);
+    assert(adpcm_probe_written == 0);
+    aux[3] = -1234;
+    fake_aux_callback(channels, &adpcm_probe_written);
+    assert(aux[3] == 0 && adpcm_probe_written == kProbeAxFrameSamples);
+    assert(adpcm_probe_hardware[3] == -1234 && adpcm_probe_capture_samples == 1);
+    assert(audio::set_adpcm_probe(false));
+    assert(hal::voices == 2 && !fake_aux_callback);
+    assert(audio::set_adpcm_probe(true));
+    audio::probe_adpcm_buffer(adpcm, 15, coefficients, 0, 0);
+    assert(adpcm_probe_voice->offsets.endOffset == 18);
+    assert(audio::set_adpcm_probe(false));
+    assert(audio::set_adpcm_probe(true));
+    audio::probe_adpcm_buffer(adpcm, kAdpcmProbeSamples + 100, coefficients, 0, 0);
+    assert(adpcm_probe_voice->offsets.endOffset == kAdpcmProbeBytes * 2 - 1);
+    assert(audio::set_adpcm_probe(false));
+    assert(audio::set_adpcm_probe(true, true));
+    audio::probe_adpcm_buffer(adpcm, kAdpcmProbeSamples, coefficients, 0, 0);
+    assert(ring_audition_muted && !fake_aux_callback && adpcm_probe_voice->playing);
+    adpcm_probe_voice->playing = false;
+    const audio::hle::Sample silent_tick[160]{};
+    audio::hle::host_output(silent_tick, 160);
+    assert(!ring_audition_muted && hal::voices == 2);
+    u8 coded[16]{0, 0x12};
+    audio::hle::Sample expected[14]{}, reused[14]{};
+    audio::hle::AdpcmState prior{}, expected_history{};
+    audio::hle::decode_adpcm(coded, 14, coefficients, expected_history, expected);
+    for (unsigned i = 0; i < 14; ++i) verified_adpcm.pcm[i] = expected[i][0];
+    std::copy_n(coded, sizeof coded, verified_adpcm.bytes.begin());
+    verified_adpcm.count = 14;
+    verified_adpcm_count = 14;
+    assert(!audio::read_verified_adpcm(coded, 0, 14, coefficients, prior, reused));
+    assert(audio::set_verified_adpcm_reuse(true));
+    assert(audio::read_verified_adpcm(coded, 0, 14, coefficients, prior, reused));
+    assert(std::equal(std::begin(reused), std::end(reused), std::begin(expected)));
+    assert(prior.yn1 == expected_history.yn1 && prior.yn2 == expected_history.yn2);
+    coded[1] ^= 1;
+    prior = {};
+    assert(!audio::read_verified_adpcm(coded, 0, 14, coefficients, prior, reused));
+    // A provisional history must fall back until the live predictor converges.
+    coded[1] ^= 1;
+    s16 continuation_coefficients[16]{1024, 0};
+    audio::hle::Sample provisional[28]{}, reference[28]{};
+    audio::hle::AdpcmState zero{}, live{100, 50}, reference_history = live;
+    audio::hle::decode_adpcm(coded, 28, continuation_coefficients, zero, provisional);
+    audio::hle::decode_adpcm(coded, 28, continuation_coefficients, reference_history, reference);
+    verified_adpcm.initial_history = {};
+    std::copy_n(continuation_coefficients, 16, verified_adpcm.coefficients.begin());
+    std::copy_n(coded, sizeof coded, verified_adpcm.bytes.begin());
+    for (unsigned i = 0; i < 28; ++i) verified_adpcm.pcm[i] = provisional[i][0];
+    verified_adpcm.count = 28;
+    verified_adpcm_count = 28;
+    assert(!audio::read_verified_adpcm(coded, 0, 14, continuation_coefficients, live, reused));
+    audio::hle::decode_adpcm(coded, 14, continuation_coefficients, live, reused);
+    verified_adpcm_source = reinterpret_cast<uintptr_t>(coded);
+    u8 unrelated[8]{};
+    assert(!audio::read_verified_adpcm(unrelated, 14, 14, continuation_coefficients, live, reused));
+    coded[9] ^= 1;
+    assert(!audio::read_verified_adpcm(coded + 8, 14, 14, continuation_coefficients, live, reused));
+    coded[9] ^= 1;
+    assert(audio::read_verified_adpcm(coded + 8, 14, 14, continuation_coefficients, live, reused));
+    assert(std::equal(std::begin(reused), std::end(reused), reference + 14));
+    assert(live.yn1 == reference_history.yn1 && live.yn2 == reference_history.yn2);
+#ifdef RECOMP_RESUMABLE
+    assert(audio::set_adpcm_probe(true));
+    audio::probe_adpcm_buffer(coded, 28, continuation_coefficients, 0, 0);
+    assert(adpcm_probe_voice && hal::voices == 3);
+    audio::checkpoint_clear_output();
+    assert(!adpcm_probe_voice && !fake_aux_callback && hal::voices == 2);
+    assert(!verified_adpcm_count && !adpcm_probe_armed);
+#endif
+    assert(!audio::adpcm_ahead_requested());
+    audio::set_debug_dsp_test(true);
+    assert(audio::adpcm_ahead_requested());
+    audio::set_debug_dsp_test(false);
+    assert(!audio::adpcm_ahead_requested() && !verified_adpcm_enabled);
+    audio::set_verified_adpcm_reuse(false);
     audio::set_volume(0);
     audio::menu_click();
     assert(hal::voices == 2);

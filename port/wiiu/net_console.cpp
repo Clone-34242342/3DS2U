@@ -30,6 +30,8 @@
 #include "save_backup.h"
 #include "wiiu.h"
 
+namespace audio { bool set_output_renderer(bool dsp); bool set_adpcm_probe(bool armed, bool audible); bool set_verified_adpcm_reuse(bool enabled); bool set_adpcm_ahead(bool enabled); }
+
 namespace kernel {
 void live_feed(const char *line);  // services/hid.cpp
 void diagnostics_report();
@@ -390,6 +392,12 @@ bool run_command(int c, char *line) {
     } else if (sscanf(line, "set %15s %u", name, &a) == 2) {  // a renderer switch, from now on: uberall, uberfb, cpuvs 0|1, trace <draws>
         bool accepted;
         if (!strcmp(name, "avtime") && a <= 1) { wiiu::set_av_timing(a != 0); accepted = true; }
+        else if (!strcmp(name, "axoutput") && a <= 1) { accepted = audio::set_output_renderer(a != 0); }
+        else if (!strcmp(name, "axadpcm") && a <= 1) { accepted = audio::set_adpcm_probe(a != 0, false); }
+        else if (!strcmp(name, "axlisten") && a <= 1) { accepted = audio::set_adpcm_probe(a != 0, true); }
+        else if (!strcmp(name, "axreuse") && a <= 1) { accepted = audio::set_verified_adpcm_reuse(a != 0); }
+        else if (!strcmp(name, "axahead") && a <= 1) { accepted = audio::set_adpcm_ahead(a != 0); }
+        else if (!strcmp(name, "axoffload") && a <= 1) { audio::set_debug_dsp_test(a != 0); accepted = true; }
         else if (!strcmp(name, "romfswarm") && a <= 1) { kernel::set_romfs_warm_enabled(a != 0); accepted = true; }
         else if (!strcmp(name, "diag") && a <= 3) { wiiu::set_diagnostics_level(a); accepted = true; }
         else if (!strcmp(name, "diagthread") && a <= 65535) { kernel::set_diagnostics_thread(a); accepted = true; }

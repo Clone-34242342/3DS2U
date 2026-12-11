@@ -2,11 +2,13 @@
 
 namespace wiiu::overlay {
 struct Rows {
-    int smooth, states, network, home, storage, quit;
+    int smooth, dsp_test, states, network, home, storage, quit;
 
-    constexpr Rows(bool cap, bool resumable, bool modern, bool converter_home = false, bool shared_storage = false)
+    constexpr Rows(bool cap, bool resumable, bool modern, bool converter_home = false,
+                   bool shared_storage = false, bool debug_dsp = false)
         : smooth(modern ? (cap ? 9 : 8) : -1),
-          states((cap ? 9 : 8) + modern), network(states + 2 * resumable),
+          dsp_test(debug_dsp ? (cap ? 9 : 8) + modern : -1),
+          states((cap ? 9 : 8) + modern + debug_dsp), network(states + 2 * resumable),
           home(converter_home ? network + 1 : -1),
           storage(shared_storage ? network + 1 + converter_home : -1),
           quit(network + 1 + converter_home + shared_storage) {}

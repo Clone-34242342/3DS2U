@@ -5,7 +5,22 @@
 
 #include "dsp_hle.h"
 
+#ifdef __WIIU__
+namespace wiiu { bool av_timing_enabled(); }
+namespace audio {
+void probe_adpcm_buffer(const u8 *, u32, const s16[16], s16, s16);
+bool adpcm_ahead_requested();
+bool adpcm_ahead_can_submit();
+bool prepare_adpcm_ahead(const u8 *, u32, const s16[16], s16, s16);
+bool read_verified_adpcm(const u8 *, unsigned, size_t, const s16[16], hle::AdpcmState &, hle::Sample *);
+}
+#endif
+
 namespace audio::hle {
+
+static bool silent_gain(const std::array<float, 4> &gains) {
+    return std::all_of(gains.begin(), gains.end(), [](float gain) { return gain == 0.0f; });
+}
 
 // ---- filters
 
@@ -193,6 +208,11 @@ bool Source::dequeue() {
         st.have_buffer = false;
         return true;
     }
+#ifdef __WIIU__
+    if (b.format == Format::ADPCM && b.channels == 1 && !b.looping &&
+        b.play_position == 0 && st.rate == 1.0f)
+        audio::probe_adpcm_buffer(p, b.length, st.adpcm_coeffs.data(), st.adpcm.yn1, st.adpcm.yn2);
+#endif
     // ADPCM is decoded incrementally by fetch() (from the start, even with a play position), so a
     // long buffer does not stall one frame; PCM is read straight from guest memory.
     st.decoded.clear();
@@ -221,6 +241,12 @@ size_t Source::fetch(Sample *out, size_t max) {
     max = std::min<size_t>(max, cur_remaining());
     if (max == 0) return 0;
     if (st.cur_format == Format::ADPCM) {
+        const auto decode = [&](const u8 *data, u32 first, size_t count, AdpcmState &state, Sample *dst) {
+#ifdef __WIIU__
+            if (audio::read_verified_adpcm(data, first, count, st.adpcm_coeffs.data(), state, dst)) return;
+#endif
+            decode_adpcm(data, count, st.adpcm_coeffs.data(), state, dst);
+        };
 #if defined(__WIIU__) && !defined(RECOMP_RESUMABLE)
         // Keep the predictor at the start of the current codec frame.
         // Interpolation may ask for samples it doesn't consume, so decode any
@@ -233,19 +259,18 @@ size_t Source::fetch(Sample *out, size_t max) {
         if (!data) return 0;
         Sample frame[frame_samples];
         while (st.adpcm_decoded < start) {
-            decode_adpcm(data + st.adpcm_decoded / frame_samples * frame_bytes,
-                         frame_samples, st.adpcm_coeffs.data(), st.adpcm, frame);
+            decode(data + st.adpcm_decoded / frame_samples * frame_bytes, st.adpcm_decoded,
+                   frame_samples, st.adpcm, frame);
             st.adpcm_decoded += frame_samples;
         }
         auto predictor = st.adpcm;
         const u32 offset = st.pos - start;
         const u32 first_end = std::min(end, start + frame_samples);
-        decode_adpcm(data + start / frame_samples * frame_bytes, first_end - start,
-                     st.adpcm_coeffs.data(), predictor, frame);
+        decode(data + start / frame_samples * frame_bytes, start, first_end - start, predictor, frame);
         std::copy_n(frame + offset, first_end - st.pos, out);
         if (first_end < end)
-            decode_adpcm(data + first_end / frame_samples * frame_bytes, end - first_end,
-                         st.adpcm_coeffs.data(), predictor, out + first_end - st.pos);
+            decode(data + first_end / frame_samples * frame_bytes, first_end, end - first_end,
+                   predictor, out + first_end - st.pos);
         // Processing the final sample commits this predictor in generate().
         st.decoded_end = predictor;
 #else
@@ -255,8 +280,8 @@ size_t Source::fetch(Sample *out, size_t max) {
             const u8 *p = phys_range(st.cur_paddr & ~3u, ((u64)upto + 13) / 14 * 8);
             if (!p) return 0;
             st.decoded.resize(upto);
-            decode_adpcm(p + st.adpcm_decoded / 14 * 8, upto - st.adpcm_decoded, st.adpcm_coeffs.data(),
-                         st.adpcm, st.decoded.data() + st.adpcm_decoded);
+            decode(p + st.adpcm_decoded / 14 * 8, st.adpcm_decoded, upto - st.adpcm_decoded,
+                   st.adpcm, st.decoded.data() + st.adpcm_decoded);
             st.adpcm_decoded = upto;
         }
         std::copy_n(st.decoded.begin() + st.pos, max, out);
@@ -303,6 +328,17 @@ void Source::generate() {
 #else
     thread_local std::vector<Sample> scratch;
 #endif
+#ifdef __WIIU__
+    const bool profile = wiiu::av_timing_enabled();
+#else
+    const bool profile = g_verbose >= 3;
+#endif
+    const auto route_silent = [&](int bus) {
+        return silent_gain(st.gain[bus]) && (!st.gain_ramp[bus] || silent_gain(st.gain_ramp_start[bus]));
+    };
+    const bool dry = profile && !st.filters.simple_on && !st.filters.biquad_on &&
+        !route_silent(0) && route_silent(1) && route_silent(2);
+    bool mono_pcm = profile;
     size_t outi = 0;
     int dequeues = 0;
     while (outi < frame.size()) {
@@ -317,6 +353,8 @@ void Source::generate() {
             st.have_buffer = false;
             continue;
         }
+        mono_pcm = mono_pcm && st.cur_channels == 1 &&
+            (st.cur_format == Format::PCM8 || st.cur_format == Format::PCM16);
         const size_t used = interpolate(st.interp_state, st.interp, st.rate, scratch.data(), take,
                                         frame.data(), outi, frame.size());
         st.pos += (u32)used;
@@ -329,21 +367,76 @@ void Source::generate() {
     }
 
     timing.short_frames += outi < frame.size();
+    if (outi && mono_pcm) {
+        timing.mono_pcm++;
+        if (dry) {
+            timing.dry_mono_pcm++;
+            timing.dry_mono_pcm_samples += outi;
+        }
+    }
     if (outi) st.has_emitted = true;
     st.filters.process(frame);
 }
 
 void Source::report_timing(unsigned index) {
     if (timing.frames)
-        rt_log("[dsp-source] src %u frames %u blank starts %u (boundary %u) empty %u short %u; rate %.6f fmt %u channels %u length %u pos %u queued %u id %u\n",
+        rt_log("[dsp-source] src %u frames %u blank starts %u (boundary %u) empty %u short %u; rate %.6f fmt %u channels %u length %u pos %u queued %u id %u; mono PCM %u dry mono PCM %u (%u output samples)\n",
             index, timing.frames, timing.blank_starts, timing.boundary_blanks, timing.empty, timing.short_frames,
-            st.rate, (unsigned)st.cur_format, st.cur_channels, st.cur_length, st.pos, (unsigned)st.queue.size(), st.current_buffer_id);
+            st.rate, (unsigned)st.cur_format, st.cur_channels, st.cur_length, st.pos, (unsigned)st.queue.size(), st.current_buffer_id,
+            timing.mono_pcm, timing.dry_mono_pcm, timing.dry_mono_pcm_samples);
+#ifdef __WIIU__
+    if (timing.ahead_no_queue || timing.ahead_ineligible || timing.ahead_deadline ||
+        timing.ahead_busy || timing.ahead_no_history || timing.ahead_considered)
+        rt_log("[dsp-ahead] src %u no queue %u ineligible %u deadline %u busy %u inferred history %u handled %u\n",
+               index, timing.ahead_no_queue, timing.ahead_ineligible, timing.ahead_deadline,
+               timing.ahead_busy, timing.ahead_no_history, timing.ahead_considered);
+#endif
     timing = {};
 }
 
 SourceStatus Source::tick(SourceConfig &cfg, const s16 coeffs[16], bool seen, bool publish) {
     if (seen) parse_config(cfg, coeffs);
     if (st.enabled) generate();
+#ifdef __WIIU__
+    const bool check_ahead = st.enabled && st.have_buffer && audio::adpcm_ahead_requested();
+    if (check_ahead && st.queue.empty())
+        ++timing.ahead_no_queue;
+    if (check_ahead && !st.queue.empty() && !st.queue.front().predecode_considered) {
+        Buffer &next = st.queue.front();
+        // Large buffers can still use an AX-decoded prefix. End it on a codec
+        // frame boundary so CPU decoding can pick up with the same history.
+        constexpr u32 max_ahead_samples = 14 * 1024;
+        const u32 ahead_samples = std::min(next.length, max_ahead_samples);
+        // AX decodes at 48 kHz, with one extra callback frame before the
+        // samples are visible. Avoid spending work on a job due too soon.
+        const float samples_until_decode = (ahead_samples / 48000.0f + 0.012f) * kSampleRate * st.rate;
+        if (next.format != Format::ADPCM || next.channels != 1 ||
+            next.looping || next.play_position || ahead_samples < 144) {
+            ++timing.ahead_ineligible;
+        } else if (cur_remaining() <= samples_until_decode) {
+            ++timing.ahead_deadline;
+        } else if (!adpcm_ahead_can_submit()) {
+            ++timing.ahead_busy;
+        } else {
+            const auto *data = phys_range(next.paddr & ~3u, ((ahead_samples + 13) / 14) * 8);
+            if (data) {
+                const auto &coeff = st.adpcm_coeffs;
+                // For a continuation, AX can decode ahead with a provisional
+                // zero history. Reuse checks the live CPU history against the
+                // cached history at each frame boundary before returning PCM.
+                next.predecode_considered = audio::prepare_adpcm_ahead(data, ahead_samples, coeff.data(),
+                    next.adpcm_dirty ? (s16)next.adpcm_yn[0] : 0,
+                    next.adpcm_dirty ? (s16)next.adpcm_yn[1] : 0);
+                if (next.predecode_considered) {
+                    ++timing.ahead_considered;
+                    if (!next.adpcm_dirty) ++timing.ahead_no_history;
+                } else {
+                    ++timing.ahead_busy;
+                }
+            }
+        }
+    }
+#endif
 
     SourceStatus s;
     s.is_enabled = st.enabled;
@@ -364,32 +457,37 @@ SourceStatus Source::tick(SourceConfig &cfg, const s16 coeffs[16], bool seen, bo
 
 void Source::mix_into(QuadFrame &dst, int mix) {
     const auto &g = st.gain[mix];
-    if (!st.enabled) {
+    const bool ramp = st.gain_ramp[mix];
+    const auto &g0 = st.gain_ramp_start[mix];
+    if (!st.enabled || (silent_gain(g) && (!ramp || silent_gain(g0)))) {
         st.gain_ramp_start[mix] = g;
         st.gain_ramp[mix] = false;
         return;
     }
-    const bool ramp = st.gain_ramp[mix];
-    const auto &g0 = st.gain_ramp_start[mix];
+    if (!ramp) {
+        for (int c = 0; c < 4; c++) {
+            if (g[c] == 0.0f) continue;
+            if (g[c] == 1.0f) {
+                for (int i = 0; i < kFrameSamples; i++) dst[i][c] += frame[i][c & 1];
+            } else {
+                for (int i = 0; i < kFrameSamples; i++) dst[i][c] += (s32)(g[c] * frame[i][c & 1]);
+            }
+        }
+        return;
+    }
     constexpr float kRampScale = 1.0f / (float)(kFrameSamples - 1);
     for (int i = 0; i < kFrameSamples; i++) {
         float gc[4];
-        if (ramp) {
-            const float t = (float)i * kRampScale;
-            for (int c = 0; c < 4; c++) gc[c] = g0[c] + (g[c] - g0[c]) * t;
-        } else {
-            for (int c = 0; c < 4; c++) gc[c] = g[c];
-        }
+        const float t = (float)i * kRampScale;
+        for (int c = 0; c < 4; c++) gc[c] = g0[c] + (g[c] - g0[c]) * t;
         // stereo -> quad: front L/R and back L/R
         dst[i][0] += (s32)(gc[0] * frame[i][0]);
         dst[i][1] += (s32)(gc[1] * frame[i][1]);
         dst[i][2] += (s32)(gc[2] * frame[i][0]);
         dst[i][3] += (s32)(gc[3] * frame[i][1]);
     }
-    if (ramp) {
-        st.gain_ramp_start[mix] = g;
-        st.gain_ramp[mix] = false;
-    }
+    st.gain_ramp_start[mix] = g;
+    st.gain_ramp[mix] = false;
 }
 
 }  // namespace audio::hle

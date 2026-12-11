@@ -40,7 +40,7 @@ def main():
     common = ['-std=c++20', '-O1', '-w', '-static']
     queue_command = build3ds.HOST_CXX + common + [
         '-I' + str(here / 'audio_mock'), '-I' + str(out), '-I' + str(root),
-        '-I' + str(runtime), str(here / 'test_audio_queue.cpp'), '-lpthread', '-o', str(queue)]
+        '-I' + str(runtime), str(here / 'test_audio_queue.cpp'), str(runtime / 'audio' / 'codec.cpp'), '-lpthread', '-o', str(queue)]
     sources = [str(runtime / 'audio' / (name + '.cpp'))
                for name in ('dsp_core', 'source', 'mixer', 'codec', 'interp')]
     dsp_command = build3ds.HOST_CXX + common + [

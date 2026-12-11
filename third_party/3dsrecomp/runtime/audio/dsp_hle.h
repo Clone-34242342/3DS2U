@@ -76,6 +76,7 @@ private:
         bool from_queue = false;
         u32 play_position = 0;
         bool has_played = false;
+        bool predecode_considered = false;  // host optimization, reset across checkpoints
     };
     struct State {
         bool enabled = false;
@@ -112,6 +113,11 @@ private:
     StereoFrame frame{};
     struct {
         u32 frames = 0, blank_starts = 0, boundary_blanks = 0, empty = 0, short_frames = 0;
+        u32 mono_pcm = 0, dry_mono_pcm = 0, dry_mono_pcm_samples = 0;
+#ifdef __WIIU__
+        u32 ahead_no_queue = 0, ahead_ineligible = 0, ahead_deadline = 0;
+        u32 ahead_busy = 0, ahead_no_history = 0, ahead_considered = 0;
+#endif
     } timing;
 
 #ifdef RECOMP_RESUMABLE
@@ -120,7 +126,10 @@ public:
         a.fields(st.enabled, st.has_emitted, st.sync_count, st.gain, st.gain_ramp_start, st.gain_ramp);
         u32 count = a.length(st.queue.size());
         if (a.reading && a.ok) st.queue.resize(count);
-        for (auto &b : st.queue) a.fields(b.paddr, b.length, b.adpcm_yn, b.adpcm_dirty, b.looping, b.id, b.channels, b.format, b.from_queue, b.play_position, b.has_played);
+        for (auto &b : st.queue) {
+            a.fields(b.paddr, b.length, b.adpcm_yn, b.adpcm_dirty, b.looping, b.id, b.channels, b.format, b.from_queue, b.play_position, b.has_played);
+            if (a.reading) b.predecode_considered = false;
+        }
         a.fields(st.channels, st.format, st.have_buffer, st.pos, st.cur_paddr, st.cur_length, st.cur_channels, st.cur_format, st.cur_looping);
         a.fields(st.decoded, st.adpcm_decoded, st.buffer_update, st.update_unpublished, st.last_buffer_id, st.current_buffer_id, st.adpcm_coeffs);
         a.fields(st.adpcm.yn1, st.adpcm.yn2, st.rate, st.interp, st.interp_state.xn3, st.interp_state.xn2, st.interp_state.xn1, st.interp_state.fpos);

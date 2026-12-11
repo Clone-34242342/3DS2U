@@ -45,6 +45,36 @@ size_t interpolate(InterpState &st, Interp mode, float rate, const Sample *in, s
         if (i == 0) return st.xn2;
         return st.xn3;
     };
+    // At unity rate on an integer phase all three modes select the same sample.
+    // Keep the generic path's consumed count and three-sample history, including
+    // when the output fills on the last input sample and that sample stays queued.
+    if (rate == 1.0f && st.fpos <= kOne && !(st.fpos & kFracMask) && outi < outn) {
+        const size_t first = st.fpos >> kFracBits;
+        const size_t available = n - first;
+        const size_t count = std::min(outn - outi, available);
+        const size_t end = first + count;
+        size_t current = first;
+        if (current < end && current == 0) {
+            out[outi++] = st.xn2;
+            ++current;
+        }
+        if (current < end && current == 1) {
+            out[outi++] = st.xn1;
+            ++current;
+        }
+        if (current < end) {
+            std::copy_n(in + (current - 2), end - current, out + outi);
+            outi += end - current;
+        }
+        const bool filled = outi == outn;
+        const size_t used = end - filled;
+        const Sample n3 = v((s64)used - 1), n2 = v(used), n1 = v(used + 1);
+        st.xn3 = n3;
+        st.xn2 = n2;
+        st.xn1 = n1;
+        st.fpos = filled ? kOne : 0;
+        return used;
+    }
     const size_t size = n + 2;
     const u64 step = step_of(rate);
     u64 fpos = st.fpos;

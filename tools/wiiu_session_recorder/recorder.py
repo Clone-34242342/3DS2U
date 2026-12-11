@@ -539,7 +539,7 @@ class Controller:
 
     def command(self, action, note=""):
         with self.lock:
-            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'frame-cap-bypass', 'fallback-rendering', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear', 'backup-save', 'backup-restore'):
+            if action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume', 'game-speed', 'frame-cap-bypass', 'fallback-rendering', 'audio-decoder', 'game-input', 'game-menu', 'game-relaunch', 'shader-cache-clear', 'backup-save', 'backup-restore'):
                 if not self.runtime_receiver or not self.runtime_receiver.is_alive() or not self.recorder.runtime_connected:
                     raise RuntimeError("Connect to the running game's debugger first.")
                 commands = {'state-save': 'state save', 'state-load': 'state load', 'state-status': 'state status',
@@ -551,6 +551,10 @@ class Controller:
                 elif action == 'frame-cap-bypass':
                     if note not in ('on', 'off'): raise ValueError('Use frame-cap-bypass on or off')
                     command = 'set capbypass ' + ('1' if note == 'on' else '0')
+                elif action == 'audio-decoder':
+                    if self.target != 'wiiu': raise ValueError('DSP audio testing requires a Wii U')
+                    if note not in ('dsp', 'emulated'): raise ValueError('Choose dsp or emulated')
+                    command = 'set axoffload ' + ('1' if note == 'dsp' else '0')
                 elif action == 'fallback-rendering':
                     if note not in ('on', 'off'): raise ValueError('Use fallback-rendering on or off')
                     command = 'set uberall ' + ('1' if note == 'on' else '0')
@@ -896,11 +900,13 @@ def gui(controller, hotkey_enabled):
     if keys:
         keys.start()
 
-    def act(action):
+    def act(action, note=""):
         try:
-            result = controller.command(action)
+            result = controller.command(action, note)
             if action == "mark":
                 message.set(f"Graphics glitch marked ({result['markers']})")
+            elif action == "audio-decoder":
+                message.set("Audio decoder request queued. Check the runtime log for confirmation.")
             elif action in ('game-relaunch', 'backup-save', 'backup-restore'):
                 message.set('Request queued. See the runtime log for the result.')
             elif action in ('state-save', 'state-load', 'state-status', 'game-pause', 'game-resume'):
@@ -977,6 +983,12 @@ def gui(controller, hotkey_enabled):
             message.set(str(exc))
     ttk.Checkbutton(panel, text='Force fallback rendering (diagnostic; may be slow or show wrong colours)',
                     variable=fallback_choice, command=toggle_fallback).pack(anchor='w', pady=(0, 4))
+    audio_controls = ttk.Frame(panel)
+    audio_controls.pack(anchor='w', pady=(0, 4))
+    ttk.Label(audio_controls, text='Audio decoder test').pack(side='left', padx=(0, 6))
+    ttk.Button(audio_controls, text='Use DSP', command=lambda: act('audio-decoder', 'dsp')).pack(side='left')
+    ttk.Button(audio_controls, text='Use emulated audio',
+               command=lambda: act('audio-decoder', 'emulated')).pack(side='left', padx=(6, 0))
     aroma_choice = tk.BooleanVar(value=controller.aroma_enabled)
     def toggle_aroma():
         try: controller.command('aroma', 'on' if aroma_choice.get() else 'off')
@@ -1061,7 +1073,7 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_DIR)
     parser.add_argument("--no-hotkeys", action="store_true")
     parser.add_argument("--no-screenshots", action="store_true")
-    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "frame-cap-bypass", "fallback-rendering", "game-input", "game-menu", "game-relaunch", "shader-cache-clear", "backup-save", "backup-restore"))
+    parser.add_argument("--control", choices=("status", "connect", "disconnect", "start", "stop", "toggle", "mark", "runtime", "renderer", "aroma", "target", "diagnose", "screenshots", "state-save", "state-load", "state-status", "game-pause", "game-resume", "game-speed", "frame-cap-bypass", "fallback-rendering", "audio-decoder", "game-input", "game-menu", "game-relaunch", "shader-cache-clear", "backup-save", "backup-restore"))
     parser.add_argument("--note", default="")
     args = parser.parse_args()
     if args.control:
