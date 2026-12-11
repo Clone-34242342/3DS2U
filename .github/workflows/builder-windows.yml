@@ -1,0 +1,38 @@
+name: Package 3DS2U Builder for Windows
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Builder release tag
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      BUILDER_RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Fetch and verify the published toolchain bundle
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://github.com/Clone-34242342/3DS2U/releases/download/builder-2.0.2-alpha-2026-12-09/3DS2U-Builder-Windows-3a45c04.zip' -OutFile baseline.zip
+          if ((Get-FileHash baseline.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '48a4fc0d1bddac5654f5582dfec4450a35f6b20244103919e3bf910b532ccc4e') { throw 'Toolchain bundle checksum mismatch' }
+          Expand-Archive -LiteralPath baseline.zip -DestinationPath C:\builder-base
+      - name: Package Builder
+        shell: pwsh
+        run: |
+          python -m pip install -r builder/requirements-windows.txt
+          python builder/package_desktop.py --base C:\builder-base\3DS2U --out C:\builder-dist --release $env:BUILDER_RELEASE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3DS2U-Windows-x64
+          path: C:\builder-dist\*.zip
+          if-no-files-found: error
+          compression-level: 0
