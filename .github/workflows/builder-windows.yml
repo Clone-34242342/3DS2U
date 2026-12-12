@@ -33,7 +33,11 @@ jobs:
       - name: Package Builder
         shell: pwsh
         run: |
-          $env:THREEDII_PACKAGER_CXX = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64/bin/g++.exe'
+          $compilerBin = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64/bin'
+          $env:THREEDII_PACKAGER_CXX = Join-Path $compilerBin 'g++.exe'
+          $env:Path = "$compilerBin;$env:Path"
+          & $env:THREEDII_PACKAGER_CXX --version
+          if ($LASTEXITCODE -ne 0) { throw 'MinGW compiler failed to start' }
           python -m pip install -r builder/requirements-windows.txt
           python builder/package_desktop.py --base C:\builder-base\3DS2U --out C:\builder-dist --release $env:BUILDER_RELEASE
       - uses: actions/upload-artifact@v4
