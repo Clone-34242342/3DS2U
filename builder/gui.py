@@ -3959,7 +3959,7 @@ class App(QObject):
                 msg += ' Install the update to the same device as the matching base game. Keep the base game and its saves installed.'
             if not job.ftp and not job.card and (job.output_format == 'wup' or
                     (job.output_format == 'homebrew' and job.homebrew_parts == 'full')):
-                msg += ' Copy the output folder’s 3DS2U/inbox folder to the same path on the SD card before the first launch.'
+                msg += ' You can also copy the output folder’s 3DS2U/inbox folder to the SD card to import the shared shader pack.'
             self.set(building=False, view='done', stage=len(self._s['stages']), where=where, resultText=self.translate(msg))
             self.record(job, True, where)
             self.player.play('done')

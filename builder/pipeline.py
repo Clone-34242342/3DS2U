@@ -1136,8 +1136,9 @@ def build_game(a, publishing):
         case_scan = bool(a.art) and covers.is_case_scan(a.art, a.tdb)  # the folder is the covers' own
         title_shot = covers.title_screen(game.product, [game.name] + covers.other_names(game.product, a.tdb), a.tdb)
     title_info = dict(info, slug=build_slug)
+    # A full title must boot before the separately staged shared shader pack is imported.
     make_title(game_dir, out, title_info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, a.boot_sound, title_shot,
-               language=a.language, include_shaders=need_shaders and (not sd_first or sd_update), embed_system_archives=not a.shared_archive_probe)
+               language=a.language, include_shaders=need_shaders, embed_system_archives=not a.shared_archive_probe)
     if game.title_id == 0x0004000000030800 and not is_update:
         content = Path(out) / 'title' / 'content'
         for name in ('course-music-ranges.txt', 'per-file-read-ahead'):
@@ -1193,8 +1194,8 @@ def build_game(a, publishing):
                     a.launcher_shader_storage, write_config=not sd_update,
                 )
             except (OSError, ValueError) as error:
-                fail(f'Could not stage the shaders needed for first launch: {error}')
-            print(f'First-launch shaders staged at {shader_package}', flush=True)
+                fail(f'Could not stage the shared shader pack: {error}')
+            print(f'Shared shaders staged at {shader_package}', flush=True)
             print(f'@sd-shaders {shader_package}', flush=True)
 
     if not wup_on_card:

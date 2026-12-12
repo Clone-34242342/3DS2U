@@ -439,7 +439,7 @@ def build_shaders(g, args):
                 argv += (['--mixed'] if explicit else []) + (['--mod', 'mod.zip'] if changed else [])
                 module_base = number == len(cases) - 1
                 if module_base:
-                    argv += ['--module-base', '--save-states']
+                    argv += ['--sd-first-shaders', '--save-states']
                 with ExitStack() as stack:
                     for owner, name, value in ((pipeline, 'ROOT', str(engine)), (pipeline, 'WORK', str(engine)),
                             (pipeline, 'BUILD', str(build)), (pipeline, 'WORK_GAMES', str(build / 'builder_work')),
@@ -455,7 +455,8 @@ def build_shaders(g, args):
                     stack.enter_context(mock.patch.object(pipeline.mods, 'Mod', return_value=types.SimpleNamespace(changes_code=lambda: changed, close=lambda: None)))
                     stack.enter_context(mock.patch.object(pipeline.mods, 'apply'))
                     stack.enter_context(mock.patch.object(pipeline.wup_update, 'remember_base', return_value={}))
-                    stack.enter_context(mock.patch.object(pipeline, 'make_title', side_effect=fake_title))
+                    make_title = stack.enter_context(mock.patch.object(pipeline, 'make_title', side_effect=fake_title))
+                    publish_shaders = stack.enter_context(mock.patch.object(pipeline, 'export_launcher_shaders'))
                     retained = stack.enter_context(mock.patch.object(pipeline, 'package_conversion_inputs'))
                     stack.enter_context(mock.patch.object(pipeline, 'pack_wup'))
                     commands = stack.enter_context(mock.patch.object(pipeline.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '')))
@@ -471,10 +472,12 @@ def build_shaders(g, args):
                         hints.assert_called_once()
                     built = pipeline.sys.modules['build3ds'].built
                     self.assertEqual(built.mixed_called, mixed)
-                    expected_flags = '-DRECOMP_MODULES' if module_base else '-DRECOMP_PRECOMPILED_SHADERS_ONLY' if cold else None
+                    expected_flags = '-DRECOMP_MODULES -DRECOMP_SD_SHADERS' if module_base else '-DRECOMP_PRECOMPILED_SHADERS_ONLY' if cold else None
                     self.assertEqual(built.runtime_flags, expected_flags)
                     self.assertEqual(built.module_runtime, module_base)
                     if module_base:
+                        self.assertTrue(make_title.call_args.kwargs['include_shaders'])
+                        publish_shaders.assert_called_once()
                         self.assertEqual(built.mode, 'resumable')
                         self.assertFalse(built.allow_session_states)
                         retained.assert_called_once()
