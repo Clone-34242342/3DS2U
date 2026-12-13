@@ -1650,6 +1650,7 @@ ApplicationWindow {
                             Btn { compact: true; text: tr("Open folder"); visible: modelData.ok; onClicked: app.openHistoryFolder(index) }
                             Btn { compact: true; text: tr("Details"); onClicked: app.showHistoryDetails(index) }
                             Btn { compact: true; text: tr("Report a problem"); tone: "ghost"; visible: !modelData.ok; onClicked: app.reportProblem(index) }
+                            Btn { compact: true; text: tr("Retry packing"); visible: modelData.canRetryPack; enabled: !win.busy; onClicked: app.retryPacking(index) }
                             Btn { compact: true; text: tr("Build again"); accessibleName: tr("Build again") + ": " + modelData.name; enabled: !win.busy && !win.missingFiles; onClicked: app.rebuildGame(modelData.path) }
                         }
                     }

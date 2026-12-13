@@ -209,8 +209,32 @@ class OutputTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 1, 'injected pack failure')
 
         with mock.patch.object(pipeline.subprocess, 'run', side_effect=broken):
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(ValueError):
                 pipeline.pack_wup('unused', 'unused', str(self.target))
+        self.old_intact()
+
+    def test_retained_title_can_be_packed_to_another_folder(self):
+        snapshot = self.root / 'wup-retry-fixture'
+        title = snapshot / 'title'
+        title.mkdir(parents=True)
+        (snapshot / 'retry.json').write_text(json.dumps(dict(
+            folder='new-package', title='title', manifest='', shaders='', catalog_id='',
+        )), encoding='utf-8')
+        destination = self.root / 'other-drive'
+        destination.mkdir()
+
+        def packed(argv, **kwargs):
+            self.assertEqual(Path(argv[-2]), title)
+            stage = Path(argv[-1])
+            self.assertTrue(stage.is_relative_to(destination))
+            stage.mkdir()
+            (stage / 'title.tmd').write_bytes(fake_tmd(b'new'))
+            return subprocess.CompletedProcess(argv, 0, 'packed')
+
+        with mock.patch.object(pipeline.subprocess, 'run', side_effect=packed):
+            output = pipeline.retry_pack(snapshot, str(destination), 'unused')
+        self.assertEqual(output, destination / 'new-package')
+        self.assertFalse(snapshot.exists())
         self.old_intact()
 
     def test_cancelled_pack(self):

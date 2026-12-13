@@ -411,11 +411,43 @@ def pack_wup(otp, title, target):
         with staged_output(target) as new:
             r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'pack_game_wup.py'), otp, title, new], cwd=ROOT,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-            print(r.stdout.strip()[-400:], flush=True)
+            print(r.stdout.rstrip(), flush=True)
             if r.returncode:  # a failed pack can leave a title.tmd behind: only the exit code counts
-                fail('Packing the WUP failed.')
+                reason = r.stdout.strip().splitlines()
+                raise ValueError(reason[-1] if reason else f'Packer exited with status {r.returncode}.')
     except (OSError, ValueError) as e:
-        fail(f'The WUP could not be replaced: {e}')
+        raise ValueError(f'Could not pack WUP at {target}: {e}') from e
+
+
+def retry_pack(snapshot, destination, otp):
+    snapshot = Path(snapshot).resolve()
+    if not snapshot.name.startswith('wup-retry-'):
+        raise ValueError('Choose a retained WUP packing job.')
+    with wup_safety.publication_lock(str(snapshot.with_name(snapshot.name + "-job"))):
+        record = json.loads((snapshot / 'retry.json').read_text(encoding='utf-8'))
+        folder = record['folder']
+        if not folder or folder in ('.', '..') or any(c in folder for c in '/\\:'):
+            raise ValueError('Invalid retained WUP folder name.')
+        target = Path(destination) / folder
+        if Path(destination).resolve().is_relative_to(snapshot):
+            raise ValueError("Choose a destination outside the retained workspace.")
+        title = snapshot / record['title']
+        pack_wup(otp, str(title), str(target))
+        manifest = snapshot / record['manifest'] if record['manifest'] else None
+        if manifest:
+            wup_update.write_manifest(str(target) + '.base.json', json.loads(manifest.read_text(encoding='utf-8')))
+        if record['shaders']:
+            export_launcher_shaders(Path(destination), snapshot / record['shaders'], snapshot,
+                                    record['inputs'], record['storage'], write_config=record['shader_config'])
+        import multiplayer
+        multiplayer.write_config(destination, os.path.join(ROOT, 'builder', 'multiplayer-defaults.json'))
+        if record['catalog_id']:
+            base_title = snapshot / record['base_title']
+            homebrew.publish_home_catalog_assets(Path(destination) / '3DS2U' / 'wup-icons',
+                                                 record['catalog_id'], base_title / 'content/exefs_icon.bin',
+                                                 snapshot / 'exefs')
+        shutil.rmtree(snapshot)
+    return target
 
 
 def card_error(e):
@@ -517,7 +549,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--version', action='version', version=f'{credits.APP} {credits.VERSION} ({credits.LICENCE}, {credits.SOURCE})')
     ap.add_argument('--credits', nargs=0, action=ShowCredits, help='the projects the builder is built on, and their licences')
-    ap.add_argument('--game', required=True)
+    ap.add_argument('--game')
+    ap.add_argument('--retry-wup', metavar='FOLDER', help='pack a retained failed WUP job to --out without recompiling')
     ap.add_argument('--update')
     ap.add_argument('--dlc')
     ap.add_argument('--download-play-child', type=int, metavar='INDEX',
@@ -580,6 +613,20 @@ def main():
                                                         'its code and shaders (tools/check_ports.py --cold)')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     a = ap.parse_args()
+    if a.retry_wup:
+        if not a.out or not a.otp:
+            ap.error('--retry-wup requires --out and --otp')
+        print('@stage Packing the WUP', flush=True)
+        print('@wup-retry ' + a.retry_wup, flush=True)
+        try:
+            target = retry_pack(a.retry_wup, a.out, a.otp)
+        except (OSError, ValueError, KeyError) as error:
+            fail(str(error))
+        print(f'@done {target}', flush=True)
+        return
+    if not a.game:
+        ap.error('--game is required for a new build')
+
     if a.output_format == 'wup' and not 0 <= a.wup_base_version <= wup_update.MAX_UPDATE_VERSION:
         ap.error(f'WUP base version must be between 0 and {wup_update.MAX_UPDATE_VERSION}')
     if a.output_format == 'wup-update' and not 1 <= a.wup_update_version <= wup_update.MAX_UPDATE_VERSION:
@@ -1247,7 +1294,30 @@ def build_game(a, publishing):
         pending_manifest = os.path.join(out,'base-manifest.json')
         base_record = wup_update.remember_base(pending_manifest,title,int(info['title_id'],16),inputs=input_summary,root=ROOT,
                                              execution_mode='resumable' if g.mode == 'resumable' else 'classic')
-    pack_wup(a.otp, title, wup)
+    try:
+        pack_wup(a.otp, title, wup)
+    except (OSError, ValueError) as error:
+        workspace = Path(game_dir)
+        relative = lambda path: os.path.relpath(path, game_dir)
+        native_id = int(info['title_id'], 16)
+        catalog_id = (f'{native_id & 0xffffffff:08x}' if native_id >> 32 == 0x00050000 and
+                      (native_id >> 24) & 0xff in (0x1d, 0x1e) else '')
+        record = dict(folder=os.path.basename(wup), title=relative(title),
+                      manifest=relative(pending_manifest) if not is_update else '',
+                      shaders=relative(g.shaders) if sd_first else '', inputs=input_summary,
+                      storage=a.launcher_shader_storage, shader_config=not sd_update,
+                      catalog_id=catalog_id, base_title=relative(os.path.join(out, 'title')))
+        try:
+            wup_update.write_manifest(workspace / 'retry.json', record)
+            parent = Path(tempfile.mkdtemp(prefix='.failed-pack-', dir=workspace.parent))
+            snapshot = parent / 'wup-retry-title'
+            workspace.rename(snapshot)
+        except OSError as save_error:
+            print(f'Could not preserve the prepared title for retry: {save_error}', flush=True)
+        else:
+            print(f'@wup-retry {snapshot}', flush=True)
+        fail(str(error))
+
     if not is_update:
         wup_update.write_manifest(wup+'.base.json',base_record)
         print('Base build manifest: '+wup+'.base.json',flush=True)

@@ -984,6 +984,7 @@ class BuildJob:
     game_path: str = ''  # for the history: which game, to build it again
     title: str = ''  # its title ID, 16 hex digits
     started: float = 0.0
+    retry_pack: str = ''
 
 
 class App(QObject):
@@ -1699,6 +1700,7 @@ class App(QObject):
             secs = int(h.get('seconds', 0))
             rows.append(dict(name=h.get('name', ''), path=h.get('path', ''), ok=bool(h.get('ok')), when=h.get('when', ''),
                              where=h.get('where', ''), dest=h.get('dest', ''), detail=h.get('detail', ''), version=h.get('version', ''),
+                             canRetryPack=bool(h.get('retry_pack') and Path(h['retry_pack']).is_dir()),
                              seconds=secs,  # the C# window's statistics
                              duration=f'{secs // 60} min {secs % 60:02d} s' if secs >= 60 else f'{secs} s' if secs else ''))
         self.set(history=rows)
@@ -1706,7 +1708,7 @@ class App(QObject):
     def record(self, job, ok, detail, lines=None):
         if not job.game_path:
             return
-        entry = dict(name=job.name, path=job.game_path, title=job.title, ok=ok, when=time.strftime('%Y-%m-%d %H:%M'),
+        entry = dict(retry_pack=job.retry_pack if not ok else '', name=job.name, path=job.game_path, title=job.title, ok=ok, when=time.strftime('%Y-%m-%d %H:%M'),
                      where=detail if ok else '', dest=f'Wii U {job.ftp}' if job.ftp else ('SD card ' if job.card else '') + job.destination, detail='' if ok else detail[:400],
                      build_log='\n'.join((self.log_lines if lines is None else lines)[-300:])[-24000:], version=VERSION,
                      seconds=int(time.time() - job.started) if job.started else 0)
@@ -1963,6 +1965,30 @@ class App(QObject):
                         self.tell('Could not save the build log', str(error), 'error')
 
         self.run_flow(show())
+
+    @Slot(int)
+    def retryPacking(self, index):
+        rows = self.st.get('history', [])
+        if self.busy() or not 0 <= index < len(rows):
+            return
+        entry = rows[index]
+        snapshot = entry.get('retry_pack', '')
+        if not snapshot or not Path(snapshot).is_dir():
+            self.tell('Prepared title unavailable', 'Build the game again to prepare a new title.')
+            return
+        otp = self.st.get('otp', '')
+        if not os.path.isfile(otp):
+            self.tell('Wii U OTP missing', 'Choose your Wii U OTP in Settings before retrying.')
+            return
+        destination = QFileDialog.getExistingDirectory(None, 'Choose a folder for the WUP')
+        if not destination:
+            return
+        argv = [sys.executable, '--pipeline'] if FROZEN else [
+            sys.executable.replace('pythonw.exe', 'python.exe'), '-u', os.path.join(HERE, 'pipeline.py')]
+        argv += ['--retry-wup', snapshot, '--out', destination, '--otp', otp]
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', THREEDII_BUILD=self.build_folder())
+        self.launch_build(BuildJob(entry['name'], tuple(argv), destination, False, env, '',
+                                   game_path=entry['path'], title=entry.get('title', '')))
 
     @Slot(int)
     def reportProblem(self, index):
@@ -3788,7 +3814,9 @@ class App(QObject):
                 else:
                     self.start_parallel()
                 return
-            if line.startswith('@sd-shaders '):
+            if line.startswith('@wup-retry '):
+                job.retry_pack = line.removeprefix('@wup-retry ')
+            elif line.startswith('@sd-shaders '):
                 job.first_launch_shaders = line.removeprefix('@sd-shaders ')
             elif line.startswith('SD update exported to '):
                 job.update_packages.append(line.removeprefix('SD update exported to '))
@@ -3915,6 +3943,9 @@ class App(QObject):
                         self.set(stage=self._s['stages'].index(name))
                 elif line.startswith('@progress '):
                     self.set(progress=float(line.split()[1]) / 100)  # the pipeline's 0-100; the window's bars go 0 to 1
+                elif line.startswith('@wup-retry '):
+                    if self.active_build is not None:
+                        self.active_build.retry_pack = line.removeprefix('@wup-retry ')
                 elif line.startswith('@sd-shaders '):
                     if self.active_build is not None:
                         self.active_build.first_launch_shaders = line.removeprefix('@sd-shaders ')

@@ -3,6 +3,7 @@
 everything it wrote and comparing it back. Both go through the files a block at a time, so a game of any size packs in little memory. The layout follows NUSPacker's (Maschell, GPL-3.0), which I read but don't run.
 
 pack_wup.py <title dir> <output dir>. The common key arrives as hex on stdin, so it's never in argv, a file or a log."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -162,29 +163,52 @@ def assign_contents(title, group, parent_id):
     return contents, tree
 
 
-def build_contents(title, contents, title_key, out_dir):
+@contextmanager
+def pack_file(path):
+    try:
+        with open(path, 'wb') as stream:
+            yield stream
+    except OSError as error:
+        try:
+            free = f'{shutil.disk_usage(os.path.dirname(path)).free:,} bytes available'
+        except OSError:
+            free = 'free space unavailable'
+        raise OSError(f'Writing {path} failed ({free}): {error}') from error
+
+
+def plan_contents(title, contents):
     offsets = {}
+    hash_sizes = []
     for c in contents[1:]:
         at = 0
         for d, n in c.files:
             size = os.path.getsize(os.path.join(title, d, n))
             offsets[(d, n)] = (c, at, size)
             at += align(size, FST_ALIGN_FILE)
+        if c.hashed:
+            count = max(1, (at + BLOCK_DATA - 1) // BLOCK_DATA)
+            c.size = count * (BLOCK_DATA + BLOCK_HASHES)
+            hash_sizes.append(20 * (count // 4096 + 1))
+        else:
+            c.size = align(at, PAD_UNIT)
+    return offsets, hash_sizes
+
+
+def build_contents(title, contents, title_key, out_dir):
+    for c in contents[1:]:
         parts = lambda: pieces(title, c.files)
-        with open(os.path.join(out_dir, f'{c.id:08X}.app'), 'wb') as out:
+        with pack_file(os.path.join(out_dir, f'{c.id:08X}.app')) as out:
             if c.hashed:
                 c.size, c.h3 = encrypt_hashed(title_key, c.id, parts, out)
                 c.digest = sha1(c.h3)
-                with open(os.path.join(out_dir, f'{c.id:08X}.h3'), 'wb') as f:
+                with pack_file(os.path.join(out_dir, f'{c.id:08X}.h3')) as f:
                     f.write(c.h3)
             else:
                 enc, digest = Cipher(algorithms.AES(title_key), modes.CBC(content_iv(c.id))).encryptor(), hashlib.sha1()
                 for b in blocks(parts(), PAD_UNIT):
                     digest.update(b)
                     out.write(enc.update(b))
-                    c.size += len(b)
                 c.digest = digest.digest()
-    return offsets
 
 
 # ---- the file table
@@ -465,13 +489,26 @@ def pack(title, out_dir):
     shutil.rmtree(out_dir, ignore_errors=True)
     os.makedirs(out_dir)
     contents, tree = assign_contents(title, group, parent_id)
-    offsets = build_contents(title, contents, title_key, out_dir)
+    offsets, hash_sizes = plan_contents(title, contents)
     if base_links:
         owner=contents[-1]
         assert owner.flags==FLAGS_CONTENT
         tree['content']=sorted(tree['content']+list(base_links))
         for name,size in base_links.items(): offsets[('content',name)]=(owner,0,size)
 
+
+    fst = build_fst(contents, tree, offsets, base_links)
+    contents[0].size, contents[0].digest = len(fst), sha1(fst)
+    ticket = build_ticket(title_id, title_key, common_key)
+    cert = build_cert()
+    tmd_size = len(build_tmd(contents, title_id, group, app_type, os_version, title_version))
+    required = sum(align(size, 4096) for size in
+                   [*(c.size for c in contents), *hash_sizes, tmd_size, len(ticket), len(cert)])
+    free = shutil.disk_usage(out_dir).free
+    print(f'WUP staging: {out_dir} ({required:,} bytes estimated on disk, {free:,} bytes available)', flush=True)
+    if free < required:
+        raise OSError(f'Insufficient space for WUP at {out_dir}: need {required:,} bytes, have {free:,} bytes.')
+    build_contents(title, contents, title_key, out_dir)
 
     used_ids = set()
     def update_content_id(content):
@@ -493,18 +530,16 @@ def pack(title, out_dir):
                 old=os.path.join(out_dir,f'{content.id:08X}'+suffix)
                 if os.path.exists(old): os.replace(old,os.path.join(out_dir,f'{content.content_id:08X}'+suffix))
 
-    fst = build_fst(contents, tree, offsets, base_links)
-    contents[0].size, contents[0].digest = len(fst), sha1(fst)
     if changing_ids: update_content_id(contents[0])
-    with open(os.path.join(out_dir, f'{contents[0].content_id:08X}.app'), 'wb') as f:
+    with pack_file(os.path.join(out_dir, f'{contents[0].content_id:08X}.app')) as f:
         f.write(cbc(title_key, content_iv(0), fst))
 
-    with open(os.path.join(out_dir, 'title.tmd'), 'wb') as f:
+    with pack_file(os.path.join(out_dir, 'title.tmd')) as f:
         f.write(build_tmd(contents, title_id, group, app_type, os_version, title_version))
-    with open(os.path.join(out_dir, 'title.tik'), 'wb') as f:
-        f.write(build_ticket(title_id, title_key, common_key))
-    with open(os.path.join(out_dir, 'title.cert'), 'wb') as f:
-        f.write(build_cert())
+    with pack_file(os.path.join(out_dir, 'title.tik')) as f:
+        f.write(ticket)
+    with pack_file(os.path.join(out_dir, 'title.cert')) as f:
+        f.write(cert)
 
     files, count = verify(out_dir, title, tree, common_key, title_id, base_links)
     print(f'title {title_id:016X}: {count} contents, {files} files, round trip verified')

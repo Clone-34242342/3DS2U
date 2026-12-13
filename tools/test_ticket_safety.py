@@ -122,7 +122,7 @@ class TicketSafety(unittest.TestCase):
             ticket = destination/'title.tik'
             ticket.write_bytes(b'keep this ticket')
             with mock.patch.object(pipeline, 'staged_output', side_effect=AssertionError('staging must not begin')):
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(ValueError):
                     pipeline.pack_wup('unused', str(source), str(destination))
                 with self.assertRaises(SystemExit):
                     pipeline.copy_to(str(source), str(destination))
