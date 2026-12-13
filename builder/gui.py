@@ -3848,10 +3848,17 @@ class App(QObject):
             threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
         self.timer.start(100)
 
-    def send_to_wiiu(self, folder, address, shaders='', output_format='wup', packages=None):
+    def send_to_wiiu(self, folder, address, shaders='', output_format='wup', packages=None, requires_shaders=False):
         """on a thread: the built game to the console's install folder; the copy on this PC goes once it's there"""
         try:
             launcher = output_format.startswith('launcher-')
+            if requires_shaders or shaders:
+                if not shaders or not all(
+                    (Path(shaders) / name).is_file() for name in ('manifest.json', *pipeline.launcher_shaders.FILES)
+                ):
+                    raise wiiu_ftp.SendError(
+                        'The matching shader package is incomplete. Rebuild the game and send both outputs.'
+                    )
             if launcher and not packages:
                 raise wiiu_ftp.SendError('The SD update packages were not listed by the build.')
             transfers = [(shaders, True, 'Uploading SD shaders…')] if shaders else []
@@ -3937,8 +3944,10 @@ class App(QObject):
             self.refresh_queue()
             self.proc, folder, self.result = None, self.result[6:], None
             self.set(stage=self._s['stages'].index('Sending to the Wii U'), progress=0.0, detail='Sending to the Wii U...')
+            requires_shaders = job.output_format == 'wup-update' and job.wup_update_parts == 'binary-sd'
             threading.Thread(target=self.send_to_wiiu,
-                             args=(folder, job.ftp, job.first_launch_shaders, job.output_format, job.update_packages), daemon=True).start()
+                             args=(folder, job.ftp, job.first_launch_shaders, job.output_format, job.update_packages),
+                             kwargs={'requires_shaders': requires_shaders}, daemon=True).start()
             return
         self.timer.stop()
         job, self.active_build = self.active_build, None

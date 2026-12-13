@@ -355,7 +355,7 @@ void ring_next_segment() {
     GX2Invalidate(GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER, ring, RING_SIZE);  // the GPU may have cached this memory's old contents
 }
 
-void *ring_alloc(u32 size, u32 align) {
+void *ring_alloc(u32 size, u32 align, u32 overwrite_prefix = 0) {
     u32 at = (ring_off + align - 1) & ~(align - 1);
     if (size + align > RING_SIZE / 3) FATAL("%u bytes asked of the per-frame memory, more than a segment holds\n", size);
     if (at + size > ring_end) {
@@ -365,7 +365,7 @@ void *ring_alloc(u32 size, u32 align) {
     }
     ring_off = at + size;
     // all of this gets written, so the cache needn't read it from memory first, which on this CPU takes longer than writing it
-    for (u32 p = (at + 31) & ~31u; p + 32 <= at + size; p += 32) asm volatile("dcbz 0,%0" : : "r"(ring + p));
+    for (u32 p = (at + overwrite_prefix + 31) & ~31u; p + 32 <= at + size; p += 32) asm volatile("dcbz 0,%0" : : "r"(ring + p));
     return ring + at;
 }
 
@@ -821,10 +821,11 @@ void load_shader_tables() {
     auto shared = wiiu::launcher_shader_files(g_game.program_id, folder);
     if (!shared.front().empty()) paths = std::move(shared);
 #endif
+    static constexpr char missing_pack[] = "missing shader pack";
     const auto load_pack = [&]() -> const char * {
         idx = read_whole(paths[1].c_str(), 0);
         auto file = read_whole(paths[0].c_str(), 0);
-        if (file.empty()) return "missing shader pack";
+        if (file.empty()) return missing_pack;
         if (const char *error = gfd_scan(file.data(), (u32)file.size(), idx.data(), (u32)idx.size()))
             return error;
         shipped_set_id = fnv64(idx.data(), idx.size());
@@ -847,6 +848,14 @@ void load_shader_tables() {
         paths = bundled;
         pack_error = load_pack();
     }
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+    if (pack_error == missing_pack) {
+        FATAL("Matching shaders missing for %016llx.\n"
+              "Copy the build's 3DS2U folder to the SD card.\n"
+              "Then launch the game again.\n",
+              static_cast<unsigned long long>(g_game.program_id));
+    }
+#endif
     if (pack_error) FATAL("shaders.gsh: %s\n", pack_error);
     const auto &gsh = paths[0];
     LOG("[gx2] loaded shader pack %016llx from %s\n",
@@ -1555,9 +1564,10 @@ GX2Surface depth_storage_layout(const Surface &s) {
     return layout;
 }
 
-// Switches for trying a change on a console while it plays ("set <name> 0|1" over the network, gfx_set): each of these on by default
-bool use_vtx_cache = true, fill_inside = true, linear_on_gpu = true;
-volatile bool vtx_drop_all;
+// Switches for testing renderer settings over the runtime debugger. Fresh uploads are the default.
+std::atomic<bool> use_vtx_cache{false};
+bool fill_inside = true, linear_on_gpu = true;
+std::atomic<bool> vtx_drop_all{false};
 
 // ---- vertex data, converted once
 // A draw's vertex data was copied (and integers made floats) at every draw, the whole span its indices reach: Luigi's Mansion: Dark Moon's draws reach 1300
@@ -1743,8 +1753,7 @@ void vtx_invalidate(u32 paddr, u32 size) {
 // once a flip: free what the GPU is done with, and when the cache is full, what the last frames didn't use
 void vtx_cache_flip() {
     const u32 now = (u32)st_flips;
-    if (vtx_drop_all) {
-        vtx_drop_all = false;
+    if (vtx_drop_all.exchange(false, std::memory_order_relaxed)) {
         vtx_invalidate(0, ~0u);
     }
     for (size_t i = 0; i < vtx_retired.size();)
@@ -1763,24 +1772,78 @@ void vtx_cache_flip() {
     }
 }
 
+std::atomic<u32> vertex_copy_mode{0};
+
+// Move aligned source bytes through the PowerPC floating-point registers.
+// lfd/stfd preserve all bits without interpreting them as floating-point data.
+template <bool ZeroBlocks = false>
+void copy_aligned_vertices(u8 *dst, const u8 *src, size_t bytes) {
+    while (bytes >= 32) {
+        if constexpr (ZeroBlocks) asm volatile("dcbz 0,%0" :: "r"(dst) : "memory");
+        asm volatile(
+            "lfd 0,0(%1)\n\tlfd 1,8(%1)\n\tlfd 2,16(%1)\n\tlfd 3,24(%1)\n\t"
+            "stfd 0,0(%0)\n\tstfd 1,8(%0)\n\tstfd 2,16(%0)\n\tstfd 3,24(%0)"
+            :: "b"(dst), "b"(src) : "fr0", "fr1", "fr2", "fr3", "memory");
+        dst += 32;
+        src += 32;
+        bytes -= 32;
+    }
+    if (bytes) memcpy(dst, src, bytes);
+}
+
+// The existing geometry worker handles raw copies without touching GX2 or
+// renderer state. Publish its cache lines before handing the draw to GX2.
+u64 worker_vertex_uploads, worker_vertex_bytes;
+
+void copy_parallel_vertices(u8 *dst, const u8 *src, u32 bytes) {
+    const u32 midpoint = (bytes / 2) & ~31u;
+    u32 worker_bytes = 0;
+    parallel_for(2, [&](u32 part, u32 thread) {
+        const u32 offset = part ? midpoint : 0;
+        const u32 size = part ? bytes - midpoint : midpoint;
+        copy_aligned_vertices<true>(dst + offset, src + offset, size);
+        if (thread) {
+            DCFlushRange(dst + offset, size);
+            worker_bytes = size;
+        }
+    });
+    if (worker_bytes) {
+        ++worker_vertex_uploads;
+        worker_vertex_bytes += worker_bytes;
+    }
+}
+
 // A buffer holding what fill makes of the bytes at src, as the GPU reads it: from the cache, or made now and kept. span: the bytes it's made from,
 // if more than the last vertex's 16 (a whole vertex array's copy)
 template <typename Fill>
-const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true) {
+const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true, u32 overwrite_prefix = 0) {
     const auto copy = [&](void *out) {
         const auto start = prof_now();
         fill(out, src);
         if (start) vertex_setup_profile.copy += OSGetSystemTime() - start;
     };
     const auto stream = [&] {
-        void *w = ring_alloc(size + 64, 64);
+        void *w = ring_alloc(size + 64, 64, overwrite_prefix);
         copy(w);
         const auto start = prof_now();
         DCFlushRange(w, size);
         if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
         return w;
     };
-    if (!use_vtx_cache) return stream();
+    const bool fits_stream = allow_stream && size <= RING_SIZE / 3 / 16;
+    if (!use_vtx_cache) {
+        if (fits_stream) return stream();
+        // Keep outline and oversized uploads out of the ring even without reuse.
+        // Their source data is copied afresh and retired with the existing GX2 buffers.
+        void *buffer = memalign(64, size + 64);
+        if (!buffer) return stream();
+        copy(buffer);
+        const auto start = prof_now();
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buffer, size);
+        if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
+        vtx_retired.push_back({buffer, (u32)st_flips + 4});
+        return buffer;
+    }
     const u32 bytes = std::max((count - 1) * src_stride + 16, span);  // the last vertex's attribute reads no more than 16 bytes
     const u64 key = ((u64)addr << 32) ^ ((u64)src_stride << 20) ^ ((u64)kind << 12) ^ ((u64)count * 0x9E3779B97F4A7C15ull);
     const u32 now = (u32)st_flips;
@@ -1811,7 +1874,7 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     e.bytes = bytes;
     e.used = now;
     // Bound the ring use per draw, and keep outline attributes on the heap while their generated indices are in the ring.
-    if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream();
+    if (first_use && fits_stream) return stream();
     void *buf = memalign(64, size + 64);
     if (!buf) return stream();
     const u32 copy_stamp = tracked ? wiiu::vram_writes.stamp() : 0;
@@ -3847,9 +3910,23 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                     st_attr_bytes += bytes;
                     st_attr_streams++;
                 }
-                const u8 *copy = (const u8 *)vtx_cached(d.base + x.lo + x.stride * minv, src + x.stride * minv, x.stride, count, 0x80, bytes,
-                                                        [&](void *out, const u8 *from) { copy_vertex_array((u8 *)out, from, x, count); },
-                                                        vertex_array_bytes(x, count), !d.outline_color);
+                const u8 *source = src + x.stride * minv;
+                const auto mode = vertex_copy_mode.load(std::memory_order_relaxed);
+                const bool wide = mode && x.stride == step && bytes >= 256 &&
+                    (reinterpret_cast<uintptr_t>(source) & 7u) == 0;
+                const bool zero_during_copy = wide && (mode == 4 || mode == 5) && bytes >= 1024;
+                const u8 *copy = (const u8 *)vtx_cached(d.base + x.lo + x.stride * minv, source, x.stride, count, 0x80, bytes,
+                                                        [&](void *out, const u8 *from) {
+                    auto *target = static_cast<u8 *>(out);
+                    if (mode == 5 && zero_during_copy && bytes >= 32768 && pool_threads() > 1)
+                        copy_parallel_vertices(target, from, bytes);
+                    else if (zero_during_copy)
+                        copy_aligned_vertices<true>(target, from, bytes);
+                    else if (wide)
+                        copy_aligned_vertices(target, from, bytes);
+                    else
+                        copy_vertex_array(target, from, x, count);
+                }, vertex_array_bytes(x, count), !d.outline_color, zero_during_copy ? bytes & ~31u : 0);
                 bound = (s32)buf++;
                 // addressed as if it held vertex 0 too, as the indices count from there
                 bind_vertex_buffer((u32)bound, (maxv + 1) * step + 64, step, copy - minv * step);
@@ -6137,11 +6214,12 @@ void gfx_thread_init() {
         top_rows = 1080;
         LOG("[gx2] top screen drawn at 1800x1080\n");
     }
-    // Pokémon X's measured scene spends more time validating and replacing
-    // cache entries than staging fresh vertex copies. Keep the live A/B switch.
-    if (g_game.program_id == 0x0004000000055D00ULL) {
+    // Hardware A/B in Lagdi Plaza favors fresh aligned uploads and the
+    // existing vertex worker for large buffers. Other titles keep their policy.
+    if (g_game.program_id == 0x0004000000113200ULL) {
         use_vtx_cache = false;
-        LOG("[gx2] Pokémon X: vertex cache bypass enabled\n");
+        vertex_copy_mode.store(5, std::memory_order_relaxed);
+        LOG("[gx2] Fantasy Life: parallel aligned vertex uploads enabled\n");
     }
     if (has_darkmoon_profile()) {
         // Tracked reuse remains available for debugger comparisons; use the
@@ -7973,6 +8051,8 @@ bool gfx_set(const char *name, u32 v) {
         vertex_density_experiment.store(v != 0, std::memory_order_relaxed);
     }
     else if (!strcmp(name, "vtxtest") && v == 1 && vertex_tracker_available) vertex_write_test_requested.store(true, std::memory_order_relaxed);
+    else if (!strcmp(name, "vtxcopy") && (v < 2 || v == 4 || v == 5))
+        vertex_copy_mode.store(v, std::memory_order_relaxed);
     else if (!strcmp(name, "vtxcache")) {  // the vertex data cache (vtx_cached); off drops what it holds
         use_vtx_cache = v;
         if (!v) vtx_drop_all = true;  // by the GPU thread, at its next flip
@@ -8037,6 +8117,11 @@ float gfx_report() {
 }
 
 static void write_report() {
+    if (worker_vertex_uploads) {
+        LOG("[vertex-copy-worker] %llu uploads and %llu worker bytes since last report\n",
+            (unsigned long long)worker_vertex_uploads, (unsigned long long)worker_vertex_bytes);
+        worker_vertex_uploads = worker_vertex_bytes = 0;
+    }
     static OSTime last_t;
     static u64 last_flips, last_draws, last_cpu_draws;
     static u64 last_skipped_vertex, last_skipped_pixel, last_skipped_fetch;
