@@ -368,7 +368,7 @@ try:
     record = wup_update.remember_base(manifest, base_title, 0x000500001D030800,
                                       inputs={'program_id': '0004000000030800'}, contract='test')
     wiiu_ftp.send(wup, '10.0.0.2')
-    remote_manifest = '/fs/vol/external01/3DS2U/base-manifests/' + manifest.name
+    remote_manifest = '/fs/vol/external01/3DS2U/base-manifests/' + wup_update.sd_manifest_name(record)
     assert json.loads(FakeFTP.tree[remote_manifest])['identity'] == record['identity']
     recovered = wiiu_ftp.fetch_base_manifests('10.0.0.2', Path(base) / 'ftp-manifests')
     assert len(recovered) == 1
