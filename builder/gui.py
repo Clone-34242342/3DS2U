@@ -1605,6 +1605,8 @@ class App(QObject):
         update_parts = self.st.get('wup_update_parts', 'both')
         if output_format == 'wup-update-sd':
             output_format, update_parts = 'wup-update', 'binary-sd'
+        elif output_format == 'wup-update':
+            update_parts = 'binary'
         if home:
             output_format = 'wup'
         self.set(hasGame=True, homeMenu=home, wupUpdateParts=update_parts, shaderReport=self._shader_reports.get(d.title_id, ''), outputFormat=output_format, known=known, badge=f'{info["status"]} on Wii U' if known else 'Untested', language=language if language in pipeline.LANGUAGES else '', gameName=info['name'], gameLanguage=language if language in pipeline.LANGUAGES else '', maker=d.publisher or '',
@@ -1796,7 +1798,7 @@ class App(QObject):
     @staticmethod
     def destination_manifests(target, destination, cache):
         if target == 'wiiu':
-            return wiiu_ftp.fetch_base_manifests(destination, cache)
+            return wiiu_ftp.fetch_base_manifests(destination, cache, verify_installed=True)
         roots = (Path(destination) / 'install', Path(destination) / '3DS2U' / 'base-manifests')
         return [str(path) for root in roots if root.is_dir() for path in root.rglob('*.base.json')]
 
@@ -3074,7 +3076,9 @@ class App(QObject):
             return
         if value == 'wup-update-sd':
             self.set(outputFormat='wup-update', wupUpdateParts='binary-sd')
-        elif value in ('wup', 'wup-update', 'homebrew', 'launcher-module', 'launcher-both'):
+        elif value == 'wup-update':
+            self.set(outputFormat=value, wupUpdateParts='binary')
+        elif value in ('wup', 'homebrew', 'launcher-module', 'launcher-both'):
             self.set(outputFormat=value, wupUpdateParts=self.st.get('wup_update_parts', 'both'))
 
     @Slot(bool)
@@ -3533,6 +3537,11 @@ class App(QObject):
             self.tell('Could not read base manifests', error, 'error')
             return
         if len(matches) != 1:
+            if target == 'wiiu':
+                self.tell('Could not verify the installed WUP base',
+                          'Turn on FTPiiU access to the NAND or USB where the game is installed. '
+                          'Builder needs a manifest matching the installed base identity.', 'warn')
+                return
             # A manual choice is only needed when the destination has no
             # matching manifest or has more than one installed build identity.
             if self.chooseWupBase():

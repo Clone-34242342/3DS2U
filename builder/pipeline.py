@@ -657,7 +657,9 @@ def build(a):
 
 
 def build_game(a, publishing):
-    module_base = a.module_base or (a.sd_first_shaders and a.output_format == 'wup')
+    if a.module_base and a.save_states:
+        fail('A classic module base cannot enable save states. Choose a full WUP with save states enabled.')
+    module_base = a.module_base or (a.sd_first_shaders and a.output_format == 'wup' and not a.save_states)
     if module_base and (a.output_format != 'wup' or a.download_play_child is not None or a.mixed):
         fail('A module base requires a full WUP with classic execution.')
     if module_base and a.shared_archive_probe:
@@ -764,20 +766,21 @@ def build_game(a, publishing):
         except (ValueError, OSError) as error:
             fail(str(error))
     module_runtime_update = False
+    shared_shaders_verified = False
     if is_update and game.title_id == dumps.HOME_MENU_ID:
         fail('Build a full WUP for 3DS HOME Menu. Its installed title ID cannot use a native WUP update.')
     if is_update:
         try:
             base_record = wup_update.read_manifest(selected_manifest, int(info['title_id'],16))
             if 'converter-factory.rpl' in base_record['content']:
-                if not sd_update:
-                    fail('Choose WUP update + SD shaders to update this installed runtime, or export a game module to update the converted game code.')
+                if a.wup_update_parts not in ('binary', 'binary-sd'):
+                    fail('Choose WUP update or WUP update + SD shaders for this installed runtime.')
                 if 'execution_mode' not in base_record:
                     print('Legacy factory module uses the classic runtime ABI.', flush=True)
                 module_runtime_update = True
             if input_summary != base_record['inputs']:
                 fail('The game/update/DLC selection differs from the selected base build. Choose its matching inputs or build a new full WUP base.')
-            if a.wup_update_parts == 'binary' and wup_update.shader_contract(ROOT) != base_record['shader_contract']:
+            if a.wup_update_parts == 'binary' and not module_runtime_update and wup_update.shader_contract(ROOT) != base_record['shader_contract']:
                 fail('Shader code changed since the selected base. Choose Binary + shaders.')
         except ValueError as error: fail(str(error))
 
@@ -885,6 +888,29 @@ def build_game(a, publishing):
              f'next to the 0004009b one, and choose the folder again under "3DS system files". Azahar\'s File > Set Up System Files brings it too.')
     # what earlier runs of a game learned (render states it uses; code only static analysis misses) goes with it, if the code is the same.
     # An untested game's live under its own slug (games/g_<code>/shader_logs): a run's shader_misses.bin put there is compiled ahead next time.
+    if module_runtime_update and a.wup_update_parts == 'binary':
+        try:
+            hashes = {}
+            for name in ('code.bin', 'exheader.bin'):
+                with (Path(game_dir) / name).open('rb') as stream:
+                    hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            receipt_path = (Path('3DS2U/shader-receipts') / input_summary['program_id'].lower()
+                            / hashes['code.bin'] / (hashes['exheader.bin'] + '.json'))
+            if a.shader_inventory_ftp:
+                import wiiu_ftp
+                receipt = wiiu_ftp.read_shader_receipt(a.shader_inventory_ftp, receipt_path)
+            elif a.card:
+                receipt = json.loads((Path(a.card) / receipt_path).read_text())
+            else:
+                receipt = {}
+            shared_shaders_verified = wup_update.matches_shader_receipt(
+                receipt, input_summary, hashes, wup_update.shader_contract(ROOT), CONVERTER_LIBRARY_NAMESPACE)
+        except (OSError, ValueError) as error:
+            print(f'Shader receipt unavailable: {error}', flush=True)
+        if not shared_shaders_verified:
+            fail('No compatible shared shader receipt was found. Use the Wii U FTP or SD card with its existing shaders, or choose WUP update + SD shaders.')
+        print('Verified the Wii U shared shader receipt. Building the WUP without exporting shaders.', flush=True)
+
     log_slug = info['slug'] if child_id is not None else (known or derived(game))['slug']
     logs = os.path.join(ROOT, 'games', log_slug, 'shader_logs')
     if os.path.isdir(logs) and not a.cold and not code_mods:
@@ -942,14 +968,14 @@ def build_game(a, publishing):
         fail('The build tools aren\'t installed: see builder/README.md.')
     # The module loader uses classic dispatch, but still needs the game's safe
     # register handling for code such as Mario Kart 7's hand-written decoder.
-    save_states = base_record.get('execution_mode', 'classic') == 'resumable' if module_runtime_update else a.save_states
+    save_states = base_record.get('execution_mode', 'classic') == 'resumable' if is_update else a.save_states
     g = b3.Game(build_slug, game_dir, allow_session_states=not (launcher_module or module_base or module_runtime_update), save_states=save_states)
     g.observation_slug = (known or derived(game))['slug']
     g.skip_catalog = bool(a.cold or code_mods)
     if a.cold:
         g.twin = derived(game)['slug']  # its own folder in games/ is no other game's: nothing of it is borrowed
     # Cold checks exclude learned data, while testing the same compiler policy as a normal build.
-    if a.mixed or (profile and profile.get('mixed') and not update and not code_mods):
+    if a.mixed or (profile and profile.get('mixed') and not save_states and not update and not code_mods):
         g.mixed()
     if g.mode == 'safe':
         print('hand-written code that keeps values in any register across its calls (Mobiclip\'s video decoder): every register goes through memory', flush=True)
@@ -1236,7 +1262,7 @@ def build_game(a, publishing):
             fail('The selected update version is lower than the base title version.')
         update_title = os.path.join(out,'update')
         try:
-            wup_update.make_update(title,update_title,a.wup_update_parts,version,now,base_manifest=selected_manifest,inputs=input_summary,contract=wup_update.shader_contract(ROOT))
+            wup_update.make_update(title,update_title,a.wup_update_parts,version,now,base_manifest=selected_manifest,inputs=input_summary,contract=wup_update.shader_contract(ROOT),shared_shaders_verified=shared_shaders_verified)
         except (ValueError,OSError) as error: fail('WUP update refused: '+str(error))
         wup += '_Update_' + now.strftime('%Y%m%d_%H%M%S') + f'_v{version}'
         title = update_title

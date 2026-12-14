@@ -381,7 +381,7 @@ homebrew as `.3dsx` or compatible `.cia` input. For `.3dsx`, it relocates
 the executable and uses embedded icon and RomFS data when available.
 For an installed WUP, **WUP update + SD shaders** packages the runtime update
 and stages a separate shader pack under `3DS2U/inbox`. Use the manifest for the
-exact installed base. Builder preserves the installed module’s recorded execution
+exact installed base. Builder preserves the installed title’s recorded execution
 mode and uses the classic ABI for legacy factory modules. The shader pack follows
 the console’s existing shader storage preference.
 

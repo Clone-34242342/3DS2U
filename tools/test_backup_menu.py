@@ -43,7 +43,7 @@ enum { VPAD_BUTTON_STICK_L=1, VPAD_BUTTON_ZL=2, VPAD_BUTTON_ZR=4,
        VPAD_BUTTON_A=8, VPAD_BUTTON_B=16, VPAD_BUTTON_UP=32,
        VPAD_BUTTON_DOWN=64, VPAD_BUTTON_LEFT=128, VPAD_BUTTON_RIGHT=256, VPAD_BUTTON_X=512 };
 std::string settings_directory;
-namespace kernel { void set_clock_speed(int) {} std::string save_root() { return settings_directory; } }
+namespace kernel { int speed = 100; void set_clock_speed(int value) { speed = value; } std::string save_root() { return settings_directory; } }
 namespace audio { bool dsp; void set_volume(float) {} void menu_click() {} bool adpcm_ahead_requested() { return dsp; } void set_debug_dsp_test(bool enabled) { dsp = enabled; } }
 namespace network_menu { bool active() { return false; } void open() {} void close() {} void buttons(unsigned) {} }
 namespace network_keyboard { bool active() { return false; } }
@@ -64,7 +64,8 @@ static volatile bool menu_is_open, menu_quit;
 static std::atomic<bool> screen_smooth{true};
 static std::atomic<const char *> recovery_menu_pending{nullptr}, recovery_menu_reason{nullptr};
 static bool menu_can_open_converter_home, menu_converter_home;
-static volatile int menu_item, menu_speed=100, menu_volume=100;
+static volatile int menu_item, menu_volume=100;
+int game_speed() { return kernel::speed; }
 static bool menu_allowed=true, settings_due;
 static std::atomic<bool> performance_open{false};
 static std::atomic<int> performance_selection{0};
@@ -219,6 +220,7 @@ int main(int argc, char **argv) {
     CHECK(!g_settings.smooth);
 
     CHECK(rows.performance == rows.smooth + 1 && rows.states == rows.performance + 1);
+    CHECK(!rows.adjustable(rows.performance) && rows.adjustable(rows.smooth));
     tap(rows.performance);
     tap(rows.performance);
     CHECK(performance_open && !audio::dsp);

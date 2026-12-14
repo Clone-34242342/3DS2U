@@ -277,3 +277,65 @@ bool ensure_save_capacity(const std::string &file,u64 incoming){
     available.clear();return true;
 }
 }
+
+void wiiu::clear_own_update_requirement() {
+    const auto title = OSGetTitleID();
+    if ((title & 0xffffffffff0000ffULL) != 0x000500001d000000ULL) return;
+    Client client;
+    if (!client.unlock()) return;
+
+    constexpr const char* paths[] = {
+        "/vol/system_slc/security/versions.bin",
+        "/vol/storage_slc01/sys/security/versions.bin",
+    };
+    FSAFileHandle file;
+    const char* opened = nullptr;
+    for (const auto* path : paths) {
+        if (FSAOpenFileEx(client.fd, path, "r+", FSMode(0), FS_OPEN_FLAG_NONE, 0, &file) >= 0) {
+            opened = path;
+            break;
+        }
+    }
+    if (!opened) return;
+    struct Close {
+        FSAClientHandle client;
+        FSAFileHandle file;
+        ~Close() { FSACloseFile(client, file); }
+    } close{client.fd, file};
+
+    constexpr size_t chunk_size = 65536;
+    struct Free { void operator()(void* ptr) const { std::free(ptr); } };
+    std::unique_ptr<void, Free> chunk(memalign(64, chunk_size));
+    FSAStat stat{};
+    if (!chunk || FSAGetStatFile(client.fd, file, &stat) < 0 || stat.size != versions::table_size)
+        return;
+    versions::Bytes bytes(versions::table_size);
+    for (size_t offset = 0; offset < bytes.size(); offset += chunk_size) {
+        const size_t size = std::min(chunk_size, bytes.size() - offset);
+        if (FSAReadFileWithPos(client.fd, chunk.get(), 1, size, offset, file, 0) != int(size)) return;
+        std::memcpy(bytes.data() + offset, chunk.get(), size);
+    }
+
+    std::vector<versions::Edit> edits;
+    if (!versions::plan(bytes, {{title, 0}}, edits) || edits.empty()) return;
+    auto* word = static_cast<uint8_t*>(chunk.get());
+    for (const auto& edit : edits) {
+        const auto row = edit.offset - 12;
+        if (FSAReadFileWithPos(client.fd, word, 1, 16, row, file, 0) != 16 ||
+            std::memcmp(word, bytes.data() + row, 16) != 0) {
+            OSReport("[version-reset] title record changed before write\n");
+            return;
+        }
+        word[0] = word[1] = 0;
+        if (FSAWriteFileWithPos(client.fd, word, 1, 2, edit.offset, file, 0) != 2 ||
+            FSAFlushFile(client.fd, file) < 0 ||
+            FSAReadFileWithPos(client.fd, word, 1, 2, edit.offset, file, 0) != 2 ||
+            word[0] || word[1]) {
+            OSReport("[version-reset] write or readback failed for %016llx\n",
+                     static_cast<unsigned long long>(edit.title));
+            return;
+        }
+        OSReport("[version-reset] %016llx: %u -> 0, NAND readback verified\n",
+                 static_cast<unsigned long long>(edit.title), unsigned(edit.before));
+    }
+}

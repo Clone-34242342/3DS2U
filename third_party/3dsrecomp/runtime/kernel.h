@@ -207,6 +207,7 @@ void run_blocked(Lock &lk, const std::function<void()> &work);
 u64 now_ns();   // the guest clock: real time scaled by the game speed
 u64 real_ns();
 void set_clock_speed(u32 percent);
+u32 clock_speed();
 u64 system_tick();
 #ifdef RECOMP_RESUMABLE
 enum class TimeoutKind : u32 { Unknown, Sleep, WaitSync, WaitArb, Timer, Service, GspIrq, RoomEvents };

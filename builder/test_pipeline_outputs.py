@@ -424,6 +424,7 @@ def build_shaders(g, args):
             (False, False, False, True, '0x100000\n', '0x100000\n', False, True),
             (False, False, True, True, None, None, True, True),
             (False, False, False, False, None, None, False, True),
+            (False, False, False, False, None, None, False, True),
         ]
         for number, (cold, updated, explicit, changed, local, other, mixed, discover) in enumerate(cases):
             with self.subTest(case=number):
@@ -437,9 +438,12 @@ def build_shaders(g, args):
                 if cold:
                     argv += ['--precompiled-shaders-only']
                 argv += (['--mixed'] if explicit else []) + (['--mod', 'mod.zip'] if changed else [])
-                module_base = number == len(cases) - 1
-                if module_base:
-                    argv += ['--sd-first-shaders', '--save-states']
+                module_base = number == len(cases) - 2
+                save_states = number == len(cases) - 1
+                if module_base or save_states:
+                    argv += ['--sd-first-shaders']
+                if save_states:
+                    argv += ['--save-states']
                 with ExitStack() as stack:
                     for owner, name, value in ((pipeline, 'ROOT', str(engine)), (pipeline, 'WORK', str(engine)),
                             (pipeline, 'BUILD', str(build)), (pipeline, 'WORK_GAMES', str(build / 'builder_work')),
@@ -472,16 +476,25 @@ def build_shaders(g, args):
                         hints.assert_called_once()
                     built = pipeline.sys.modules['build3ds'].built
                     self.assertEqual(built.mixed_called, mixed)
-                    expected_flags = '-DRECOMP_MODULES -DRECOMP_SD_SHADERS' if module_base else '-DRECOMP_PRECOMPILED_SHADERS_ONLY' if cold else None
+                    expected_flags = ('-DRECOMP_MODULES -DRECOMP_SD_SHADERS' if module_base
+                                      else '-DRECOMP_SD_SHADERS' if save_states
+                                      else '-DRECOMP_PRECOMPILED_SHADERS_ONLY' if cold else None)
                     self.assertEqual(built.runtime_flags, expected_flags)
                     self.assertEqual(built.module_runtime, module_base)
                     if module_base:
                         self.assertTrue(make_title.call_args.kwargs['include_shaders'])
                         publish_shaders.assert_called_once()
-                        self.assertEqual(built.mode, 'resumable')
+                        self.assertNotEqual(built.mode, 'resumable')
                         self.assertFalse(built.allow_session_states)
                         retained.assert_called_once()
                         self.assertEqual((Path(built.out) / 'title/content/converter-factory.rpl').read_bytes(), b'factory module')
+                    if save_states:
+                        self.assertEqual(built.mode, 'resumable')
+                        self.assertTrue(built.allow_session_states)
+                        publish_shaders.assert_called_once()
+                        retained.assert_not_called()
+                        self.assertFalse((Path(built.out) / 'title/content/converter-factory.rpl').exists())
+                        self.assertEqual(pipeline.wup_update.remember_base.call_args.kwargs['execution_mode'], 'resumable')
                     self.assertTrue(built.pc_shaders_built)
                     self.assertEqual([Path(c.args[0][1]).name for c in commands.call_args_list],
                                      ['find_entries.py', 'cro_entries.py'] if discover else [])

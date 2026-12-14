@@ -271,6 +271,11 @@ static void tq_sleep(Lock &lk, u64 real_ns) {
 #endif
 }
 
+u32 clock_speed() {
+    std::lock_guard<std::mutex> lk(clock_m);
+    return clock_pct;
+}
+
 void set_clock_speed(u32 pct) {
     const u64 v = now_ns();
     {
@@ -1845,10 +1850,13 @@ bool checkpoint::kernel_capture(Image &im) {
     im.take(ready_counter); im.take(tls_used); im.take(heap_size); im.take(linear_used);
     im.take(regions); im.take(linear_free); im.take(tq.q); im.take(deferred_work); im.take(boot_ns);
     const u64 clock = now_ns();
-    im.restore.push_back([clock] {
-        std::lock_guard<std::mutex> lk(clock_m); clock_vbase = clock; clock_rbase = real_ns();
+    const u32 speed = clock_speed();
+    im.restore.push_back([clock, speed] {
+        std::lock_guard<std::mutex> lk(clock_m);
+        clock_vbase = clock;
+        clock_rbase = real_ns();
+        clock_pct = speed;
     });
-    im.take(clock_pct);
     // Retain all live object identities, including service-owned events whose
     // guest handle has been closed. Dead weak references cost no payload.
     for (auto &weak : checkpoint_objects()) if (auto o = weak.lock()) if (!capture_object(im, o)) return false;
@@ -1986,11 +1994,13 @@ bool checkpoint::kernel_persist(Image &im) {
     flush_deferred();
     im.archive_graph = std::make_shared<PersistentGraph>(im);
     im.fields(handles, threads, running, self_process, self_reslimit, next_handle, next_thread_id,
-              ready_counter, tls_used, heap_size, linear_used, regions, linear_free, tq.q, boot_ns, clock_pct);
+              ready_counter, tls_used, heap_size, linear_used, regions, linear_free, tq.q, boot_ns);
+    u32 speed = clock_speed();
+    im.archive->io(speed);
     u64 clock = now_ns();
     im.archive->io(clock);
-    im.restore.push_back([clock] {
-        std::lock_guard<std::mutex> lk(clock_m); clock_vbase = clock; clock_rbase = real_ns();
+    im.restore.push_back([clock, speed] {
+        std::lock_guard<std::mutex> lk(clock_m); clock_vbase = clock; clock_rbase = real_ns(); clock_pct = speed;
     });
     std::vector<std::pair<u32,u32>> spans;
     if (!im.archive->reading) {

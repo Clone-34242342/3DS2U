@@ -6722,7 +6722,7 @@ static overlay::Rows menu_rows() {
         true, has_darkmoon_profile(), cheat_count() != 0);
 }
 static volatile bool menu_is_open;
-static volatile int menu_item, menu_speed = 100, menu_volume = 100;
+static volatile int menu_item, menu_volume = 100;
 static std::atomic<int> debug_menu_request{-1}, debug_speed_request{0};
 static std::atomic<const char *> recovery_menu_pending{nullptr}, recovery_menu_reason{nullptr};
 void menu_show_recovery(const char *reason) {
@@ -6770,7 +6770,7 @@ static bool vc_enabled;                       // the DS Virtual Console menu ins
 static volatile bool vc_fresh, vc_options;  // (see there)
 bool menu_open() { return menu_is_open; }
 void menu_disable() { menu_allowed = false; }
-int game_speed() { return menu_speed; }
+int game_speed() { return kernel::clock_speed(); }
 bool menu_wants_quit() { return menu_quit; }
 void menu_quit_now() { menu_quit = true; }
 static bool menu_restart;
@@ -6996,8 +6996,8 @@ void menu_input(u32 pressed, bool toggle) {
     if (pressed & VPAD_BUTTON_DOWN) menu_item = (menu_item + 1) % count;
     const int dir = (pressed & VPAD_BUTTON_RIGHT) ? 1 : (pressed & VPAD_BUTTON_LEFT) ? -1 : 0;
     if (menu_item == 1 && dir) {
-        menu_speed = dir > 0 ? (menu_speed >= 400 ? 400 : menu_speed * 2) : (menu_speed <= 100 ? 100 : menu_speed / 2);
-        kernel::set_clock_speed(menu_speed);
+        const int speed = game_speed();
+        kernel::set_clock_speed(dir > 0 ? std::min(400, speed * 2) : std::max(100, speed / 2));
     }
     if (menu_item == 2 && dir) {
         menu_volume = std::clamp(menu_volume + dir * 10, 0, 100);
@@ -7079,7 +7079,7 @@ void menu_touch(int x, int y) {
         menu_item = row;
         audio::menu_click();
     } else {
-        const bool adjustable = (row > 0 && row < rows.states && row != rows.performance) || row == rows.cheats;
+        const bool adjustable = rows.adjustable(row);
         menu_input(adjustable ? (x < 427 ? VPAD_BUTTON_LEFT : VPAD_BUTTON_RIGHT) : VPAD_BUTTON_A, false);
     }
 #endif
@@ -7123,7 +7123,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
                                                                   "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (STRETCH)"};
     static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (STRETCH)"};
     char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40], render[32];
-    snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
+    snprintf(line, sizeof line, "GAME SPEED: %d%%", game_speed());
     snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
     snprintf(lang, sizeof lang, "LANGUAGE: %s", k_languages[menu_language()]);
     snprintf(tv, sizeof tv, "TV: %s", k_tv_layouts[tv_layout % screens::kTvLayouts]);
@@ -7217,7 +7217,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const auto rows = menu_rows();
     const int count = rows.count(), quit = rows.quit;
     char speed[16], vol[16], res[40];
-    snprintf(speed, sizeof speed, "%d%%", menu_speed);
+    snprintf(speed, sizeof speed, "%d%%", game_speed());
     snprintf(vol, sizeof vol, "%d%%", menu_volume);
     snprintf(res, sizeof res, "%s %dp (set %dp)",
         g_settings.resolution_locked ? "Locked" : "Auto", selected_resolution(), g_settings.resolution);
@@ -7300,7 +7300,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const float x0 = at(40), x1 = W - at(40), side = at(16), bar = at(9), bar_gap = at(3), arrow_size = at(11);
     for (int i = 0; i < count; i++) {
         const float y0 = at(rows.top(i)), y1 = at(rows.top(i) + tile), mid = (y0 + y1) / 2;
-        const bool chosen = i == menu_item, adjustable = i != 0 && i < rows.states;
+        const bool chosen = i == menu_item, adjustable = rows.adjustable(i) && values[i];
         if (chosen) {
             paint(0.18f, 0.76f, 1.0f);
             draw_round_rect(w, h, x0 - at(4), y0 - at(4), x1 + at(4), y1 + at(4), at(11));
@@ -8320,7 +8320,7 @@ void gfx_pump(bool quiet) {
     const int pause = debug_menu_request.exchange(-1, std::memory_order_relaxed);
     if (pause >= 0) { menu_is_open = pause != 0; LOG("[debug] menu pause %s\n", pause ? "on" : "off"); }
     const int speed = debug_speed_request.exchange(0, std::memory_order_relaxed);
-    if (speed) { menu_speed = speed; kernel::set_clock_speed(speed); LOG("[debug] game speed %d%%\n", speed); }
+    if (speed) { kernel::set_clock_speed(speed); LOG("[debug] game speed %d%%\n", speed); }
 
     if (av_timing_enabled()) {
         static OSTime since;

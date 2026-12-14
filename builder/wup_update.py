@@ -206,7 +206,22 @@ OLD_CONFIG_METADATA = frozenset(
 )
 
 
-def verify_base(title, record, parts, *, inputs=None, contract=None):
+def matches_shader_receipt(receipt, inputs, hashes, contract, namespace):
+    active = receipt.get('active') if isinstance(receipt, dict) and receipt.get('format') == 1 else None
+    if not isinstance(active, dict):
+        return False
+    files = active.get('files')
+    return (active.get('format') == 1 and active.get('kind') == 'shaders'
+            and active.get('inputs') == inputs and active.get('program_sha256') == hashes
+            and active.get('shader_contract') == contract and active.get('library_namespace') == namespace
+            and isinstance(files, dict) and all(
+                isinstance(files.get(name), dict)
+                and isinstance(files[name].get('size'), int) and files[name]['size'] > 0
+                and re.fullmatch(r'[0-9a-f]{64}', str(files[name].get('sha256', '')))
+                for name in ('shaders.gsh', 'shaders.idx', 'fallback-shaders.bin')))
+
+
+def verify_base(title, record, parts, *, inputs=None, contract=None, shared_shaders_verified=False):
     from mk7_romfs_hints import HINT_FILES
     if inputs is not None and inputs != record['inputs']:
         raise ValueError('The game/update/DLC selection differs from the base build. Choose its matching inputs or make a new full WUP base.')
@@ -214,14 +229,15 @@ def verify_base(title, record, parts, *, inputs=None, contract=None):
     generated = HINT_FILES if int(record['base_title_id'], 16) == MK7_US_BASE else ()
     assets = lambda files: {n:v for n,v in files.items() if n not in generated and n not in SHADER_FILES and n not in SHARED_SAVE_METADATA and n not in OLD_CONFIG_METADATA and not n.startswith('save_import/')}
     expected, actual = assets(record['content']), assets(current)
-    if parts == 'binary-sd':
+    module_runtime = "converter-factory.rpl" in expected and parts in ("binary", "binary-sd")
+    if parts == 'binary-sd' or module_runtime:
         # Runtime updates link the installed firmware archives, optional
         # manual and existing HOME art. Differences in the local copies do not replace those files.
         for name in expected.keys() | actual.keys():
             if name in ('manual.romfs', 'dlp_child.romfs', 'exefs_icon.bin', 'cpu-timing-enable', 'shader-warmup.bin', *HOME_PREVIEW_FILES) or re.fullmatch(r'000400(?:9b|db)[0-9a-f]{8}\.romfs', name):
                 expected.pop(name, None)
                 actual.pop(name, None)
-    if parts == 'binary-sd' and 'converter-factory.rpl' in expected:
+    if module_runtime:
         # A runtime update links the base's game module and original inputs.
         for name in tuple(expected):
             if name == 'converter-factory.rpl' or name.startswith('conversion-inputs/'):
@@ -251,7 +267,7 @@ def verify_base(title, record, parts, *, inputs=None, contract=None):
             raise ValueError(f'Managed-save title ID does not match its directory: {name}')
     if parts in ('both', 'binary-sd') and 'fallback-shaders.bin' in record['content'] and 'fallback-shaders.bin' not in current:
         raise ValueError('The updated shader pack is missing its fallback shaders; regenerate the complete shader pack.')
-    if parts == 'binary' and (contract or shader_contract()) != record['shader_contract']:
+    if parts == 'binary' and not shared_shaders_verified and (contract or shader_contract()) != record['shader_contract']:
         raise ValueError('Shader code changed since the base build. Choose Binary + shaders instead of reusing incompatible base shaders.')
     return record
 
@@ -287,7 +303,7 @@ def title_output(destination, update_id):
                 raise
 
 
-def make_update(source, destination, parts='both', version=None, now=None, *, base_manifest, inputs=None, contract=None):
+def make_update(source, destination, parts='both', version=None, now=None, *, base_manifest, inputs=None, contract=None, shared_shaders_verified=False):
     if parts not in PARTS: raise ValueError('Choose a WUP update format')
     now = now or datetime.now(timezone.utc)
     if version is None: version=UPDATE_VERSION
@@ -309,7 +325,7 @@ def make_update(source, destination, parts='both', version=None, now=None, *, ba
     record = read_manifest(base_manifest, base)
     if version < record.get('base_version', BASE_VERSION):
         raise ValueError('The selected update version is lower than the installed base version in the manifest.')
-    verify_base(source, record, parts, inputs=inputs, contract=contract)
+    verify_base(source, record, parts, inputs=inputs, contract=contract, shared_shaders_verified=shared_shaders_verified)
     update = base | (0xe<<32)
     now = now or datetime.now(timezone.utc)
     with title_output(destination,update) as new:

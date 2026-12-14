@@ -178,6 +178,27 @@ class UpdateTests(unittest.TestCase):
    self.assertEqual(u.read_manifest(manifest, 0x000500001d054500)['execution_mode'], 'resumable')
    self.assertEqual(record['identity'], (out/'content'/u.UPDATE_MARKER).read_text().strip())
    self.assertFalse(any((out/'content'/name).exists() for name in u.SHADER_FILES))
+   binary = root/'binary-update'
+   for name in u.SHADER_FILES:
+    (source/'content'/name).unlink(missing_ok=True)
+   with self.assertRaisesRegex(ValueError, 'Shader code changed'):
+    u.make_update(source, binary, 'binary', base_manifest=manifest, contract='b'*64)
+   u.make_update(source, binary, 'binary', base_manifest=manifest, contract='b'*64, shared_shaders_verified=True)
+   self.assertFalse(any((binary/'content'/name).exists() for name in u.SHADER_FILES))
+   self.assertIn(factory.name, json.loads((binary/'.3dii-base-links.json').read_text())['files'])
+
+ def test_shader_receipt_requires_matching_inputs_and_complete_pack(self):
+  inputs, hashes, contract, namespace = {'program_id': '0004000000055F00'}, {'code.bin': 'c'}, 'contract', 'namespace'
+  active = dict(format=1, kind='shaders', inputs=inputs, program_sha256=hashes, shader_contract=contract,
+                library_namespace=namespace,
+                files={name: dict(size=1, sha256='a'*64)
+                       for name in ('shaders.gsh', 'shaders.idx', 'fallback-shaders.bin')})
+  receipt = dict(format=1, active=active)
+  self.assertTrue(u.matches_shader_receipt(receipt, inputs, hashes, contract, namespace))
+  self.assertFalse(u.matches_shader_receipt(receipt, inputs, hashes, 'old', namespace))
+  self.assertFalse(u.matches_shader_receipt(receipt, inputs, {'code.bin': 'other'}, contract, namespace))
+  del active['files']['fallback-shaders.bin']
+  self.assertFalse(u.matches_shader_receipt(receipt, inputs, hashes, contract, namespace))
 
  def test_native_base_reinstall_changes_content_ids(self):
   import subprocess

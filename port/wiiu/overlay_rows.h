@@ -17,6 +17,9 @@ struct Rows {
           quit(network + 1 + converter_home + shared_storage + has_cheats) {}
 
     constexpr int count() const { return quit + 1; }
+    constexpr bool adjustable(int row) const {
+        return (row > 0 && row < states && row != performance) || (cheats >= 0 && row == cheats);
+    }
     constexpr float height() const { return (330.0f - (count() - 1) * gap) / count(); }
     constexpr float top(int row) const { return first + row * (height() + gap); }
 

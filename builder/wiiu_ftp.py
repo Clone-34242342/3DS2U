@@ -95,13 +95,39 @@ def discover(known=''):
     return ''
 
 
-def fetch_base_manifests(host, cache_dir):
+def installed_base_markers(ftp, title_id):
+    """Read the identity from the installed base, outside the update overlay."""
+    identities = set()
+    for volume in ('storage_mlc01', 'storage_usb01', 'storage_usb02'):
+        path = (f'/fs/vol/{volume}/usr/title/{title_id >> 32:08x}/'
+                f'{title_id & 0xffffffff:08x}/content/3dii-base-id.txt')
+        data = bytearray()
+
+        def collect(chunk):
+            data.extend(chunk)
+            if len(data) > 66:
+                raise SendError('The installed base identity marker is too large.')
+
+        try:
+            ftp.retrbinary('RETR ' + path, collect)
+        except ftplib.error_perm as error:
+            if str(error).startswith('550'):
+                continue
+            raise
+        if not re.fullmatch(rb'[0-9a-f]{64}(?:\r?\n)?', data):
+            raise SendError('The installed base identity marker is invalid.')
+        identities.add(data.strip().decode('ascii'))
+    return identities
+
+
+def fetch_base_manifests(host, cache_dir, *, verify_installed=False):
     """Read manifests beside WUPs and recovered under 3DS2U on the SD card."""
     ftp, root = connect(host)
     results = []
     try:
         folders = (posixpath.join(root, 'install'), posixpath.join(root, '3DS2U', 'base-manifests'))
         seen = set()
+        installed = {}
         for folder in folders:
             try:
                 entries = ftp.nlst(folder)
@@ -122,16 +148,53 @@ def fetch_base_manifests(host, cache_dir):
                         raise SendError('A base manifest on the Wii U is larger than 8 MiB.')
 
                 ftp.retrbinary('RETR ' + remote, collect)
+                if verify_installed:
+                    from wup_update import read_manifest
+                    try:
+                        title_id = int(json.loads(data)['base_title_id'], 16)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if not 0x0005000000000000 <= title_id < 0x0005000100000000:
+                        continue
                 name = hashlib.sha256(remote.encode('utf-8')).hexdigest()[:16] + '.base.json'
                 target = Path(cache_dir) / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
+                if verify_installed:
+                    try:
+                        record = read_manifest(target, title_id)
+                    except ValueError:
+                        continue
+                    if title_id not in installed:
+                        installed[title_id] = installed_base_markers(ftp, title_id)
+                    if installed[title_id] != {record['identity']}:
+                        continue
                 results.append(str(target))
     except FTP_ERRORS as error:
         raise SendError(f'Could not read base manifests from the Wii U SD card: {error}') from None
     finally:
         ftp.close()
     return results
+
+
+def read_shader_receipt(host, path):
+    """Read a small receipt without fetching the shader payload."""
+    try:
+        ftp, root = connect(host)
+        try:
+            data = bytearray()
+
+            def collect(chunk):
+                data.extend(chunk)
+                if len(data) > 256 << 10:
+                    raise ValueError('Shader receipt exceeds 256 KiB.')
+
+            ftp.retrbinary('RETR ' + posixpath.join(root, path.as_posix()), collect)
+            return json.loads(data)
+        finally:
+            ftp.close()
+    except (SendError, *FTP_ERRORS) as error:
+        raise ValueError(str(error)) from error
 
 
 def fetch_shader_inventory(host, program_id, matches):

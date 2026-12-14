@@ -53,8 +53,11 @@ public:
         const auto serial = stamp();
         if (!serial) return 0;
         for (std::uint32_t i = 0; i < count; ++i) {
-            tokens[i] = token(first + i);
-            if (!tokens[i]) return 0;
+            // The serial and active-writer checks bracket the entire scan.
+            // Checking the writer count twice per page adds acquire barriers.
+            const auto value = pages_[first + i].load(std::memory_order_acquire);
+            if (value == UINT32_MAX) return 0;
+            tokens[i] = value + 1;
         }
         return stamp() == serial ? static_cast<std::uint32_t>(count) : 0;
     }
