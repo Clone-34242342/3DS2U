@@ -5,6 +5,7 @@
 #include "../loader.h"
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <coreinit/debug.h>
 #include <coreinit/time.h>
@@ -116,10 +117,14 @@ void register_room_dlp() {
     const auto mii = player_mii();
     for (u32 i = 0; i < 10; ++i)
         config.name[i] = u16(mii[0x1a + 2 * i]) | (u16(mii[0x1b + 2 * i]) << 8);
+    // Both dispatch paths hold kmutex from mapping through the finish callback.
+    // A DLP reply maps at most one writable buffer.
+    static std::optional<GuestWriteScope> writing;
     const azl::IpcResolver resolver{nullptr, [](void*, u32 address, u32 size) -> u8* {
-        // Called by inline IPC or the room worker, both with kmutex.
-        return guest_writable(address, size) ? gptr(address) : nullptr;
-    }};
+        if (writing || !guest_writable(address, size)) return nullptr;
+        writing.emplace(address, size);
+        return gptr(address);
+    }, [](void*) { writing.reset(); }};
     live_room->dlp_network = std::make_unique<azl::RealDlpNet>(&live_room->engine);
     live_room->dlp_network->SetPlayers(8);
     live_room->dlp = std::make_unique<azl::DlpHub>(&live_room->engine, &live_room->events,

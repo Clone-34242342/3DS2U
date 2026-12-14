@@ -61,6 +61,7 @@
 #include "settings.h"
 #include "save_backup.h"
 #include "wiiu.h"
+#include "cheats.h"
 #include "physical_file.h"
 #include "shader_compile.h"
 #include "checkpoint.h"
@@ -122,6 +123,22 @@ void wiiu::note(const char *fmt, ...) {
 // On a console in the middle of a freeze, listing the SD card hung while the network and the OS carried on, so the file system is what to keep away from. Only one
 // thread at a time goes near it, and never the ones that draw. The game's own reads and saves have to wait their turn; everything else waits on the card thread.
 static OSMutex file_m;
+static std::atomic<wiiu::ShaderReadPhase> shader_read_state{wiiu::ShaderReadPhase::Idle};
+
+void wiiu::shader_read_phase(ShaderReadPhase phase) {
+    shader_read_state.store(phase, std::memory_order_relaxed);
+}
+
+const char *wiiu::shader_read_phase_name() {
+    switch (shader_read_state.load(std::memory_order_relaxed)) {
+        case ShaderReadPhase::WaitingForRomFS: return "waiting for RomFS lock";
+        case ShaderReadPhase::ReadingHeader: return "reading shader header";
+        case ShaderReadPhase::ReadingProgram: return "reading shader program";
+        case ShaderReadPhase::Idle: return "idle";
+    }
+    return "unknown";
+}
+
 static volatile u32 file_op;
 static volatile OSTime file_since;
 
@@ -609,6 +626,7 @@ static int hid_thread(int, void *) {
         if (!leaving && wiiu::menu_wants_converter_home() && wiiu::return_to_converter_home()) leaving = true;
         if (!leaving && wiiu::menu_wants_quit()) {
             leaving = true;
+            OSReport("[3dii-u exit] Wii U Menu requested by the in-game menu\n");
             SYSLaunchMenu();
         }
         if (!leaving && (wiiu::menu_wants_restart() || (wiiu::menu_wants_reset() && !wiiu::save_backup::requests.view().busy))) {  // (the VC menu's: a restore staged first)
@@ -731,6 +749,7 @@ void wiiu::log_status() {
 
 static void dump_hang(u32 seconds) {
     LOG("[hang] no new drawing for %u s, or asked for\n", seconds);
+    LOG("[hang] streamed shader I/O: %s\n", wiiu::shader_read_phase_name());
     wiiu::log_threads();
     // this waits for locks a stuck thread may hold, which is why what's above goes first
     kernel::dump_threads();
@@ -765,6 +784,8 @@ static void report_stuck(const char *what) {
     p = put_text(p, "shaders ");
     p = put_hex(p, wiiu::last_vs);
     p = put_hex(p, wiiu::last_ps);
+    p = put_text(p, "\nshader I/O: ");
+    p = put_text(p, wiiu::shader_read_phase_name());
     p = put_text(p, "\nfile op ");
     const u32 op_now = file_op;
     p = put_hex(p, op_now);
@@ -929,6 +950,11 @@ static int card_thread(int, void *) {
             const struct mallinfo m = mallinfo();
             LOG("[wiiu] memory: %u KB in use, %u KB taken from the system, top at %p\n", (u32)m.uordblks >> 10, (u32)m.arena >> 10, sbrk(0));
         }
+        if (wiiu::av_timing_enabled() && pass % 50 == 0) {
+            const struct mallinfo m = mallinfo();
+            LOG("[heap-memory] in-use-bytes=%u arena-bytes=%u free-block-bytes=%u\n",
+                (u32)m.uordblks, (u32)m.arena, (u32)m.fordblks);
+        }
 #ifdef RECOMP_MODULES
         wiiu::confirm_launcher_module();
 #endif
@@ -1001,7 +1027,7 @@ static void recovery_prepare() {
     OSReport("[3dii-u safety] report storage %s: %s\n", recovery_file_open ? "ready" : "unavailable", recovery_path);
 }
 
-static void recovery_write_report(u32 kind) {
+static void recovery_write_report(u32 kind, const char *reason) {
     memset(recovery_bytes, 0, sizeof recovery_bytes);
     memcpy(recovery_bytes, "3DSAFE1", 7);
     auto *words = (u32 *)recovery_bytes;
@@ -1013,12 +1039,7 @@ static void recovery_write_report(u32 kind) {
     words[10] = (u32)(lists >> 32); words[11] = (u32)lists;
     words[13] = file_op; words[14] = wiiu::last_vs; words[15] = wiiu::last_ps;
     strncpy((char*)recovery_bytes + 64, g_build_stamp, 63);
-    const char *reason = kind == 1 ? "SYNTHETIC fault requested by debugger" :
-                         kind == 2 ? "physical shader-cache I/O stalled" : "CPU exception; native dump handler follows";
-    if (kind == 2)
-        snprintf((char*)recovery_bytes + 128, 160, "%s during %s", reason, gpu::shader_cache_io_step());
-    else
-        strncpy((char*)recovery_bytes + 128, reason, 159);
+    snprintf((char*)recovery_bytes + 128, 160, "%s", reason);
     words[72] = sizeof(OSContext);
     unsigned contexts = 0;
     if (kind == 3) {
@@ -1053,16 +1074,35 @@ static int recovery_thread(int, void*) {
         OSSleepTicks(OSMillisecondsToTicks(100));
         u32 kind = recovery_kind.load(std::memory_order_acquire);
         if (g_3dii_safe_fault_test == 1) { g_3dii_safe_fault_test = 0; kind = 1; }
-        const bool cache_stalled = gpu::shader_cache_io_stalled(OSSecondsToTicks(4));
-        if (!kind && cache_stalled) kind = 2;
+        if (!kind && gpu::shader_cache_io_stalled(OSSecondsToTicks(4)) && gpu::disable_stalled_shader_cache_writes()) {
+            // Persistence is optional and the compiled shader was already published.
+            // An unrelated crash still needs the pre-opened SD report and native dump.
+            OSReport("[3dii-u safety] shader-cache persistence disabled for this session: physical I/O stalled during %s\n",
+                     gpu::shader_cache_io_step());
+            wiiu::menu_show_recovery("Shader cache write stalled. Cache saving is off for this session.");
+        }
         if (!kind) continue;
-        recovery_write_report(kind);
+        char reason[160];
+        if (kind == 3) {
+            const size_t description = strcspn(crash_msg, "\n");
+            snprintf(reason, sizeof reason, "CPU exception: %.*s; PC=%08x LR=%08x DAR=%08x",
+                     (int)std::min(description, size_t(75)), crash_msg, recovery_fault_context.srr0,
+                     recovery_fault_context.lr, recovery_fault_context.dar);
+        } else {
+            snprintf(reason, sizeof reason, "Synthetic fault requested by debugger");
+        }
+        // Emit the reason before physical I/O, which can itself fail or stall.
+        OSReport("[3dii-u safety] action=%s kind=%u frame=%llu reason=%s\n",
+                 kind == 3 ? "native exception handler" : "open recovery menu", kind,
+                 (unsigned long long)g_frame, reason);
+        recovery_write_report(kind, reason);
         if (kind != 3) {
-            OSReport("[3dii-u safety] requesting Wii U Menu; no fatal exception was raised\n");
-            SYSLaunchMenu();
+            wiiu::menu_show_recovery("Simulated fault. Diagnostic report saved if SD is available.");
+            recovery_report_done.store(false, std::memory_order_release);
+            recovery_prepare();
+            continue;
         }
         // Actual exceptions retain the native handler and its normal crash dump.
-        // A wedged kernel/core cannot be guaranteed to honor a menu request.
         return 0;
     }
 }
@@ -1606,11 +1646,18 @@ static void probe_converted_vram_write(u32 address, u32 size) {
 }
 
 static void track_converted_vram_write(u32 address, u32 size, int beginning) {
-    if (beginning) {
-        wiiu::vram_writes.begin();
-    } else {
-        wiiu::vram_writes.end(address, size);
-        probe_converted_vram_write(address, size);
+    if (wiiu::VramWriteTracking::overlaps(address, size)) {
+        if (beginning) {
+            wiiu::vram_writes.begin();
+        } else {
+            wiiu::vram_writes.end(address, size);
+            probe_converted_vram_write(address, size);
+        }
+    }
+    // Both halves of a translated write must take the same path.
+    if (wiiu::LinearWriteTracking::overlaps(address, size)) {
+        if (beginning) wiiu::linear_writes.begin();
+        else wiiu::linear_writes.end(address, size);
     }
 }
 
@@ -1726,6 +1773,8 @@ static void bind_converted_game() {
     const bool tracks_vram = module->size >= offsetof(ConverterModule, capabilities) + sizeof(module->capabilities) &&
                              (module->capabilities & CONVERTER_TRACKS_VRAM);
     wiiu::gfx_enable_tracked_vertex_reuse(tracks_vram);
+    wiiu::linear_write_audit_enabled.store(tracks_vram &&
+        (module->capabilities & CONVERTER_TRACKS_LINEAR_WRITES), std::memory_order_relaxed);
     if (module->size >= offsetof(ConverterModule, menu_brand) + sizeof(module->menu_brand)) {
         const char *title = nullptr;
         switch (module->menu_brand) {
@@ -1984,6 +2033,7 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     if (!wiiu::debug_flag("nowiimiis")) read_console_mii_maker();
+    wiiu::load_cheats();
     kernel::init_services();
     stage("services up");
     frontend_init();

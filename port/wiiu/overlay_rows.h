@@ -2,16 +2,19 @@
 
 namespace wiiu::overlay {
 struct Rows {
-    int smooth, dsp_test, states, network, home, storage, quit;
+    int render_mode, smooth, performance, states, network, home, storage, cheats, quit;
 
     constexpr Rows(bool cap, bool resumable, bool modern, bool converter_home = false,
-                   bool shared_storage = false, bool debug_dsp = false)
-        : smooth(modern ? (cap ? 9 : 8) : -1),
-          dsp_test(debug_dsp ? (cap ? 9 : 8) + modern : -1),
-          states((cap ? 9 : 8) + modern + debug_dsp), network(states + 2 * resumable),
+                   bool shared_storage = false, bool performance_menu = false, bool render_profile = false,
+                   bool has_cheats = false)
+        : render_mode(render_profile ? 8 + cap : -1),
+          smooth(modern ? 8 + cap + render_profile : -1),
+          performance(performance_menu ? 8 + cap + render_profile + modern : -1),
+          states(8 + cap + render_profile + modern + performance_menu), network(states + 2 * resumable),
           home(converter_home ? network + 1 : -1),
           storage(shared_storage ? network + 1 + converter_home : -1),
-          quit(network + 1 + converter_home + shared_storage) {}
+          cheats(has_cheats ? network + 1 + converter_home + shared_storage : -1),
+          quit(network + 1 + converter_home + shared_storage + has_cheats) {}
 
     constexpr int count() const { return quit + 1; }
     constexpr float height() const { return (330.0f - (count() - 1) * gap) / count(); }

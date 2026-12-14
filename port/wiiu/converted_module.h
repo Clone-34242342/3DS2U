@@ -8,6 +8,7 @@
 #define CONVERTER_MENU_3DS2U 1u
 #define CONVERTER_MENU_CHATGPT 2u
 #define CONVERTER_TRACKS_VRAM 1u
+#define CONVERTER_TRACKS_LINEAR_WRITES 2u
 
 struct ConverterHost {
     u32 size, abi;

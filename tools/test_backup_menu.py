@@ -41,24 +41,36 @@ namespace checkpoint { int requested; void request(int kind) { requested = kind;
 using u32 = unsigned;
 enum { VPAD_BUTTON_STICK_L=1, VPAD_BUTTON_ZL=2, VPAD_BUTTON_ZR=4,
        VPAD_BUTTON_A=8, VPAD_BUTTON_B=16, VPAD_BUTTON_UP=32,
-       VPAD_BUTTON_DOWN=64, VPAD_BUTTON_LEFT=128, VPAD_BUTTON_RIGHT=256 };
+       VPAD_BUTTON_DOWN=64, VPAD_BUTTON_LEFT=128, VPAD_BUTTON_RIGHT=256, VPAD_BUTTON_X=512 };
 std::string settings_directory;
 namespace kernel { void set_clock_speed(int) {} std::string save_root() { return settings_directory; } }
-namespace audio { void set_volume(float) {} void menu_click() {} }
+namespace audio { bool dsp; void set_volume(float) {} void menu_click() {} bool adpcm_ahead_requested() { return dsp; } void set_debug_dsp_test(bool enabled) { dsp = enabled; } }
 namespace network_menu { bool active() { return false; } void open() {} void close() {} void buttons(unsigned) {} }
 namespace network_keyboard { bool active() { return false; } }
 SETTINGS_DECLARATION
 namespace wiiu {
 save_backup::Requests save_backup::requests;
-int cap_game, cap_fps;
+static std::atomic<int> frame_limit_mode{0};
+static bool darkmoon_profile;
+static unsigned available_cheats, cheat_choice;
+unsigned cheat_count() { return available_cheats; }
+unsigned selected_cheat() { return cheat_choice; }
+void select_cheat(unsigned choice) { assert(choice <= available_cheats); cheat_choice = choice; }
+static int selected_resolution() { return g_settings.resolution; }
 struct { unsigned long long program_id; } g_game{};
-bool has_darkmoon_profile() { return false; }
+bool has_darkmoon_profile() { return darkmoon_profile; }
 void apply_darkmoon_profile() {}
 static volatile bool menu_is_open, menu_quit;
 static std::atomic<bool> screen_smooth{true};
+static std::atomic<const char *> recovery_menu_pending{nullptr}, recovery_menu_reason{nullptr};
 static bool menu_can_open_converter_home, menu_converter_home;
 static volatile int menu_item, menu_speed=100, menu_volume=100;
 static bool menu_allowed=true, settings_due;
+static std::atomic<bool> performance_open{false};
+static std::atomic<int> performance_selection{0};
+static std::atomic<u32> vertex_page_reuse{1};
+static std::atomic<bool> use_vtx_cache{true}, vtx_drop_all{false};
+static bool vertex_tracker_available = true, vertex_reuse_sd_disabled, vertex_cache_default;
 static bool vc_enabled; static volatile bool vc_fresh, vc_options;  // the DS Virtual Console menu (off here)
 void next_language(int) {} void next_tv_layout(int) {} void next_pad_layout(int) {}
 '''
@@ -74,7 +86,7 @@ code += 'u32 top_rows = 720; int start_resolution = 720;\n'
 startup = next(line for line in source.splitlines() if line.strip().startswith('top_rows = start_resolution = '))
 code += 'void start_resolution_for_test() { ' + startup + '\n}\n'
 code += function(source, 'void rt_scale(') + '\n' + function(source, 'static void next_resolution(') + '\n'
-for signature in ['static overlay::Rows menu_rows()', 'void menu_input(u32 pressed, bool toggle)', 'void menu_touch(int x, int y)']:
+for signature in ['static void open_performance_menu()', 'static void performance_buttons(u32 pressed, bool toggle)', 'static overlay::Rows menu_rows()', 'void menu_show_recovery(const char *reason)', 'void menu_input(u32 pressed, bool toggle)', 'void menu_touch(int x, int y)']:
     code += function(source, signature) + '\n'
 frontend = (ROOT / 'port' / 'wiiu' / 'frontend_wiiu.cpp').read_text()
 code += 'u32 overlay_combo;\n' + function(frontend, 'static bool overlay_pressed(')
@@ -115,7 +127,7 @@ int main(int argc, char **argv) {
     overlay_combo = 0;
 
     CHECK(Settings{}.resolution == 720);
-    for (int rows : {240, 440, 480, 720}) {
+    for (int rows : {240, 440, 480, 720, 1080}) {
         g_settings = Settings{}; g_settings.resolution = rows; settings_save();
         g_settings = Settings{}; settings_load();
         CHECK(g_settings.resolution == rows);
@@ -133,31 +145,31 @@ int main(int argc, char **argv) {
         rt_scale(240, 320, sx, sy); CHECK(sx == 2 && sy == 2);
         rt_scale(256, 512, sx, sy, 240, 400);
         CHECK(std::fabs(sx - rows / 240.0f) < 0.000001f && sx == sy);
-        rt_scale(512, 800, sx, sy); CHECK(sx == 1.5f && sy == 1.5f);
+        rt_scale(512, 800, sx, sy); CHECK(sx == (rows == 1080 ? 2.25f : 1.5f) && sy == sx);
         rt_scale(64, 64, sx, sy); CHECK(sx == 1 && sy == 1);
     }
-    for (const char *invalid : {"0", "-1", "241", "439", "441", "479", "481", "721", "1080", "bad"}) {
+    for (const char *invalid : {"0", "-1", "241", "439", "441", "479", "481", "721", "bad"}) {
         { std::ofstream file(settings_directory + "/settings.ini"); file << "resolution=" << invalid << '\n'; }
         g_settings = Settings{}; settings_load(); CHECK(g_settings.resolution == 720);
     }
     g_settings = Settings{}; top_rows = start_resolution = 720; menu_is_open = true; menu_item = 6;
-    for (int rows : {240, 440, 480, 720, 240, 440, 480, 720}) {
+    for (int rows : {1080, 240, 440, 480, 720}) {
         settings_due = false; menu_input(VPAD_BUTTON_RIGHT, 0);
         CHECK(g_settings.resolution == rows && settings_due);
         CHECK(top_rows == 720 && start_resolution == 720);
     }
-    for (int rows : {480, 440, 240, 720, 480, 440, 240, 720}) {
+    for (int rows : {480, 440, 240, 1080, 720}) {
         settings_due = false; menu_input(VPAD_BUTTON_LEFT, 0);
         CHECK(g_settings.resolution == rows && settings_due);
         CHECK(top_rows == 720 && start_resolution == 720);
     }
     menu_is_open = false;
-    for (int cap : {0,30}) {
-        cap_game=cap; cap_fps=cap; menu_is_open=false; menu_quit=false;
+    for (bool profile : {false, true}) {
+        darkmoon_profile=profile; frame_limit_mode=0; menu_is_open=false; menu_quit=false;
         menu_input(0, true);
         CHECK(menu_is_open);
         const auto rows = menu_rows();
-        CHECK(rows.count() == (cap ? 14 : 13));
+        CHECK(rows.count() == (profile ? 16 : 15));
         CHECK(rows.network == rows.states + 2 && rows.quit == rows.network + 1);
         menu_item = rows.states; menu_input(VPAD_BUTTON_A, false);
         CHECK(checkpoint::requested == 4 && !menu_is_open);
@@ -165,14 +177,36 @@ int main(int argc, char **argv) {
         menu_item = rows.states + 1; menu_input(VPAD_BUTTON_A, false);
         CHECK(checkpoint::requested == 2 && !menu_is_open);
         menu_input(0, true);
-        if (cap) {
-            menu_item=8; menu_input(VPAD_BUTTON_A,0);
-            CHECK(!cap_fps);
-        }
+        menu_item=8; menu_input(VPAD_BUTTON_A,0);
+        CHECK(frame_limit_mode == 1 && g_settings.wiiu_frame_limit == 1);
+        const int render_mode = g_settings.wiiu_render_mode;
+        menu_input(VPAD_BUTTON_A,0);
+        CHECK(frame_limit_mode == 2 && g_settings.wiiu_render_mode == render_mode);
+        menu_input(VPAD_BUTTON_A,0);
+        CHECK(frame_limit_mode == 3 && g_settings.wiiu_render_mode == render_mode);
+        settings_save();
+        g_settings = Settings{}; settings_load();
+        CHECK(g_settings.wiiu_frame_limit == 3);
+        menu_input(VPAD_BUTTON_A,0);
+        CHECK(frame_limit_mode == 0);
         menu_item=menu_rows().quit; menu_input(VPAD_BUTTON_A,0);
         assert(menu_quit);
     }
     menu_quit = false;
+    menu_is_open = true;
+    available_cheats = 2;
+    const auto cheat_rows = menu_rows();
+    CHECK(cheat_rows.cheats == cheat_rows.quit - 1);
+    menu_item = cheat_rows.cheats;
+    menu_input(VPAD_BUTTON_A, false);
+    CHECK(cheat_choice == 1 && !menu_quit);
+    menu_input(VPAD_BUTTON_RIGHT, false);
+    CHECK(cheat_choice == 2);
+    menu_input(VPAD_BUTTON_RIGHT, false);
+    CHECK(cheat_choice == 0);
+    menu_input(VPAD_BUTTON_LEFT, false);
+    CHECK(cheat_choice == 2);
+    available_cheats = cheat_choice = 0;
     const auto rows = menu_rows();
     auto tap = [&](int row) { menu_touch(700, (int)(rows.top(row) + rows.height() / 2)); };
     g_settings = Settings{};
@@ -184,7 +218,27 @@ int main(int argc, char **argv) {
     g_settings = Settings{}; settings_load();
     CHECK(!g_settings.smooth);
 
-    CHECK(rows.states == rows.smooth + 1);
+    CHECK(rows.performance == rows.smooth + 1 && rows.states == rows.performance + 1);
+    tap(rows.performance);
+    tap(rows.performance);
+    CHECK(performance_open && !audio::dsp);
+    menu_input(VPAD_BUTTON_A, false);
+    CHECK(audio::dsp);
+    menu_input(VPAD_BUTTON_DOWN, false);
+    menu_input(VPAD_BUTTON_A, false);
+    CHECK(!g_settings.wiiu_guarded_vertex_reuse && !use_vtx_cache && vtx_drop_all);
+    settings_save();
+    g_settings = Settings{};
+    settings_load();
+    CHECK(!g_settings.wiiu_guarded_vertex_reuse);
+    vertex_reuse_sd_disabled = true;
+    menu_input(VPAD_BUTTON_A, false);
+    CHECK(!vertex_page_reuse);
+    vertex_reuse_sd_disabled = false;
+    menu_input(VPAD_BUTTON_A, false);
+    CHECK(g_settings.wiiu_guarded_vertex_reuse && vertex_page_reuse == 1);
+    menu_input(VPAD_BUTTON_B, false);
+    CHECK(!performance_open);
 
     checkpoint::requested = 0;
     tap(rows.states);
@@ -192,6 +246,19 @@ int main(int argc, char **argv) {
     tap(rows.states);
     CHECK(checkpoint::requested == 4 && !menu_is_open);
     CHECK(!save_backup::requests.view().busy);
+
+    menu_is_open = false;
+    menu_show_recovery("Cache stalled");
+    menu_input(0, false);
+    CHECK(menu_is_open && menu_item == 0 && vc_options);
+    CHECK(std::string(recovery_menu_reason.load()) == "Cache stalled");
+    CHECK(!recovery_menu_pending.load());
+    menu_input(VPAD_BUTTON_B, false);
+    CHECK(!menu_is_open);
+    menu_input(0, false);
+    CHECK(!menu_is_open);
+    menu_input(0, true);
+    CHECK(menu_is_open && !recovery_menu_reason.load());
 
     std::printf("overlay checks: %d, failures: %d\n", checks, failures);
     return failures ? 1 : 0;

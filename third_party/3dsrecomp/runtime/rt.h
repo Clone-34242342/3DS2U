@@ -58,17 +58,19 @@ public:
 #ifdef __WIIU__
     GuestWriteScope(u32 address, size_t bytes)
         : address_(address), bytes_(bytes > UINT32_MAX ? UINT32_MAX : static_cast<u32>(bytes)),
-          tracked_(bytes_ && address < wiiu::VramWriteTracking::guest_base + wiiu::VramWriteTracking::size &&
-                   (address >= wiiu::VramWriteTracking::guest_base ||
-                    bytes_ > wiiu::VramWriteTracking::guest_base - address)) {
+          tracked_(wiiu::VramWriteTracking::overlaps(address, bytes_)),
+          linear_(wiiu::linear_write_audit_enabled.load(std::memory_order_relaxed) &&
+                  wiiu::LinearWriteTracking::overlaps(address, bytes_)) {
         if (tracked_) wiiu::vram_writes.begin();
+        if (linear_) wiiu::linear_writes.begin();
     }
     ~GuestWriteScope() {
         if (tracked_) wiiu::vram_writes.end(address_, bytes_);
+        if (linear_) wiiu::linear_writes.end(address_, bytes_);
     }
 private:
     u32 address_, bytes_;
-    bool tracked_;
+    bool tracked_, linear_;
 #else
     GuestWriteScope(u32, size_t) {}
 #endif

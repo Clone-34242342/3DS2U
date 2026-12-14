@@ -63,6 +63,9 @@ void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // takes turns with every other file operation once the game runs; a frozen game reports what's been going on for how long
 void fs_begin(u32 op);
 void fs_end();
+enum class ShaderReadPhase { Idle, WaitingForRomFS, ReadingHeader, ReadingProgram };
+void shader_read_phase(ShaderReadPhase phase);
+const char *shader_read_phase_name();
 void romfs_begin();  // the game's RomFS reads: they take turns only with each other, never with saves being written out or flushed
 void romfs_end();
 void fsa_direct_check_writes();
@@ -120,6 +123,7 @@ void touch_to_bottom(u16 x, u16 y, bool &touch, u16 &tx, u16 &ty);
 void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty);
 // the options menu
 void menu_input(u32 pressed, bool toggle);
+void menu_show_recovery(const char *reason);  // reason must have static storage
 void menu_touch(int x, int y);
 bool menu_wants_restart();  // the GamePad's buttons (VPAD_BUTTON_*), from either controller
 bool menu_open();

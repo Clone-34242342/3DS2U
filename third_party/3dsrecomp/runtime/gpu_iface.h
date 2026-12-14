@@ -38,6 +38,8 @@ void texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 o
 #ifdef __WIIU__
 void gx2_cpu_will_read(u32 paddr, u32 size);
 void gx2_finish_list();  // wait for the GPU to finish what the last command list queued
+bool gx2_begin_list_timing();
+void gx2_report_list_timing(u64 pickup_us, u32 bytes);
 #endif
 }
 

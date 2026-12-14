@@ -76,7 +76,11 @@ const struct ConverterModule *converter_bind(const struct ConverterHost *service
     };
 #ifdef RECOMP_VRAM_PROBE
     if (host->size >= offsetof(struct ConverterHost, track_vram_write) + sizeof(host->track_vram_write) && host->track_vram_write)
-        module.capabilities = CONVERTER_TRACKS_VRAM;
+        module.capabilities = CONVERTER_TRACKS_VRAM
+#ifdef RECOMP_LINEAR_WRITE_PROBE
+            | CONVERTER_TRACKS_LINEAR_WRITES
+#endif
+            ;
 #endif
     return &module;
 }

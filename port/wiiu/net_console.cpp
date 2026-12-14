@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "cheats.h"
 // A way into the game on the console from the PC, over the network: tools/console_watch.py connects to port 4405, gets the log as it's written and can ask what every
 // thread in the process is doing. Nothing here goes near a file unless asked to test it, and the network kept working on a console frozen in the file system.
 // The socket library comes from OSDynLoad, not an import: one less thing for the system's loader to set up, and without it the game just goes on.
@@ -38,6 +39,7 @@ void diagnostics_report();
 void set_diagnostics_thread(u32 thread);
 void dump_threads();
 void set_romfs_warm_enabled(bool enabled);
+void set_romfs_read_ahead_enabled(bool enabled);
 }
 
 u32 rt_log_read(u64 &pos, char *out, u32 max);  // core.cpp
@@ -324,6 +326,20 @@ bool run_command(int c, char *line) {
         kernel::dump_threads();
         wiiu::log_threads();
         wiiu::gfx_report();
+    } else if (!strcmp(word, "cheats")) {
+        if (!strcmp(line, "cheats reload")) {
+            LOG("[cheats] reload: %s\n", wiiu::reload_cheats() ? "done" : "rejected");
+        } else if (sscanf(line, "cheats select %u %c", &a, &trailing) == 1) {
+            LOG("[cheats] selection %u: %s\n", a, wiiu::select_cheat(a) ? "queued" : "out of range");
+        } else if (sscanf(line, "cheats inspect %u %c", &a, &trailing) == 1) {
+            LOG("[cheats] inspect %u: %s\n", a, wiiu::inspect_cheat(a) ? "queued" : "out of range");
+        } else if (!strcmp(line, "cheats")) {
+            LOG("[cheats] selected %u (0 = Off)\n", wiiu::selected_cheat());
+            for (size_t i = 0; i < wiiu::cheat_count(); ++i) {
+                const auto name = wiiu::cheat_name(i);
+                LOG("[cheats] %u: %.*s\n", static_cast<unsigned>(i + 1), static_cast<int>(name.size()), name.data());
+            }
+        } else LOG("[cheats] use cheats, cheats reload, cheats select <number>, or cheats inspect <number>\n");
     } else if (!strcmp(word, "ram")) {
 #ifdef RECOMP_RESUMABLE
         if (sscanf(line,"ram read %x %c",&a,&trailing)==1) {
@@ -398,6 +414,7 @@ bool run_command(int c, char *line) {
         else if (!strcmp(name, "axreuse") && a <= 1) { accepted = audio::set_verified_adpcm_reuse(a != 0); }
         else if (!strcmp(name, "axahead") && a <= 1) { accepted = audio::set_adpcm_ahead(a != 0); }
         else if (!strcmp(name, "axoffload") && a <= 1) { audio::set_debug_dsp_test(a != 0); accepted = true; }
+        else if (!strcmp(name, "romfsahead") && a <= 1) { kernel::set_romfs_read_ahead_enabled(a != 0); accepted = true; }
         else if (!strcmp(name, "romfswarm") && a <= 1) { kernel::set_romfs_warm_enabled(a != 0); accepted = true; }
         else if (!strcmp(name, "diag") && a <= 3) { wiiu::set_diagnostics_level(a); accepted = true; }
         else if (!strcmp(name, "diagthread") && a <= 65535) { kernel::set_diagnostics_thread(a); accepted = true; }

@@ -785,6 +785,18 @@ void process_storage_request() {
         auto selected = valid_config(previous) ? previous : Json{{"format", 1}};
         const bool switched = field(selected, "shader_storage") == destination_name &&
                               field(selected, "written_at") == written;
+        const auto label = destination_name == "usb" ? "USB" : destination_name == "sd" ? "SD card" : "NAND";
+        const auto override_path = sd / "config.json";
+        const auto completed_with_retry = std::string(label) + " is now the default. Source cleanup will retry.";
+        const auto source_kept = std::string(label) + " is now the default. Some source files were kept.";
+        if (switched && field(read_selection(storage_result()), "message") == completed_with_retry) {
+            // Older builds left this request behind even after verifying and committing the destination.
+            const auto override_config = read_selection(override_path);
+            if (!valid_config(override_config) || field(override_config, "shader_storage") == destination_name) {
+                finish(source_kept.c_str());
+                return;
+            }
+        }
         // Check the complete source before writing the destination. On a
         // cleanup retry selections may already be gone, so verify the
         // remaining files as they are copied instead.
@@ -793,6 +805,8 @@ void process_storage_request() {
             return;
         }
         // Also check any remaining source files after an interrupted cleanup.
+        wiiu::note("shader storage: %s %s to %s", switched ? "verifying retry" : "copying",
+                   source_name.c_str(), destination_name.c_str());
         if (!copy_library(source, source_name, destination, destination_name) ||
             !flush_library(destination_name, destination)) {
             finish("Move could not be verified. Source kept.");
@@ -810,7 +824,6 @@ void process_storage_request() {
             finish("Could not confirm NAND settings. Source kept.", true);
             return;
         }
-        const auto override_path = sd / "config.json";
         auto override_config = read_selection(override_path);
         if (valid_config(override_config)) {
             if (field(override_config, "shader_storage") != destination_name) {
@@ -830,11 +843,10 @@ void process_storage_request() {
             finish("Could not confirm SD storage selection. Source kept.", true);
             return;
         }
+        wiiu::note("shader storage: cleaning up %s after move", source_name.c_str());
         const bool cleaned = erase_library(source, source_name) && flush_library(source_name, source);
-        const auto label = destination_name == "usb" ? "USB" : destination_name == "sd" ? "SD card" : "NAND";
-        const auto message = std::string(label) + (cleaned ? " is now the default for shaders."
-                                                            : " is now the default. Source cleanup will retry.");
-        finish(message.c_str(), !cleaned);
+        const auto message = cleaned ? std::string(label) + " is now the default for shaders." : source_kept;
+        finish(message.c_str());
     }
 }
 
@@ -1295,14 +1307,19 @@ void import_launcher_shaders(std::uint64_t installed_program) {
     const auto inbox = sd / "inbox";
     auto packages = shader_inbox_packages();
     std::sort(packages.begin(), packages.end());
+    wiiu::note("shader startup: registering shared saves");
     register_managed_save("3df3c703");
     register_managed_save("3df3c800");
     migrate_console_configs();
     select_managed_nand_shaders();
+    wiiu::note("shader startup: checking pending storage requests");
     process_storage_request();
+    wiiu::note("shader startup: reading configuration");
     const bool config_saved = load_console_config(packages);
+    wiiu::note("shader startup: checking NAND library migration");
     migrate_nand_shaders();
     for (const auto &path : packages) {
+        wiiu::note("shader startup: importing %s", path.filename().c_str());
         const bool imported = import_package(path, title);
         OSReport("[converter] shader import %s: %s\n", imported ? "accepted" : "rejected", path.filename().c_str());
         if (imported && config_saved) {

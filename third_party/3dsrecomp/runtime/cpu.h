@@ -83,6 +83,11 @@ static inline void probe_vram_write(u32 address, u32 size, int beginning) {
     if (size && address < 0x1f600000u &&
         (address >= 0x1f000000u || size > 0x1f000000u - address))
         rt_probe_vram_write(address, size, beginning);
+#ifdef RECOMP_LINEAR_WRITE_PROBE
+    else if (size && address < 0x1c000000u &&
+             (address >= 0x14000000u || size > 0x14000000u - address))
+        rt_probe_vram_write(address, size, beginning);
+#endif
 }
 
 #define PROBE_VRAM_STORE(type, a, v) do { \

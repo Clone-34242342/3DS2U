@@ -660,6 +660,8 @@ def build_game_module(g, args):
              f'-DCONVERTER_PROGRAM_ID=0x{program:016x}ull']
     if os.environ.get('THREEDII_VRAM_WRITE_PROBE') == '1':
         flags.append('-DRECOMP_VRAM_PROBE')
+        if os.environ.get('THREEDII_LINEAR_WRITE_PROBE') == '1':
+            flags.append('-DRECOMP_LINEAR_WRITE_PROBE')
     if os.environ.get('THREEDII_DSP_READ_PROBE') == '1':
         flags.append('-DRECOMP_DSP_READ_PROBE')
     sources = sorted(glob.glob(g.gen_dir + '/*.c')) + [
@@ -738,6 +740,10 @@ def link_game(g, rt, code, link_flags=None):
     if os.path.exists(f'{WORK}/{elf}'):
         os.remove(f'{WORK}/{elf}')
     t0 = time.time()
+    # Identify the engine used for this link, including source builds with local graphics changes.
+    with open(f'{PORT}/wiiu/gx2_backend.cpp', 'rb') as renderer:
+        renderer_hash = hashlib.file_digest(renderer, 'sha256').hexdigest()
+    print(f'Runtime engine: {ROOT}; GX2 source SHA-256: {renderer_hash}', flush=True)
     # a stamp the game logs at its start ([loader] build ...), so a console run says which build it is: an update title's or the base's
     stamp_c = f'{WORK}/link/stamp.c'
     open(stamp_c, 'w', newline='\n').write(f'const char g_build_stamp[] = "{time.strftime("%Y-%m-%d %H:%M")} {g.name}";\n')

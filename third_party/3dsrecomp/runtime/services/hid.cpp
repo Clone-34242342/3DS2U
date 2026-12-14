@@ -5,6 +5,11 @@
 #include "../service.h"
 #include "services.h"
 
+#ifdef __WIIU__
+#include <coreinit/time.h>
+namespace wiiu { bool av_timing_enabled(); }
+#endif
+
 extern std::atomic<int> g_winshot_request;  // (frontend.cpp)
 extern std::atomic<u32> g_live_host;         // (frontend.cpp): host inputs for one-screen play (onescreen.h)
 void frontend_live_text(const std::string &s);  // (frontend.cpp): typed as on the host's keyboard
@@ -242,6 +247,8 @@ void hid_motion(const s16 *accel, const s16 *gyro) {
     memcpy(motion_gyro, gyro, sizeof motion_gyro);
 }
 
+u32 hid_held_buttons() { return hid.last_buttons; }
+
 void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
     checkpoint::Scope state_lock(checkpoint::gate());
     live_input(buttons, cx, cy, touch, tx, ty);
@@ -271,6 +278,15 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
     w32(e + 8, hid.last_buttons & ~buttons);
     w16(e + 12, (u16)cx);
     w16(e + 14, (u16)cy);
+#ifdef __WIIU__
+    constexpr u32 shoulders = (1u << 8) | (1u << 9);
+    const u32 shoulder_changes = (buttons ^ hid.last_buttons) & shoulders;
+    if (shoulder_changes && wiiu::av_timing_enabled()) {
+        const auto at = (unsigned long long)OSTicksToMicroseconds(OSGetSystemTime());
+        LOG("[frame-trace] shoulder start=%llu end=%llu pressed=%03x released=%03x\n",
+            at, at + 1, shoulder_changes & buttons, shoulder_changes & ~buttons);
+    }
+#endif
     hid.last_buttons = buttons;
     // touch
     u32 tidx = (r32(b + 0xB8) + 1) % 8;

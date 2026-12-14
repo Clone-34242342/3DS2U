@@ -89,7 +89,32 @@ a custom Wii U Menu icon still takes precedence.
 
 [creeper88-boy](https://github.com/creeper88-boy) created the [Builder redesign, Dutch localization and desktop features](https://github.com/J-Glitch2502/3dii-u/pull/110). [Clone-34242342 (Little_mac)](https://github.com/Clone-34242342) contributed the [Wii U networking, rendering, native update and Proton work](https://github.com/J-Glitch2502/3dii-u/pull/54).
 
+## Cheat codes on Wii U
+
+Put a plain-text list at `SD:/3DS2U/cheats/<16-digit 3DS title ID>.txt`.
+Use the lowercase 3DS title ID, and start the file with
+`code.sha256=<SHA-256 of the extracted code.bin>` for that exact revision.
+Each cheat begins with its name in square brackets, followed by the code
+lines. A file can contain up to 32 entries. Use `#` for comment lines
+inside an entry. This version supports Action Replay 32-, 16-, and
+8-bit writes (`0`, `1`, `2`), a base offset (`D3000000`), and
+button conditions (`DD000000` through `D0000000`).
+
+After launching the game, open the left-stick menu and use **Cheat** to
+select an entry or **Off**. One entry can be active at a time, and each
+launch starts with cheats off. The runtime restores patched bytes when
+you turn a cheat off if the game has not since overwritten those bytes.
+A cheat's effects on game state or saves can persist.
+
 ## Reporting slow graphics on Wii U
+
+The performance preview enables guarded VRAM buffer reuse for titles
+running a converted module with VRAM write tracking. Open the left-stick
+menu and choose **Performance Settings** to switch it off for this game
+or to access the session-only DSP test. If you cannot reach the menu, create an empty
+`SD:/3DS2U/debug/disable-vertex-reuse` file and relaunch to use the
+title's previous vertex settings. Remove the file and relaunch to
+let the saved per-game setting take effect again.
 
 If you hit a slow scene, please share the folder for that game under
 `SD:/3DS2U/shader-reports/`. It contains `shader_misses.bin` when the

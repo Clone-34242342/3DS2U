@@ -53,6 +53,7 @@ constexpr u32 STACK = 4 << 20;  // the compiler recurses
 OSThread *compiler;
 volatile OSTime busy_since;  // when the compile in progress began, 0 between compiles
 std::atomic<u32> cache_io_since_ms{0};
+std::atomic<bool> cache_writes_disabled{false};
 enum class CacheIO { Open, Stat, Write, Close };
 std::atomic<CacheIO> cache_io_step{CacheIO::Open};
 volatile u32 watched;        // reports written about the compile in progress
@@ -100,6 +101,7 @@ const u32 kCacheHead[2] = {0x53484443, kShaderGenRevision};  // 'SHDC'
 
 // u8 vs, u8 pad[3], u32 inputs, u64 key, u32 length, the GLSL: this console's own bytes, nobody else reads it
 void cache_append(const Job &j) {
+    if (cache_writes_disabled.load(std::memory_order_acquire)) return;
     cache_io_step.store(CacheIO::Open, std::memory_order_relaxed);
     cache_io_since_ms.store((u32)OSTicksToMilliseconds(OSGetSystemTime()) + 1, std::memory_order_release);
     wiiu::PhysicalFile f;
@@ -271,6 +273,10 @@ int compile_thread(int vertex_enabled, void *) {
 bool shader_cache_io_stalled(OSTime timeout) {
     const u32 start = cache_io_since_ms.load(std::memory_order_acquire);
     return start && (u32)((u32)OSTicksToMilliseconds(OSGetSystemTime()) - (start - 1)) > (u32)OSTicksToMilliseconds(timeout);
+}
+
+bool disable_stalled_shader_cache_writes() {
+    return !cache_writes_disabled.exchange(true, std::memory_order_acq_rel);
 }
 
 const char *shader_cache_io_step() {

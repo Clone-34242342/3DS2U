@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,12 +20,13 @@ using u32 = uint32_t;
 using s32 = int32_t;
 using u64 = uint64_t;
 constexpr bool cpu_timing_enabled() { return true; }
-bool use_vtx_cache = true, vtx_drop_all, fail_alloc;
+bool use_vtx_cache = true, fail_alloc;
+std::atomic<bool> vtx_drop_all{false};
 u64 st_flips, hash_calls, hash_reads, flush_bytes, fill_calls, invalidated_attribute_bytes;
 [[maybe_unused]] constexpr u32 RING_SIZE = 24u << 20;
 std::vector<u8> ring(64u << 20);
 u32 ring_used;
-void *ring_alloc(u32 size, u32 align) {
+void *ring_alloc(u32 size, u32 align, u32 = 0) {
     ring_used = (ring_used + align - 1) & ~(align - 1);
     assert(ring_used + size <= ring.size());
     void *p = ring.data() + ring_used; ring_used += size; return p;
@@ -51,21 +53,26 @@ void GX2Flush() {}
 
 namespace mem {
 constexpr u32 VRAM_PADDR = 0x18000000;
+constexpr u32 FCRAM_PADDR = 0x20000000;
 constexpr u32 VRAM_BASE = wiiu::VramWriteTracking::guest_base;
 constexpr u32 VRAM_SIZE = 6u << 20;
 }
 using OSTime = uint64_t;
 constexpr OSTime prof_now() { return 0; }
 constexpr OSTime OSGetSystemTime() { return 0; }
+OSTime gx_submitted = 1, gx_retired = 1;
+[[maybe_unused]] OSTime GX2GetLastSubmittedTimeStamp() { return gx_submitted; }
+[[maybe_unused]] OSTime GX2GetRetiredTimeStamp() { return gx_retired; }
 [[maybe_unused]] void GX2SetAttribBuffer(u32, u32, u32, const void *) {}
 [[maybe_unused]] void LOG(const char *, ...) {}
 #include "vertex_cache_production.inc"
 
 void clear() {
     for (auto &entry : vtx_cache) free(entry.second.buf);
-    for (auto &entry : vtx_retired) free(entry.first);
+    for (auto &entry : vtx_retired) free(entry.buffer);
     vtx_cache.clear(); vtx_retired.clear(); ring_used = 0;
     vtx_cache_size = st_vtx_hits = st_vtx_misses = 0;
+    vtx_retired_bytes = vtx_retired_peak_bytes = 0;
     hash_calls = hash_reads = flush_bytes = fill_calls = 0;
     invalidated_attribute_bytes = 0;
     fail_alloc = false; use_vtx_cache = true;
@@ -78,14 +85,30 @@ const u8 *copy(u32 addr, const u8 *src, u32 count = 4, u32 stride = 16) {
 
 int main(int argc, char **) {
     {
+        // Linear-memory writes must leave VRAM generations undisturbed.
+        const u32 before = wiiu::vram_writes.stamp();
+        const u32 address = wiiu::LinearWriteTracking::guest_base + 4095;
+        std::array<u32, 2> pages{};
+        assert(wiiu::linear_writes.snapshot(address, 2, pages) == 2);
+        wiiu::linear_writes.begin();
+        assert(!wiiu::linear_writes.stamp());
+        wiiu::linear_writes.end(address, 2);
+        assert(wiiu::linear_writes.token(0) != pages[0]);
+        assert(wiiu::linear_writes.token(1) != pages[1]);
+        assert(wiiu::vram_writes.stamp() == before);
+    }
+    {
         // The alternate full-byte hash must notice writes at every byte offset.
         std::array<u8, 8192> bytes{};
-        vertex_hash_experiment.store(1);
-        const u64 original = vertex_hash_bytes(bytes.data(), bytes.size());
-        for (size_t offset = 0; offset < bytes.size(); ++offset) {
-            bytes[offset] = 1;
-            assert(vertex_hash_bytes(bytes.data(), bytes.size()) != original);
-            bytes[offset] = 0;
+        for (u32 mode : {1u, 2u}) {
+            vertex_hash_experiment.store(mode);
+            const size_t size = bytes.size() - 1;
+            const u64 original = vertex_hash_bytes(bytes.data(), size);
+            for (size_t offset = 0; offset < size; ++offset) {
+                bytes[offset] = 1;
+                assert(vertex_hash_bytes(bytes.data(), size) != original);
+                bytes[offset] = 0;
+            }
         }
         vertex_hash_experiment.store(0);
     }
@@ -101,6 +124,70 @@ int main(int argc, char **) {
     ring_constant = nullptr;
     clear();
 #endif
+
+    {
+        // One byte attribute and one float per vertex both occupy four
+        // output bytes. Switching formats must still select distinct uploads.
+        std::array<u8, 64> source{};
+        const auto upload = [&](u32 kind, u8 value) {
+            return static_cast<const u8 *>(vtx_cached(0x20000800, source.data(), 4, 4, kind, 16,
+                [value](void *out, const u8 *) { memset(out, value, 16); }, 0, false));
+        };
+        const auto *converted = upload(0x11, 0xA1);
+        const auto *packed = upload(0x111, 0xB2);
+        assert(converted != packed && converted[0] == 0xA1 && packed[0] == 0xB2);
+        assert(upload(0x11, 0) == converted && upload(0x111, 0) == packed);
+        clear();
+    }
+
+    {
+        std::array<u8, 64> source{};
+        wiiu::linear_write_audit_enabled = true;
+        const auto upload = [&] {
+            return static_cast<const u8 *>(vtx_cached(mem::FCRAM_PADDR, source.data(), 16, 4,
+                0x80, 64, [](void *out, const u8 *from) { memcpy(out, from, 64); }, 64, false));
+        };
+        const auto *first_upload = upload();
+        ++vtx_list;
+        assert(upload() == first_upload && linear_audit_candidate_bytes == 64);
+        linear_vertex_reuse = true;
+        const u64 checks_before = hash_calls;
+        for (int list = 0; list < 4; ++list) {
+            ++vtx_list;
+            assert(upload() == first_upload);
+        }
+        assert(hash_calls <= checks_before + 1 && linear_vertex_hash_bytes_avoided >= 3 * 64);
+        const u64 same_list_checks = hash_calls;
+        assert(upload() == first_upload && hash_calls == same_list_checks);
+        const u64 matching_bytes = linear_changed_page_matching_bytes;
+        wiiu::linear_writes.dirty(wiiu::LinearWriteTracking::guest_base + 128, 1);
+        assert(upload() == first_upload);
+        assert(linear_changed_page_matching_bytes == matching_bytes + 64);
+        wiiu::linear_writes.begin();
+        source[1] = 0x41;
+        wiiu::linear_writes.end(wiiu::LinearWriteTracking::guest_base + 1, 1);
+        // The write must invalidate a checked allocation even in the same list.
+        const auto *tracked_upload = upload();
+        assert(tracked_upload != first_upload && tracked_upload[1] == 0x41 && first_upload[1] == 0);
+        linear_vertex_reuse = false;
+        source[0] = 0x5a;  // Model a writer the tracking hooks missed.
+        ++vtx_list;
+        const auto *updated = upload();
+        assert(updated != tracked_upload && updated[0] == 0x5a && linear_audit_mismatches == 1);
+        assert(linear_vertex_reuse_rejected);
+        linear_vertex_reuse_rejected = false;  // A new launch would clear this latch.
+        linear_vertex_reuse = true;
+        source[2] = 0x87;
+        ++vtx_list;
+        while ((vtx_cache.begin()->first + vtx_list) & 255) ++vtx_list;
+        const auto *sampled = upload();
+        assert(sampled != updated && sampled[2] == 0x87 && updated[2] == 0);
+        assert(!linear_vertex_reuse && linear_vertex_reuse_rejected && vtx_drop_all);
+        linear_vertex_reuse_rejected = false;
+        vtx_drop_all = false;
+        wiiu::linear_write_audit_enabled = false;
+        clear();
+    }
 
     std::vector<u8> src(128);
     for (size_t i = 0; i < src.size(); i++) src[i] = (u8)i;
@@ -139,10 +226,16 @@ int main(int argc, char **) {
     src[0] ^= 0x40; vtx_invalidate(0x20001000, 1);
     assert(copy(0x20001000, src.data())[0] == src[0] && flushed[0] == 0);
     assert(!vtx_retired.empty());
+    gx_submitted = 2;
     st_flips += 3; vtx_cache_flip();
     assert(!vtx_retired.empty());
-    st_flips++; vtx_cache_flip();
+    ++st_flips; vtx_cache_flip();
+    assert(!vtx_retired.empty());  // The CPU advanced while GX2 was still reading.
+    assert(vtx_retired_bytes && vtx_retired_peak_bytes >= vtx_retired_bytes);
+    gx_retired = gx_submitted;
+    vtx_cache_flip();
     assert(vtx_retired.empty());
+    assert(vtx_retired_bytes == 0 && vtx_retired_peak_bytes > 0);
 
     clear();
 #ifdef VTX_LIST_GENERATION
@@ -161,18 +254,204 @@ int main(int argc, char **) {
     assert(copy(0x20002000, src.data() + 64)[1] == src[65]);
     clear();
 #endif
+#ifdef VTX_ADAPTIVE_CACHE
+    // Changing buffers stream during probation, then become cacheable again.
+    adaptive_vertex_cache = true;
+    copy(0x20004000, src.data());
+    copy(0x20004000, src.data());
+    for (int change = 0; change < 2; ++change) {
+        gx2_finish_list();
+        ++src[0];
+        assert(copy(0x20004000, src.data())[0] == src[0]);
+    }
+    const u64 hashes_before_bypass = hash_calls;
+    gx2_finish_list();
+    ++src[0];
+    assert(copy(0x20004000, src.data())[0] == src[0]);
+    assert(hash_calls == hashes_before_bypass);
+    assert(adaptive_vertex_bypasses == 2);
+    st_flips += 8;
+    assert(copy(0x20004000, src.data())[0] == src[0]);
+    const u8 *readmitted = copy(0x20004000, src.data());
+    assert(readmitted[0] == src[0] && hash_calls > hashes_before_bypass);
+    gx2_finish_list();
+    assert(copy(0x20004000, src.data()) == readmitted);
+    adaptive_vertex_cache = false;
+    clear();
+#endif
+#ifdef VTX_ADAPTIVE_CACHE
+    vertex_write_audit = true;
+    const u32 audited = mem::VRAM_PADDR + 0x2000;
+    copy(audited, src.data());
+    const u8 *audited_old = copy(audited, src.data());
+    gx2_finish_list();
+    assert(copy(audited, src.data()) == audited_old);
+    assert(vertex_audit_eligible_bytes == 64 && vertex_audit_mismatches == 0);
+    assert(vertex_audit_page_bytes == 64 && vertex_audit_page_mismatches == 0);
+    gx2_finish_list();
+    wiiu::vram_writes.dirty(mem::VRAM_BASE + 0x4000, 1);
+    assert(copy(audited, src.data()) == audited_old);
+    assert(vertex_audit_page_bytes == 128 && vertex_audit_eligible_bytes == 64);
+    gx2_finish_list();
+    ++src[0];  // A writer outside the tracker must still render the new bytes.
+    const u8 *audited_new = copy(audited, src.data());
+    assert(audited_new[0] == src[0] && audited_old[0] != src[0]);
+    assert(vertex_audit_mismatches == 1 && vertex_audit_page_mismatches == 1);
+    gx2_finish_list();
+    wiiu::vram_writes.dirty(mem::VRAM_BASE + 0x2000, 1);
+    ++src[0];
+    assert(copy(audited, src.data())[0] == src[0]);
+    assert(vertex_audit_mismatches == 1 && vertex_audit_page_mismatches == 1);
+    // Reset and explicit overlapping writes invalidate the same physical range
+    // even if the new frame allocates a buffer at that identical guest address.
+    const u32 crossing = mem::VRAM_PADDR + 0x4fe0;
+    copy(crossing, src.data());
+    const u8 *prior = copy(crossing, src.data());
+    const u64 skipped = vertex_invalidation_scans_avoided;
+    const u32 before_write = wiiu::vram_writes.stamp();
+    vtx_invalidate(mem::VRAM_PADDR + 0xa000, 16);
+    assert(vertex_invalidation_scans_avoided == skipped + 1);
+    assert(wiiu::vram_writes.stamp() != before_write);
+    assert(copy(crossing, src.data()) == prior);
+    const u8 previous_byte = prior[32];
+    vtx_invalidate(crossing + 32, 8);
+    src[32] ^= 0x80;
+    const u8 *replacement = copy(crossing, src.data());
+    assert(replacement != prior && replacement[32] == src[32] && prior[32] == previous_byte);
+    vtx_invalidate(0, ~0u);
+    assert(vtx_cache.empty() && !vtx_retired.empty());
+    assert(copy(crossing, src.data())[32] == src[32]);
+
+    wiiu::VramWriteTracking tracker;
+    std::array<u32, 2> before{}, after{};
+    const auto tail = mem::VRAM_BASE + wiiu::VramWriteTracking::page_size - 1;
+    assert(tracker.snapshot(tail, 2, before) == 2);
+    const u32 initial_stamp = tracker.stamp();
+    assert(tracker.matches(tail, 2, before.data(), 2, initial_stamp));
+    assert(!tracker.matches(tail, 2, before.data(), 1, initial_stamp));
+    tracker.begin();
+    tracker.begin();
+    assert(!tracker.matches(tail, 2, before.data(), 2, initial_stamp));
+    assert(tracker.snapshot(tail, 2, after) == 0);
+    tracker.end(tail, 1);
+    assert(tracker.snapshot(tail, 2, after) == 0);
+    tracker.end(tail + 1, 1);
+    assert(tracker.snapshot(tail, 2, after) == 2);
+    assert(before[0] != after[0] && before[1] != after[1]);
+    assert(!tracker.matches(tail, 2, before.data(), 2, tracker.stamp()));
+    assert(!tracker.matches(tail, 2, after.data(), 2, initial_stamp));
+    assert(tracker.matches(tail, 2, after.data(), 2, tracker.stamp()));
+    vertex_write_audit = false;
+    clear();
+#endif
+#ifdef VTX_ADAPTIVE_CACHE
+    vertex_tracker_available = true;
+    vertex_page_reuse = true;
+    const u32 watched = mem::VRAM_PADDR + 0x6000;
+    const u32 watched_guest = mem::VRAM_BASE + 0x6000;
+    copy(watched, src.data());
+    const u8 *old_upload = copy(watched, src.data());
+    vtx_list = 1;
+    const u64 checked_bytes = hash_reads;
+    vertex_ranges_active = true;
+    vertex_ranges_count = 0;
+    wiiu::vram_writes.dirty(watched_guest + 4096, 1);
+    assert(copy(watched, src.data()) == old_upload && hash_reads == checked_bytes);
+    assert(vertex_page_reuses == 1);
+    assert(vertex_ranges_count == 1 && vertex_ranges[0].address == watched);
+    assert(vertex_ranges[0].kind == 0x80 && vertex_ranges[0].upload_bytes == 64);
+    assert(vertex_ranges[0].pages.count == 1 && vertex_ranges[0].pages.tokens[0] != 0);
+    vertex_ranges_active = false;
+
+    // The same stable write stamp permits reuse across another command list.
+    ++vtx_list;
+    assert(copy(watched, src.data()) == old_upload && hash_reads == checked_bytes);
+    assert(vertex_page_reuses == 2);
+
+    // A tracked write in the same list must defeat the list's earlier check.
+    const u8 old_first = old_upload[0];
+    wiiu::vram_writes.begin();
+    src[0] ^= 0x40;
+    wiiu::vram_writes.end(watched_guest, 1);
+    const u8 *updated = copy(watched, src.data());
+    assert(updated[0] == src[0] && old_upload[0] == old_first);
+    assert(hash_reads == checked_bytes + 64);  // the changed source is scanned once
+
+    const auto before_busy_ring = ring_used;
+    const auto before_busy_retired = vtx_retired.size();
+    wiiu::vram_writes.begin();
+    const auto *outline = static_cast<const u8 *>(vtx_cached(watched + 8192, src.data(), 16, 4, 0x80, 64,
+        [](void *out, const u8 *from) { memcpy(out, from, 64); }, 64, false));
+    wiiu::vram_writes.end(watched_guest + 8192, 1);
+    assert(outline[0] == src[0] && ring_used == before_busy_ring);
+    assert(vtx_retired.size() == before_busy_retired + 1);
+
+    // Explicit audit forces validation even when the page tokens agree.
+    vertex_page_reuse = 2;
+    const auto before_linear_hash = hash_reads;
+    const auto before_linear_cache = vtx_cache.size();
+    const auto *linear = copy(0x20006000, src.data());
+    src[0] ^= 0x10;
+    const auto *linear_updated = copy(0x20006000, src.data());
+    assert(linear_updated != linear && linear_updated[0] == src[0]);
+    assert(hash_reads == before_linear_hash && vtx_cache.size() == before_linear_cache);
+    src[0] ^= 0x10;
+
+    vertex_write_audit = true;
+    gx2_finish_list();
+    src[0] ^= 0x20;
+    assert(copy(watched, src.data())[0] == src[0] && !vertex_page_reuse);
+    vertex_write_audit = false;
+    vertex_tracker_available = false;
+    vtx_drop_all = false;
+    clear();
+
+    // The cutscene has an aligned GX2 stream covering 68 guest pages.
+    vertex_tracker_available = true;
+    vertex_page_reuse = 1;
+    constexpr u32 mesh_offset = 0x17cce0, mesh_size = 272524;
+    constexpr u32 mesh_guest = mem::VRAM_BASE + mesh_offset;
+    const auto mesh = [&](const u8 *src) {
+        return static_cast<const u8 *>(vtx_cached(mem::VRAM_PADDR + mesh_offset, src, 4, mesh_size / 4, 0x80, mesh_size,
+            [](void *out, const u8 *from) { memcpy(out, from, mesh_size); }, mesh_size));
+    };
+    std::vector<u8> mesh_source(mesh_size + 16, 0x35);
+    mesh(mesh_source.data());
+    const auto *mesh_upload = mesh(mesh_source.data());
+    assert(vtx_cache.begin()->second.audit_pages.size() == 68);
+    const u64 mesh_hash_reads = hash_reads;
+    ++vtx_list;
+    wiiu::vram_writes.dirty(mesh_guest - 4096, 1);
+    assert(mesh(mesh_source.data()) == mesh_upload && hash_reads == mesh_hash_reads);
+    wiiu::vram_writes.begin();
+    mesh_source[mesh_size - 1] = 0xcb;
+    wiiu::vram_writes.end(mesh_guest + mesh_size - 1, 1);
+    const auto *changed_mesh = mesh(mesh_source.data());
+    assert(changed_mesh != mesh_upload && changed_mesh[mesh_size - 1] == 0xcb);
+    assert(mesh_upload[mesh_size - 1] == 0x35);
+    vertex_proof_page_limit = 32;
+    ++vtx_list;
+    const u64 limited_hash_reads = hash_reads;
+    assert(mesh(mesh_source.data()) == changed_mesh && hash_reads > limited_hash_reads);
+    assert(vtx_cache.begin()->second.audit_pages.empty());
+    vertex_proof_page_limit = VertexAuditPages::capacity;
+    vertex_tracker_available = false;
+    vertex_page_reuse = 0;
+    clear();
+#endif
     u32 lo, hi;
-    u8 indices[48] = {2, 0, 3, 1, 0, 2};
+    u8 indices[6] = {2, 0, 3, 1, 0, 2};
     const u16 *indices_old = draw_indices(0x20002000, indices, 6, false, lo, hi);
     assert(lo == 0 && hi == 3 && indices_old[2] == 3);
     gx2_finish_list(); indices[2] = 7;
     const u16 *indices_new = draw_indices(0x20002000, indices, 6, false, lo, hi);
+    assert(hash_reads == sizeof(indices));
     assert(lo == 0 && hi == 7 && indices_new[2] == 7 && indices_old[2] == 3);
     use_vtx_cache = false;
     const u16 *indices_off = draw_indices(0x20002000, indices, 6, false, lo, hi);
     assert(memcmp(indices_new, indices_off, 16) == 0 && lo == 0 && hi == 7);
     clear();
-    u16 wide[24] = {5, 9, 2, 9};
+    u16 wide[4] = {5, 9, 2, 9};
     draw_indices(0x20003000, (const u8 *)wide, 4, true, lo, hi);
     assert(lo == 2 && hi == 9);
     gx2_finish_list(); wide[2] = 12;

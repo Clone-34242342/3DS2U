@@ -2,6 +2,7 @@
 // GX commands run asynchronously on the GPU (host main) thread, which signals their interrupts.
 #include <condition_variable>
 #include <deque>
+#include <optional>
 #include <sys/stat.h>
 
 #include "../gpu_iface.h"
@@ -10,7 +11,8 @@
 #include "services.h"
 #ifdef __WIIU__
 #include <coreinit/time.h>
-namespace wiiu { bool av_timing_enabled(); }
+#include "../../../../port/wiiu/cheats.h"
+namespace wiiu { bool av_timing_enabled(); bool scanout_timing_enabled(); }
 #endif
 
 namespace kernel {
@@ -94,9 +96,13 @@ static void signal_irq_now(Irq id) {
 // that write those registers themselves swap in write_hw_regs, counted the same way. (fb_mutex held)
 static u32 swap_count[2];
 static u32 swap_requests[2], vblank_count;
+static u64 top_request_ticks;
 static unsigned swapped;  // the screens swapped since the last VBlank
 static void lcd_record(int screen, u32 select, u32 left, u32 right) {
     swap_requests[screen]++;
+#ifdef __WIIU__
+    if (screen == 0 && wiiu::scanout_timing_enabled()) top_request_ticks = OSGetSystemTime();
+#endif
     auto &l = gsp.lcd[screen];
     const u32 paddr = mem::vaddr_to_paddr(left);
     const u32 slot = select & 1;
@@ -113,7 +119,7 @@ u32 gsp_swaps(int screen) {
 
 GspFrameStats gsp_frame_stats() {
     std::lock_guard<std::mutex> lk(fb_mutex);
-    return {vblank_count, {swap_requests[0], swap_requests[1]}, {swap_count[0], swap_count[1]}};
+    return {vblank_count, {swap_requests[0], swap_requests[1]}, {swap_count[0], swap_count[1]}, top_request_ticks};
 }
 
 // framebuffer update from the shared memory (at VBlank), like the GSP module does
@@ -191,6 +197,9 @@ void gsp_vblank() {
     gsp_frame_boundary();
     Lock lk(kmutex);
     no_gpu_timeout();
+#ifdef __WIIU__
+    wiiu::cheat_vblank();
+#endif
     update_framebuffer(0);
     update_framebuffer(1);
     {
@@ -313,7 +322,7 @@ void gsp_process_gx() {
 #endif
             gsp.queue.pop_front();
         }
-        std::vector<Irq> irqs;
+        std::optional<Irq> irq;
         if (dump_state == 1) dump_begin();
         if (dump_state == 2) {
             switch (c[0] & 0xFF) {
@@ -330,10 +339,13 @@ void gsp_process_gx() {
         case 0x00:  // RequestDma(src, dst, size)
             guest_memmove(c[2], gptr(c[1]), c[3]);
             if (u32 pa = va2pa(c[2])) gpu::dma_written(pa, c[3]);
-            irqs.push_back(DMA);
+            irq = DMA;
             break;
         case 0x01: {  // SubmitGpuCommandList(addr, size, flags)
             const u64 t0 = kMeasure ? real_ns() : 0;
+#ifdef __WIIU__
+            const bool list_timing = picked && gpu::gx2_begin_list_timing();
+#endif
             gpu::process_command_list(va2pa(c[1]), c[2]);
 #ifdef __WIIU__
             const OSTime commands_done = picked ? OSGetSystemTime() : 0;
@@ -351,11 +363,13 @@ void gsp_process_gx() {
                         (unsigned long long)OSTicksToMicroseconds(picked), c[2],
                         (unsigned long long)OSTicksToMicroseconds(commands_done));
                 }
+                if (list_timing && finished - picked >= OSMillisecondsToTicks(8))
+                    gpu::gx2_report_list_timing(OSTicksToMicroseconds(picked), c[2]);
             }
 #endif
             gx_stats.cmdlists++;
             if (kMeasure) gx_stats.gpu_ns += real_ns() - t0;
-            irqs.push_back(P3D);
+            irq = P3D;
             break;
         }
         case 0x02: {  // MemoryFill
@@ -363,19 +377,17 @@ void gsp_process_gx() {
             u32 ctl1 = c[7] & 0xFFFF, ctl2 = c[7] >> 16;
             if (s1) gpu::memory_fill(va2pa(s1), va2pa(s1) + (e1 - s1), v1, ctl1);
             if (s2) gpu::memory_fill(va2pa(s2), va2pa(s2) + (e2 - s2), v2, ctl2);
-            if (s1 && s2) irqs.push_back(PSC0);
-            else if (s1) irqs.push_back(PSC0);
-            else if (s2) irqs.push_back(PSC1);
+            if (s1) irq = PSC0;
+            else if (s2) irq = PSC1;
             break;
         }
         case 0x03:  // DisplayTransfer
             gx_stats.transfers++;
             gpu::display_transfer(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5]);
-            irqs.push_back(PPF);
+            irq = PPF;
             break;
         case 0x04:  // TextureCopy
             gpu::texture_copy(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5], c[6]);
-            irqs.push_back(PPF);
             break;
         case 0x05:  // FlushCacheRegions: up to three of address, size
             for (u32 i = 1; i + 1 < 8; i += 2)
@@ -403,9 +415,7 @@ void gsp_process_gx() {
             // Texture copies complete late: Super Mario 3D Land hangs after the title screen otherwise
             // (the same workaround as Citra's delay_texture_copy_completion).
             add_timeout(now_ns() + 1000000, [] { signal_irq(PPF); } STATE_TIMEOUT(TimeoutKind::GspIrq, nullptr, nullptr, 0, PPF));
-            irqs.clear();
-        }
-        for (Irq i : irqs) signal_irq(i);
+        } else if (irq) signal_irq(*irq);
         {
             std::lock_guard<std::mutex> ql(gsp.qm);
             gsp.busy--;

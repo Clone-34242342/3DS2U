@@ -238,12 +238,20 @@ static void aac_request(Dsp &d, const u8 *data) {
                 for (int i = 0; i < n; i++) peak = std::max(peak, std::abs((int)out[0][i]));
             if (++frames == 200) LOG("dsp: AAC peak level %d\n", peak);
         }
-        for (u32 ch = 0; ch < 2; ch++)
-            if (u8 *p = mem::paddr_ptr(le32(w[2 + ch])))
-                for (int i = 0; i < n; i++) {
-                    const u16 v = le16((u16)out[ch][i]);
-                    memcpy(p + i * 2, &v, 2);
-                }
+        const u32 output_bytes = u32(n) * sizeof(out[0][0]);
+        for (u32 ch = 0; ch < 2; ch++) {
+            const u32 physical = le32(w[2 + ch]);
+            const u32 address = mem::paddr_to_vaddr(physical);
+            const u64 end = u64(physical) + output_bytes - 1;
+            if (!address || end > UINT32_MAX ||
+                mem::paddr_to_vaddr(u32(end)) != u64(address) + output_bytes - 1)
+                continue;
+            const GuestWriteScope writing(address, output_bytes);
+            for (int i = 0; i < n; i++) {
+                const u16 v = le16((u16)out[ch][i]);
+                memcpy(gptr(address) + i * 2, &v, 2);
+            }
+        }
         u32 index = 1;
         for (u32 i = 0; i < 9; i++)
             if (rates[i] == rate) index = i;

@@ -78,6 +78,7 @@ namespace azl {
 struct IpcResolver {
     void* ctx;
     u8* (*map)(void* ctx, u32 address, u32 size);
+    void (*finish)(void* ctx) = nullptr; // release writable ranges after the dispatch
 };
 
 /// Clnt (1.1.4, G1): dlp:CLNT of the system's Download Play application, served only over a lobby whose network has a book (ClntBook).
@@ -148,6 +149,10 @@ public:
     /// descriptor of static buffer 0, word 1 = its address), or is nullptr if the caller has none. In Lobby mode the lobby is
     /// pumped first. Never blocks. Stack (ARM, -Os): frame 24, chain 152.
     DlpOutcome Dispatch(DlpKind kind, u32* cmd, const u32* sbuf, const IpcResolver& r) {
+        struct FinishMapping {
+            const IpcResolver& resolver;
+            ~FinishMapping() { if (resolver.finish) resolver.finish(resolver.ctx); }
+        } finish{r};
         if (kind == DlpKind::Clnt) {
             return DispatchClnt(cmd, sbuf, r);  // (1.1.4, G1: the Download Play application's service, in a frame of its own)
         }

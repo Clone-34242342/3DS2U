@@ -85,6 +85,7 @@
 #include "vcmenu_scene.h"
 #include "vertex_arrays.h"
 #include "wiiu.h"
+#include "cheats.h"
 
 extern "C" void *GfxHeapAllocMEM1(uint32_t size, uint32_t alignment) __attribute__((weak));
 extern "C" void GfxHeapFreeMEM1(void *block) __attribute__((weak));
@@ -94,7 +95,9 @@ extern "C" void GX2SampleTopGPUCycle(uint64_t *cycle);
 extern "C" void GX2SampleBottomGPUCycle(uint64_t *cycle);
 extern "C" uint64_t GX2GPUTimeToCPUTime(uint64_t time);
 
+static std::atomic<bool> scanout_timing{false};
 namespace wiiu {
+bool scanout_timing_enabled() { return scanout_timing.load(std::memory_order_relaxed); }
 bool keyboard_open();
 bool chat_visible();
 void draw_chat_on(GX2ColorBuffer *);
@@ -629,12 +632,24 @@ static const std::vector<u8> &gfd_one(const GfdShader &g) {
         memcpy(out.data() + at, gfd_resident.data() + g.head_at, g.head_len);
         memcpy(out.data() + at + g.head_len, gfd_resident.data() + g.prog_at, g.prog_len);
     } else {
+        const OSTime started = OSGetSystemTime();
+        wiiu::shader_read_phase(wiiu::ShaderReadPhase::WaitingForRomFS);
         wiiu::romfs_begin();
+        const OSTime acquired = OSGetSystemTime();
+        wiiu::shader_read_phase(wiiu::ShaderReadPhase::ReadingHeader);
         const bool head_seek = fseek(gfd_file, g.head_at, SEEK_SET) == 0;
         const size_t a = head_seek ? fread(out.data() + at, 1, g.head_len, gfd_file) : 0;
+        wiiu::shader_read_phase(wiiu::ShaderReadPhase::ReadingProgram);
         const bool prog_seek = fseek(gfd_file, g.prog_at, SEEK_SET) == 0;
         const size_t b = prog_seek ? fread(out.data() + at + g.head_len, 1, g.prog_len, gfd_file) : 0;
+        const OSTime finished = OSGetSystemTime();
         wiiu::romfs_end();
+        wiiu::shader_read_phase(wiiu::ShaderReadPhase::Idle);
+        const auto wait_ms = (u32)OSTicksToMilliseconds(acquired - started);
+        const auto read_ms = (u32)OSTicksToMilliseconds(finished - acquired);
+        if (wait_ms >= 16 || read_ms >= 16 || a != g.head_len || b != g.prog_len)
+            LOG("[gx2] streamed shader header %u/%u bytes, program %u/%u bytes: RomFS wait %u ms, reads %u ms\n",
+                (u32)a, (u32)g.head_len, (u32)b, (u32)g.prog_len, wait_ms, read_ms);
         if (a != g.head_len || b != g.prog_len) FATAL("shaders.gsh could not be read\n");
     }
     for (size_t blk : {at, at + g.head_len})
@@ -1575,8 +1590,33 @@ std::atomic<bool> vtx_drop_all{false};
 // may have written there: every way a game can make its writes seen by the GPU (GSP's cache calls, GX's, the kernel's, and the GPU's own copies) comes
 // through metal_guest_written, in order with the commands, as the texture cache relies on too. Ordinary CPU stores need not say so: check an entry's
 // bytes at its first use in each command list. Repeated draws in that list reuse the check; changed bytes get a new copy, leaving queued draws' copies intact.
+std::atomic<bool> adaptive_vertex_cache{false};
+u64 adaptive_vertex_bypasses, vertex_upload_bytes;
+std::atomic<bool> vertex_write_audit{false};
+std::atomic<u32> vertex_page_reuse{0}; // 1: cache all inputs, 2: stream inputs outside tracked VRAM
+u64 vertex_page_reuses;
+u64 vertex_audit_checks, vertex_audit_eligible_bytes, vertex_audit_mismatches;
+u64 vertex_audit_page_bytes, vertex_audit_page_mismatches;
+u64 linear_audit_checks, linear_audit_candidate_bytes, linear_audit_mismatches;
+u64 linear_changed_page_hash_bytes, linear_changed_page_matching_bytes;
+std::atomic<bool> linear_vertex_reuse{false};
+std::atomic<bool> linear_vertex_reuse_rejected{false};
+u64 linear_vertex_hash_bytes_avoided;
+struct VertexAuditPages {
+    static constexpr size_t capacity = 256;  // covers the 181-page cutscene mesh
+    std::array<u32, capacity> tokens;
+    u32 count = 0;
+    bool matches(const std::vector<u32> &previous) const {
+        return count == previous.size() && std::equal(tokens.begin(), tokens.begin() + count, previous.begin());
+    }
+};
+std::atomic<u32> vertex_proof_page_limit{128};
+
 struct VtxEntry {
+    u32 changes = 0, retry_after = 0, audit_stamp = 0;
+    std::vector<u32> audit_pages;
     u32 addr = 0, bytes = 0;  // the source, in guest memory
+    u32 stride = 0, count = 0, kind = 0;
     void *buf = nullptr;
     u32 size = 0;
     u64 hash = 0;
@@ -1585,7 +1625,14 @@ struct VtxEntry {
     u32 used = 0, checked = 0;  // flips, command lists
 };
 std::unordered_map<u64, VtxEntry> vtx_cache;
-std::vector<std::pair<void *, u32>> vtx_retired;  // buffers the GPU may still read, and the flip from which they can go
+struct RetiredVertexBuffer {
+    void *buffer;
+    u32 eligible_flip;
+    u32 bytes;
+    OSTime submitted = 0;
+};
+std::vector<RetiredVertexBuffer> vtx_retired;
+u64 vtx_retired_bytes, vtx_retired_peak_bytes;
 u64 vtx_cache_size, st_vtx_hits, st_vtx_misses;
 u32 vtx_list;
 constexpr u64 kVtxCacheMax = 48u << 20;
@@ -1602,13 +1649,14 @@ VertexSetupProfile vertex_setup_profile;
 std::atomic<bool> vertex_density_experiment{false};
 u64 vertex_density_draws = 0, vertex_density_span = 0, vertex_density_unique = 0;
 
-struct VertexHashRange {
-    u32 list, writes, address, bytes;
+struct VertexDrawRange {
+    u32 list, writes, address, bytes, stride, count, kind, upload_bytes;
+    struct { std::array<u32, 128> tokens; u32 count; } pages;
 };
 std::atomic<bool> vertex_ranges_requested{false};
 bool vertex_ranges_active = false;
 u32 vertex_ranges_written = 0, vertex_ranges_count = 0, vertex_ranges_overflow = 0;
-std::array<VertexHashRange, 2048> vertex_ranges;
+std::array<VertexDrawRange, 2048> vertex_ranges;
 
 void capture_vertex_hash_ranges() {
     if (vertex_ranges_active) {
@@ -1616,7 +1664,12 @@ void capture_vertex_hash_ranges() {
             (unsigned long long)st_flips, vertex_ranges_count, vertex_ranges_overflow);
         for (u32 i = 0; i < vertex_ranges_count; ++i) {
             const auto &range = vertex_ranges[i];
-            LOG("[vertex-range] %u %u %08x %u\n", range.list, range.writes, range.address, range.bytes);
+            char generations[9 * std::tuple_size_v<decltype(range.pages.tokens)> + 1] = {};
+            for (u32 page = 0; page < range.pages.count; ++page)
+                snprintf(generations + 9 * page, 10, " %08x", range.pages.tokens[page]);
+            LOG("[vertex-range] %u %u %08x %u layout %u %u %u %u pages %u%s\n", range.list, range.writes,
+                range.address, range.bytes, range.stride, range.count, range.kind, range.upload_bytes,
+                range.pages.count, generations);
         }
         vertex_ranges_count = vertex_ranges_overflow = 0;
     }
@@ -1630,15 +1683,56 @@ struct VertexBlockHash {
     bool valid = false;
 };
 std::array<VertexBlockHash, mem::VRAM_SIZE / kVertexBlockSize> vertex_blocks;
+// Conservative page coverage for the cache, including entries still awaiting
+// admission. Stale marked pages can cause a scan but never suppress one.
+std::array<bool, mem::VRAM_SIZE / kVertexBlockSize> vertex_cache_pages{};
+u64 vertex_invalidation_scans_avoided;
+
+void mark_vertex_cache_pages(u32 address, u32 size) {
+    const u64 start = std::max(address, mem::VRAM_PADDR);
+    const u64 end = std::min<u64>(u64(address) + size, mem::VRAM_PADDR + mem::VRAM_SIZE);
+    if (start >= end) return;
+    const auto first = (start - mem::VRAM_PADDR) / kVertexBlockSize;
+    const auto last = (end - 1 - mem::VRAM_PADDR) / kVertexBlockSize;
+    std::fill(vertex_cache_pages.begin() + first, vertex_cache_pages.begin() + last + 1, true);
+}
+
 // Reuse full 4 KiB hashes within one command list. Explicit GPU writes
 // invalidate affected blocks; the next list checks ordinary CPU writes.
 std::atomic<u32> vertex_block_mode{1};
 bool vertex_tracker_available = false;
+bool vertex_reuse_sd_disabled = false;
+bool vertex_cache_default = false;
 // Two 32-bit lanes for the Wii U CPU. Both lanes read every source byte.
 std::atomic<u32> vertex_hash_experiment{1};
 
 u64 vertex_hash_bytes(const u8 *src, size_t bytes) {
-    if (!vertex_hash_experiment.load(std::memory_order_relaxed)) return hash_bytes(src, bytes);
+    const u32 mode = vertex_hash_experiment.load(std::memory_order_relaxed);
+    if (!mode) return hash_bytes(src, bytes);
+    if (mode == 2 && bytes >= 16) {
+        // Independent 32-bit accumulators avoid a dependency between adjacent
+        // loads on Espresso. Every byte still participates in the fingerprint.
+        u32 a = 0x9e3779b9u ^ (u32)bytes, b = 0x85ebca6bu;
+        u32 c = 0xc2b2ae35u, d = 0x27d4eb2fu;
+        const auto mix = [](u32 h, u32 x) {
+            const u32 v = (h ^ x) * 0x9e3779b1u;
+            return (v << 13) | (v >> 19);
+        };
+        size_t i = 0;
+        for (; bytes - i >= 16; i += 16) {
+            u32 x, y, z, w;
+            memcpy(&x, src + i, 4);
+            memcpy(&y, src + i + 4, 4);
+            memcpy(&z, src + i + 8, 4);
+            memcpy(&w, src + i + 12, 4);
+            a = mix(a, x);
+            b = mix(b, y);
+            c = mix(c, z);
+            d = mix(d, w);
+        }
+        for (; i < bytes; ++i) a = mix(a, src[i]);
+        return (u64(mix(a, c)) << 32) | mix(b, d);
+    }
     u32 a = 0x9e3779b9u ^ (u32)bytes;
     u32 b = 0x85ebca6bu ^ (u32)(bytes >> 16);
     size_t i = 0;
@@ -1703,12 +1797,6 @@ u64 vertex_block_hash(u32 address, const u8 *src, u32 bytes, u32 &scanned, u32 m
 }
 
 u64 vertex_data_hash(u32 address, const u8 *src, u32 bytes, u32 mode) {
-    if (vertex_ranges_active) {
-        if (vertex_ranges_count < vertex_ranges.size())
-            vertex_ranges[vertex_ranges_count++] = {vtx_list, vertex_ranges_written, address, bytes};
-        else
-            vertex_ranges_overflow++;
-    }
     const auto start = prof_now();
     u32 scanned = bytes;
     const u64 hash = mode ? vertex_block_hash(address, src, bytes, scanned, mode) : vertex_hash_bytes(src, bytes);
@@ -1726,8 +1814,22 @@ void bind_vertex_buffer(u32 index, u32 size, u32 stride, const void *data) {
     if (start) vertex_setup_profile.bind += OSGetSystemTime() - start;
 }
 
+void retire_vertex_buffer(void *buffer, u32 bytes) {
+    vtx_retired.push_back({buffer, (u32)st_flips + 4, bytes});
+    vtx_retired_bytes += bytes;
+    vtx_retired_peak_bytes = std::max(vtx_retired_peak_bytes, vtx_retired_bytes);
+}
+
+void free_retired_vertex_buffer(size_t index) {
+    const auto &entry = vtx_retired[index];
+    vtx_retired_bytes -= entry.bytes;
+    free(entry.buffer);
+    vtx_retired[index] = vtx_retired.back();
+    vtx_retired.pop_back();
+}
+
 void vtx_retire(VtxEntry &e) {
-    if (e.buf) vtx_retired.push_back({e.buf, (u32)st_flips + 4});
+    if (e.buf) retire_vertex_buffer(e.buf, e.size + 64);
     vtx_cache_size -= e.size;
     e.buf = nullptr;
     e.size = 0;
@@ -1735,19 +1837,31 @@ void vtx_retire(VtxEntry &e) {
 
 void vtx_invalidate(u32 paddr, u32 size) {
     ++vertex_ranges_written;
+    if (wiiu::linear_write_audit_enabled.load(std::memory_order_relaxed) &&
+        paddr >= mem::FCRAM_PADDR && paddr - mem::FCRAM_PADDR < wiiu::LinearWriteTracking::size)
+        wiiu::linear_writes.dirty(wiiu::LinearWriteTracking::guest_base + paddr - mem::FCRAM_PADDR, size);
     const u64 start = std::max(paddr, mem::VRAM_PADDR);
     const u64 end = std::min<u64>(u64(paddr) + size, mem::VRAM_PADDR + mem::VRAM_SIZE);
     if (start < end) {
         wiiu::vram_writes.dirty(mem::VRAM_BASE + (start - mem::VRAM_PADDR), end - start);
         const auto first = (start - mem::VRAM_PADDR) / kVertexBlockSize;
         const auto last = (end - 1 - mem::VRAM_PADDR) / kVertexBlockSize;
-        for (auto i = first; i <= last; ++i) vertex_blocks[i].valid = false;
+        bool touches_cache = false;
+        for (auto i = first; i <= last; ++i) {
+            vertex_blocks[i].valid = false;
+            touches_cache |= vertex_cache_pages[i];
+        }
+        if (!touches_cache && start == paddr && end == u64(paddr) + size) {
+            if (!vtx_cache.empty()) ++vertex_invalidation_scans_avoided;
+            return;
+        }
     }
     for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
         if (it->second.addr < u64(paddr) + size && paddr < u64(it->second.addr) + it->second.bytes) {
             vtx_retire(it->second);
             it = vtx_cache.erase(it);
         } else ++it;
+    if (vtx_cache.empty()) vertex_cache_pages.fill(false);
 }
 
 // once a flip: free what the GPU is done with, and when the cache is full, what the last frames didn't use
@@ -1756,12 +1870,22 @@ void vtx_cache_flip() {
     if (vtx_drop_all.exchange(false, std::memory_order_relaxed)) {
         vtx_invalidate(0, ~0u);
     }
-    for (size_t i = 0; i < vtx_retired.size();)
-        if ((s32)(now - vtx_retired[i].second) >= 0) {
-            free(vtx_retired[i].first);
-            vtx_retired[i] = vtx_retired.back();
-            vtx_retired.pop_back();
-        } else i++;
+    if (!vtx_retired.empty()) {
+        // present() has flushed the draw stream. Seal the last possible
+        // reference here, after batches that may still refer to this buffer.
+        const OSTime submitted = GX2GetLastSubmittedTimeStamp();
+        const OSTime retired = GX2GetRetiredTimeStamp();
+        for (size_t i = 0; i < vtx_retired.size();) {
+            auto &entry = vtx_retired[i];
+            if (!entry.submitted) entry.submitted = submitted;
+            if ((s32)(now - entry.eligible_flip) >= 0 &&
+                entry.submitted && retired >= entry.submitted) {
+                free_retired_vertex_buffer(i);
+            } else {
+                ++i;
+            }
+        }
+    }
     const bool trim_buffers = vtx_cache_size > kVtxCacheMax;
     if (trim_buffers || (now & 7) == 0) {
         for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
@@ -1773,6 +1897,7 @@ void vtx_cache_flip() {
 }
 
 std::atomic<u32> vertex_copy_mode{0};
+std::atomic<bool> vertex_packed_integer{false};
 
 // Move aligned source bytes through the PowerPC floating-point registers.
 // lfd/stfd preserve all bits without interpreting them as floating-point data.
@@ -1817,10 +1942,33 @@ void copy_parallel_vertices(u8 *dst, const u8 *src, u32 bytes) {
 // if more than the last vertex's 16 (a whole vertex array's copy)
 template <typename Fill>
 const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true, u32 overwrite_prefix = 0) {
+    // Index uploads read exactly their source array, without trailing vertex padding.
+    const u32 bytes = kind == 0x90 || kind == 0x91
+        ? count * src_stride : std::max((count - 1) * src_stride + 16, span);
+    const bool in_vram = addr >= mem::VRAM_PADDR && u64(addr) + bytes <= mem::VRAM_PADDR + mem::VRAM_SIZE;
+    if (vertex_ranges_active) {
+        if (vertex_ranges_count < vertex_ranges.size()) {
+            auto &range = vertex_ranges[vertex_ranges_count++];
+            range = {vtx_list, vertex_ranges_written, addr, bytes, src_stride, count, kind, size, {}};
+            if (in_vram && vertex_tracker_available)
+                range.pages.count = wiiu::vram_writes.snapshot(
+                    mem::VRAM_BASE + (addr - mem::VRAM_PADDR), bytes, range.pages.tokens);
+            else if (wiiu::linear_write_audit_enabled.load(std::memory_order_relaxed) &&
+                     addr >= mem::FCRAM_PADDR &&
+                     u64(addr) + bytes <= u64(mem::FCRAM_PADDR) + wiiu::LinearWriteTracking::size)
+                range.pages.count = wiiu::linear_writes.snapshot(
+                    wiiu::LinearWriteTracking::guest_base + (addr - mem::FCRAM_PADDR), bytes, range.pages.tokens);
+        } else {
+            vertex_ranges_overflow++;
+        }
+    }
     const auto copy = [&](void *out) {
         const auto start = prof_now();
         fill(out, src);
-        if (start) vertex_setup_profile.copy += OSGetSystemTime() - start;
+        if (start) {
+            vertex_setup_profile.copy += OSGetSystemTime() - start;
+            vertex_upload_bytes += size;
+        }
     };
     const auto stream = [&] {
         void *w = ring_alloc(size + 64, 64, overwrite_prefix);
@@ -1831,7 +1979,8 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
         return w;
     };
     const bool fits_stream = allow_stream && size <= RING_SIZE / 3 / 16;
-    if (!use_vtx_cache) {
+    const u32 reuse_mode = vertex_page_reuse.load(std::memory_order_relaxed);
+    const auto fresh_upload = [&]() -> const void * {
         if (fits_stream) return stream();
         // Keep outline and oversized uploads out of the ring even without reuse.
         // Their source data is copied afresh and retired with the existing GX2 buffers.
@@ -1841,37 +1990,168 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
         const auto start = prof_now();
         GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buffer, size);
         if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
-        vtx_retired.push_back({buffer, (u32)st_flips + 4});
+        retire_vertex_buffer(buffer, size + 64);
         return buffer;
-    }
-    const u32 bytes = std::max((count - 1) * src_stride + 16, span);  // the last vertex's attribute reads no more than 16 bytes
+    };
+    if (!use_vtx_cache || (reuse_mode == 2 && !in_vram)) return fresh_upload();
     const u64 key = ((u64)addr << 32) ^ ((u64)src_stride << 20) ^ ((u64)kind << 12) ^ ((u64)count * 0x9E3779B97F4A7C15ull);
     const u32 now = (u32)st_flips;
     auto [it, inserted] = vtx_cache.try_emplace(key);
     VtxEntry &e = it->second;
-    const bool same_source = e.addr == addr && e.bytes == bytes;
-    const u32 mode = bytes >= 2 * kVertexBlockSize &&
-        addr >= mem::VRAM_PADDR && u64(addr) + bytes <= mem::VRAM_PADDR + mem::VRAM_SIZE
+    const bool same_source = e.addr == addr && e.bytes == bytes &&
+        e.stride == src_stride && e.count == count && e.kind == kind;
+    const bool adaptive = adaptive_vertex_cache.load(std::memory_order_relaxed) && fits_stream;
+    if (adaptive && same_source && e.changes >= 2 && (s32)(now - e.retry_after) < 0) {
+        e.used = now;
+        ++adaptive_vertex_bypasses;
+        return stream();
+    }
+    if (!same_source || e.changes >= 2) e.changes = 0;
+    const bool proof = in_vram && vertex_tracker_available && reuse_mode != 0;
+    const u32 proof_limit = proof ? vertex_proof_page_limit.load(std::memory_order_relaxed) : VertexAuditPages::capacity;
+    // On a changed page use a full content check. The per-list block cache
+    // can otherwise still contain results from before an intervening guest store.
+    const u32 mode = !proof && in_vram && bytes >= 2 * kVertexBlockSize
         ? vertex_block_mode.load(std::memory_order_relaxed) : 0;
+    const bool audit = in_vram && mode <= 1 && vertex_write_audit.load(std::memory_order_relaxed);
+    const bool linear_audit = addr >= mem::FCRAM_PADDR &&
+        u64(addr) + bytes <= u64(mem::FCRAM_PADDR) + wiiu::LinearWriteTracking::size &&
+        wiiu::linear_write_audit_enabled.load(std::memory_order_relaxed);
+    const bool linear_proof = linear_audit && !linear_vertex_reuse_rejected.load(std::memory_order_relaxed) &&
+        linear_vertex_reuse.load(std::memory_order_relaxed);
+    const auto proof_stamp = [linear_audit] {
+        return linear_audit ? wiiu::linear_writes.stamp() : wiiu::vram_writes.stamp();
+    };
+    const u32 audit_stamp = (audit || proof || linear_audit) ? proof_stamp() : 0;
     const bool tracked = mode == 4;
     const u32 stamp = tracked ? wiiu::vram_writes.stamp() : 0;
-    if (tracked && !stamp) return stream();
-    const bool checked = e.checked == vtx_list && (!tracked || e.write_stamp == stamp);
-    if (e.buf && same_source && e.size == size && e.block_hash == (mode != 0) &&
-        (!tracked || e.write_stamp) && (checked || vertex_data_hash(addr, src, bytes, mode) == e.hash) &&
-        (!tracked || wiiu::vram_writes.stamp() == stamp)) {
-        e.write_stamp = stamp;
+    if ((tracked && !stamp) || ((proof || linear_proof) && !audit_stamp)) return fresh_upload();
+    const bool checked = e.checked == vtx_list && (!tracked || e.write_stamp == stamp) &&
+        (!(proof || linear_proof) || e.audit_stamp == audit_stamp);
+    const bool comparable = e.buf && same_source && e.size == size && e.block_hash == (mode != 0) &&
+        (!tracked || e.write_stamp);
+    const u32 guest = mem::VRAM_BASE + addr - mem::VRAM_PADDR;
+    const auto use_upload = [&]() {
         e.checked = vtx_list;
         e.used = now;
         if (cpu_timing_enabled()) st_vtx_hits++;
         return e.buf;
+    };
+    // An already checked allocation needs neither a page snapshot nor a
+    // content scan. Preserve the final stamp check for tracked writes.
+    if (comparable && checked && (!tracked || wiiu::vram_writes.stamp() == stamp)) {
+        e.write_stamp = stamp;
+        return use_upload();
+    }
+    if (((proof && !audit) || linear_proof) && !checked && comparable &&
+        !e.audit_pages.empty() && e.audit_pages.size() <= (linear_proof ? VertexAuditPages::capacity : proof_limit) &&
+        ((key + vtx_list) & 255) != 0) {
+        const bool unchanged = e.audit_stamp == audit_stamp && proof_stamp() == audit_stamp;
+        const bool matching_pages = unchanged || (linear_proof
+            ? wiiu::linear_writes.matches(wiiu::LinearWriteTracking::guest_base + addr - mem::FCRAM_PADDR,
+                                         bytes, e.audit_pages.data(), e.audit_pages.size(), audit_stamp)
+            : wiiu::vram_writes.matches(guest, bytes, e.audit_pages.data(), e.audit_pages.size(), audit_stamp));
+        if (matching_pages) {
+            e.changes = 0;
+            e.audit_stamp = audit_stamp;
+            if (linear_proof) linear_vertex_hash_bytes_avoided += bytes;
+            else ++vertex_page_reuses;
+            return use_upload();
+        }
+    }
+
+    VertexAuditPages audit_before;
+    if ((audit || proof || linear_audit) && (!checked || !e.buf)) {
+        audit_before.count = linear_audit
+            ? wiiu::linear_writes.snapshot(wiiu::LinearWriteTracking::guest_base + addr - mem::FCRAM_PADDR,
+                                           bytes, audit_before.tokens)
+            : wiiu::vram_writes.snapshot(guest, bytes, audit_before.tokens, proof_limit);
+    }
+    const auto publish_audit = [&] {
+        if (!audit_before.count || !audit_stamp || proof_stamp() != audit_stamp) {
+            e.audit_pages.clear();
+            return;
+        }
+        e.audit_pages.assign(audit_before.tokens.begin(), audit_before.tokens.begin() + audit_before.count);
+    };
+    const bool page_match = comparable && audit_before.count && audit_before.matches(e.audit_pages) &&
+        audit_stamp && proof_stamp() == audit_stamp;
+    const bool scanned = comparable && !checked;
+    const u64 scanned_hash = scanned ? vertex_data_hash(addr, src, bytes, mode) : 0;
+    const bool matches = comparable && (checked || scanned_hash == e.hash);
+    if (proof && page_match && !matches) {
+        vertex_page_reuse.store(0, std::memory_order_relaxed);
+        vtx_drop_all.store(true, std::memory_order_relaxed);
+        LOG("[vertex-page-reuse] disabled after untracked change at %08x size %u\n", addr, bytes);
+    }
+    // Compare the audit prediction with the actual content check. Its outcome
+    // never participates in deciding whether to reuse the uploaded buffer.
+    if (audit && comparable && !checked) {
+        ++vertex_audit_checks;
+        if (audit_before.count && audit_before.matches(e.audit_pages) &&
+            audit_stamp && wiiu::vram_writes.stamp() == audit_stamp) {
+            vertex_audit_page_bytes += bytes;
+            if (!matches) ++vertex_audit_page_mismatches;
+        }
+        if (audit_stamp && e.audit_stamp == audit_stamp && wiiu::vram_writes.stamp() == audit_stamp) {
+            vertex_audit_eligible_bytes += bytes;
+            if (!matches) {
+                if (!vertex_audit_mismatches)
+                    LOG("[vertex-write-audit] untracked change at %08x size %u\n", addr, bytes);
+                ++vertex_audit_mismatches;
+            }
+        }
+    }
+    if (linear_audit && scanned) {
+        ++linear_audit_checks;
+        if (audit_before.count && audit_stamp && proof_stamp() == audit_stamp &&
+            audit_before.count == e.audit_pages.size() && !page_match) {
+            linear_changed_page_hash_bytes += bytes;
+            if (matches) linear_changed_page_matching_bytes += bytes;
+        }
+        if (page_match) {
+            linear_audit_candidate_bytes += bytes;
+            if (!matches) {
+                if (!linear_audit_mismatches++)
+                    LOG("[vertex-linear-audit] first mismatch at %08x size %u\n", addr, bytes);
+                linear_vertex_reuse_rejected = true;
+                if (linear_vertex_reuse.exchange(false, std::memory_order_relaxed)) {
+                    vtx_drop_all.store(true, std::memory_order_relaxed);
+                    LOG("[vertex-linear-reuse] disabled after a content mismatch\n");
+                }
+            }
+        }
+    }
+    if (matches && (!tracked || wiiu::vram_writes.stamp() == stamp)) {
+        if (!checked) {
+            e.changes = 0;
+            e.audit_stamp = audit_stamp && proof_stamp() == audit_stamp ? audit_stamp : 0;
+            publish_audit();
+        }
+        e.write_stamp = stamp;
+        return use_upload();
     }
     if (cpu_timing_enabled()) st_vtx_misses++;
+    if (adaptive && comparable && !matches && ++e.changes >= 2) {
+        vtx_retire(e);
+        e.used = now;
+        e.retry_after = now + 8;
+        ++adaptive_vertex_bypasses;
+        return stream();
+    }
     // Wait for reuse before hashing or allocating a permanent copy of a stream.
     const bool first_use = inserted || !same_source || (!e.buf && now - e.used > 2);
     vtx_retire(e);
-    e.addr = addr;
-    e.bytes = bytes;
+    if (!same_source) {
+        mark_vertex_cache_pages(addr, bytes);
+        e.addr = addr;
+        e.bytes = bytes;
+        e.stride = src_stride;
+        e.count = count;
+        e.kind = kind;
+        e.audit_stamp = 0;
+        e.audit_pages.clear();
+    }
     e.used = now;
     // Bound the ring use per draw, and keep outline attributes on the heap while their generated indices are in the ring.
     if (first_use && fits_stream) return stream();
@@ -1885,9 +2165,14 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     if (start) vertex_setup_profile.flush += OSGetSystemTime() - start;
     e.buf = buf;
     e.size = size;
-    e.hash = vertex_data_hash(addr, src, bytes, mode);
+    // The comparison already scanned this source. Reuse that result only
+    // when a tracked write could not have intervened before the copy finished.
+    const bool stable_scan = (proof || linear_proof) && scanned && audit_stamp && proof_stamp() == audit_stamp;
+    e.hash = stable_scan ? scanned_hash : vertex_data_hash(addr, src, bytes, mode);
     e.block_hash = mode != 0;
     e.write_stamp = tracked && wiiu::vram_writes.stamp() == copy_stamp ? copy_stamp : 0;
+    e.audit_stamp = audit_stamp && proof_stamp() == audit_stamp ? audit_stamp : 0;
+    publish_audit();
     e.checked = vtx_list;
     vtx_cache_size += size;
     return buf;
@@ -2341,10 +2626,8 @@ void relieve_memory(u32 wanted) {
             it = vtx_cache.erase(it);
         } else ++it;
     for (size_t i = 0; i < vtx_retired.size();)
-        if (vtx_retired[i].second != now + 4) {  // let go before this frame, so no draw of this one reads it
-            free(vtx_retired[i].first);
-            vtx_retired[i] = vtx_retired.back();
-            vtx_retired.pop_back();
+        if (vtx_retired[i].eligible_flip != now + 4) {  // let go before this frame, so no draw of this one reads it
+            free_retired_vertex_buffer(i);
         } else i++;
     const u64 tex_before = tex_memory;
     trim_idle_textures(wanted, false);
@@ -3865,7 +4148,9 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
     // busy scenes, the largest named cost in the user's console logs (2026-11-10). "cpuattr" brings that back.
     VertexArray arrays[16];
     u32 n_arrays = 0;
-    u8 reg_array[16] = {};  // the array each input register's attribute went into
+    constexpr u8 no_vertex_array = 0xff;
+    u8 reg_array[16];  // the array each input register's attribute went into
+    std::fill(reg_array, reg_array + 16, no_vertex_array);
     if (!immediate) for (u32 r = 0; r < 16; r++) {
         if (!(vs.inputs & (1u << r)) || vs.location[r] < 0 || reg_attr[r] < 0) continue;
         const Gx2Attr &at = d.attr[reg_attr[r]];
@@ -3895,7 +4180,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
             buf++;
             continue;
         }
-        if (gpu_fetched(*at)) {
+        if (reg_array[r] != no_vertex_array) {
             const VertexArray &x = arrays[reg_array[r]];
             s32 &bound = array_buf[reg_array[r]];
             if (bound < 0) {
@@ -3953,9 +4238,10 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         const u8 *p = pptr(addr);
         if (!p) return true;
         if (at->fmt != 3) {
-            // Integer attributes (normals, colours, often texture coordinates) become floats here, a few microseconds per draw,
-            // rather than depending on how each GPU path fetches little-endian integers. Only floats are read in place.
-            const u32 stride = at->elems * 4;
+            // Keep the existing CPU path available for layout comparisons and forced CPU formats.
+            const bool packed = vertex_packed_integer.load(std::memory_order_relaxed) &&
+                !(gxt_cpu_attr >> at->fmt & 1);
+            const u32 stride = packed ? (at->fmt == 2 ? 8 : 4) : at->elems * 4;
             const u32 count = maxv - minv + 1;
             if (cpu_timing_enabled()) {  // for the [prof] lines
                 st_attr_verts += count;
@@ -3964,8 +4250,19 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
             }
             const u32 src_stride = at->stride;
             const u32 elems = at->elems, fmt = at->fmt;
-            const float *w = (const float *)vtx_cached(addr + src_stride * minv, p + src_stride * minv, src_stride, count, fmt | elems << 4, count * stride,
-                                                       [&](void *out, const u8 *src) {
+            const u32 kind = fmt | elems << 4 | (packed ? 0x100 : 0);
+            const auto *w = static_cast<const u8 *>(vtx_cached(addr + src_stride * minv,
+                p + src_stride * minv, src_stride, count, kind, count * stride,
+                [&](void *out, const u8 *src) {
+                if (packed) {
+                    const u32 width = elems * (fmt == 2 ? 2 : 1);
+                    auto *dst = static_cast<u8 *>(out);
+                    for (u32 v = 0; v < count; ++v, src += src_stride, dst += stride) {
+                        memcpy(dst, src, width);
+                        memset(dst + width, 0, stride - width);
+                    }
+                    return;
+                }
                 float *dst = (float *)out;
                 if (fmt == 2) {
                     for (u32 v = 0; v < count; v++, src += src_stride)
@@ -3977,14 +4274,14 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                     for (u32 v = 0; v < count; v++, src += src_stride)
                         for (u32 c = 0; c < elems; c++) *dst++ = int_floats.s8s[src[c]];
                 }
-            }, 0, !d.outline_color);
+            }, 0, !d.outline_color));
             // the buffer is addressed as if it held vertex 0 too, as the indices count from there
-            bind_vertex_buffer(buf, (maxv + 1) * stride, stride, (const u8 *)w - minv * stride);
+            bind_vertex_buffer(buf, (maxv + 1) * stride, stride, w - minv * stride);
             GX2AttribStream s{};
             s.location = vs.location[r];
             s.buffer = buf;
             s.offset = 0;
-            s.format = attr_format(3, elems);
+            s.format = packed ? attr_format(fmt, 4) : attr_format(3, elems);
             s.type = GX2_ATTRIB_INDEX_PER_VERTEX;
             s.aluDivisor = 0;
             const u32 w1 = GX2_SQ_SEL_1;
@@ -3992,7 +4289,7 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                      : elems == 2 ? GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_0, w1)
                      : elems == 3 ? GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_Z, w1)
                                   : GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_Z, GX2_SQ_SEL_W);
-            s.endianSwap = GX2_ENDIAN_SWAP_DEFAULT;
+            s.endianSwap = packed ? GX2_ENDIAN_SWAP_NONE : GX2_ENDIAN_SWAP_DEFAULT;
             fk.s[fk.count++] = s;
             buf++;
             continue;
@@ -4770,6 +5067,16 @@ void present() {
     GX2SetTVEnable(TRUE);
     GX2SetDRCEnable(TRUE);
     const OSTime scan_submitted = OSGetSystemTime();
+    if (wiiu::scanout_timing_enabled()) {
+        u32 swaps = 0, flips = 0;
+        OSTime last_flip = 0, last_vsync = 0;
+        GX2GetSwapStatus(&swaps, &flips, &last_flip, &last_vsync);
+        const auto guest = kernel::gsp_frame_stats();
+        LOG("[scanout] guest=%u request=%llu submit=%llu swaps=%u flips=%u last_flip=%llu last_vsync=%llu\n",
+            guest.requests[0], (unsigned long long)guest.top_request_ticks,
+            (unsigned long long)scan_submitted, swaps, flips,
+            (unsigned long long)last_flip, (unsigned long long)last_vsync);
+    }
     publish_draw_trace();
     capture_vertex_hash_ranges();
     st_flips++;
@@ -4826,21 +5133,24 @@ PresentRule present_rule;  // when a finished frame is shown (present_rule.h, gf
 // and slow (Senne's console, 2026-11-14). The bottom screen's picture ends a frame, and the GPU thread waits there until the frame's time
 // is up, with what it has queued sent to the GPU first; the game waits for the GPU thread as it does for a 3DS's GPU.
 // Which games: by program ID, until there's a way to know a game's own rate. "set capfps N" (0: none) from the PC.
-u32 cap_fps, cap_game;  // what it's held to now, and what this game is held to when it is (the options menu turns it off and on)
+static std::atomic<u32> cap_fps{0};
+static std::atomic<int> frame_limit_mode{0};
+static const char *const frame_limit_labels[] = {"Auto", "Off", "30 FPS", "60 FPS"};
 bool has_darkmoon_profile() { return wiiu_render::darkmoon(g_game.program_id); }
 void apply_darkmoon_profile() {
     if (!has_darkmoon_profile()) return;
     const auto p = wiiu_render::darkmoon_policy(g_settings.wiiu_render_mode, top_rows);
-    cap_game = 30;
     cap_fps = p.fps;
     dyn_low = p.scale;
     dyn_force = start_resolution_locked ? -1 : p.force;
 }
 static std::atomic<bool> bypass_frame_cap{false};
 void frame_cap_wait() {
-    if (!cap_fps || bypass_frame_cap.load(std::memory_order_relaxed)) return;
+    const int mode = frame_limit_mode.load(std::memory_order_relaxed);
+    const u32 fps = mode == 0 ? cap_fps.load(std::memory_order_relaxed) : mode == 2 ? 30 : mode == 3 ? 60 : 0;
+    if (!fps || bypass_frame_cap.load(std::memory_order_relaxed)) return;
     static OSTime next;
-    const OSTime period = (OSTime)OSSecondsToTicks(1) / cap_fps, now = OSGetSystemTime();
+    const OSTime period = (OSTime)OSSecondsToTicks(1) / fps, now = OSGetSystemTime();
     if (next > now && next - now <= period) {
         GX2Flush();
         OSSleepTicks(next - now);
@@ -5762,6 +6072,31 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
 // Test deferral only on request. The lab replay did not show a gain, and
 // direct guest reads may rely on list completion to materialize the target.
 static std::atomic<bool> darkmoon_defer_readback{false};
+namespace {
+struct Gx2ListTiming {
+    u64 draws;
+    VertexSetupProfile vertex;
+    u32 texture, draw, wait, sync;
+};
+Gx2ListTiming list_timing;
+}
+
+bool gx2_begin_list_timing() {
+    if (!cpu_timing_enabled()) return false;
+    list_timing = {st_draws, vertex_setup_profile, prof[P_TEX], prof[P_DRAW], prof[P_WAIT], prof[P_SYNC]};
+    return true;
+}
+
+void gx2_report_list_timing(u64 pickup_us, u32 bytes) {
+    const auto us = [](u64 ticks) { return (unsigned long long)OSTicksToMicroseconds(ticks); };
+    LOG("[gx-list-cost] pickup=%llu bytes=%u draws=%llu vertex-hash-us=%llu vertex-copy-us=%llu vertex-flush-us=%llu vertex-bind-us=%llu texture-us=%llu draw-us=%llu wait-us=%llu sync-us=%llu\n",
+        (unsigned long long)pickup_us, bytes, (unsigned long long)(st_draws - list_timing.draws),
+        us(vertex_setup_profile.hash - list_timing.vertex.hash), us(vertex_setup_profile.copy - list_timing.vertex.copy),
+        us(vertex_setup_profile.flush - list_timing.vertex.flush), us(vertex_setup_profile.bind - list_timing.vertex.bind),
+        us(u32(prof[P_TEX] - list_timing.texture)), us(u32(prof[P_DRAW] - list_timing.draw)),
+        us(u32(prof[P_WAIT] - list_timing.wait)), us(u32(prof[P_SYNC] - list_timing.sync)));
+}
+
 void gx2_finish_list() {
     const bool defer = darkmoon_defer_readback.load(std::memory_order_relaxed) && has_darkmoon_profile();
     for (Surface *s : read_targets) {
@@ -6222,16 +6557,32 @@ void gfx_thread_init() {
         LOG("[gx2] Fantasy Life: parallel aligned vertex uploads enabled\n");
     }
     if (has_darkmoon_profile()) {
-        // Tracked reuse remains available for debugger comparisons; use the
-        // ordinary full-source hash path by default until a replacement wins.
+        // Retail Front Yard A/B favored validated cache reuse over fresh uploads.
+        // Copy mode remains independent, so faster uploads can be tested on misses.
+        use_vtx_cache.store(true, std::memory_order_relaxed);
+        vertex_hash_experiment.store(2, std::memory_order_relaxed);
         light_guard_experiment.store(1, std::memory_order_relaxed);
         copy_rect_experiment.store(true, std::memory_order_relaxed);
         apply_darkmoon_profile();
         LOG("[gx2] Dark Moon render mode %d: limit %u, selected scale %.2f\n",
-            std::clamp(g_settings.wiiu_render_mode, 0, 2), cap_fps, dyn_low);
+            std::clamp(g_settings.wiiu_render_mode, 0, 2), cap_fps.load(), dyn_low);
     }
-    if (wiiu::debug_flag("nocap")) cap_fps = 0;
-    if (cap_fps) LOG("[gx2] this game is held to %u frames a second\n", cap_fps);
+    vertex_cache_default = use_vtx_cache.load(std::memory_order_relaxed);
+    if (vertex_tracker_available) {
+        const char *opt_out = "fs:/vol/external01/3DS2U/debug/disable-vertex-reuse";
+        if (FILE *flag = fopen(opt_out, "rb")) {
+            fclose(flag);
+            vertex_reuse_sd_disabled = true;
+            LOG("[vertex-page-reuse] disabled by SD setting\n");
+        } else if (g_settings.wiiu_guarded_vertex_reuse) {
+            use_vtx_cache.store(true, std::memory_order_relaxed);
+            vertex_page_reuse.store(1, std::memory_order_relaxed);
+            LOG("[vertex-page-reuse] preview enabled for a tracked module\n");
+        }
+    }
+    frame_limit_mode.store(std::clamp(g_settings.wiiu_frame_limit, 0, 3), std::memory_order_relaxed);
+    if (wiiu::debug_flag("nocap")) bypass_frame_cap.store(true, std::memory_order_relaxed);
+    if (cap_fps) LOG("[gx2] this game is held to %u frames a second\n", cap_fps.load());
     if (wiiu::debug_flag("stalecheck")) stale_check = true;
     if (FILE *f = fopen((wiiu::data_dir() + "/gxtrace").c_str(), "rb")) {
         if (fscanf(f, "%u %u", &gxt_from, &gxt_left) != 2) gxt_left = 0;
@@ -6346,14 +6697,12 @@ void gfx_write_misses() {
 void gfx_vblank() { vblank_pending = true; }
 
 // ---- options menu state; the input thread changes it, the GPU thread draws it
-// A game that's held to a frame rate (cap_game) has a line to let it run free, between the volume and quitting: its cutscenes are timed for
-// that rate, the rest of it may look better without (the user, 2026-11-14)
 static bool menu_can_open_converter_home;
 static bool menu_converter_home;
 void menu_enable_converter_home() { menu_can_open_converter_home = true; }
 bool menu_wants_converter_home() { return menu_converter_home; }
 static overlay::Rows menu_rows() {
-    return overlay::Rows(cap_game,
+    return overlay::Rows(true,
 #ifdef RECOMP_RESUMABLE
         true,
 #else
@@ -6370,11 +6719,15 @@ static overlay::Rows menu_rows() {
 #else
         false,
 #endif
-        true);
+        true, has_darkmoon_profile(), cheat_count() != 0);
 }
 static volatile bool menu_is_open;
 static volatile int menu_item, menu_speed = 100, menu_volume = 100;
 static std::atomic<int> debug_menu_request{-1}, debug_speed_request{0};
+static std::atomic<const char *> recovery_menu_pending{nullptr}, recovery_menu_reason{nullptr};
+void menu_show_recovery(const char *reason) {
+    recovery_menu_pending.store(reason, std::memory_order_release);
+}
 static volatile bool menu_quit;
 
 // The game's language from its next start, as cfg.cpp will pick it (services/languages.h). settings.ini keeps a choice; the card thread
@@ -6423,13 +6776,55 @@ void menu_quit_now() { menu_quit = true; }
 static bool menu_restart;
 bool menu_wants_restart() { return menu_restart; }
 
+static std::atomic<bool> performance_open{false};
+static std::atomic<int> performance_selection{0};
+
+static void open_performance_menu() {
+    performance_selection = 0;
+    performance_open = true;
+}
+
+static void performance_buttons(u32 pressed, bool toggle) {
+    if (toggle || (pressed & VPAD_BUTTON_B)) {
+        performance_open = false;
+        return;
+    }
+    if (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN))
+        performance_selection = 1 - performance_selection.load();
+    if (!(pressed & VPAD_BUTTON_A)) return;
+    if (performance_selection == 0) {
+        audio::set_debug_dsp_test(!audio::adpcm_ahead_requested());
+    } else if (vertex_tracker_available && !vertex_reuse_sd_disabled) {
+        const bool enabled = !vertex_page_reuse.load(std::memory_order_relaxed);
+        vertex_page_reuse.store(enabled ? 1 : 0, std::memory_order_relaxed);
+        use_vtx_cache.store(enabled || vertex_cache_default, std::memory_order_relaxed);
+        vtx_drop_all.store(true, std::memory_order_relaxed);
+        g_settings.wiiu_guarded_vertex_reuse = enabled;
+        wiiu::settings_due = true;
+    }
+}
+
+static network_menu::View performance_view() {
+    network_menu::View view;
+    view.title = "Performance Settings";
+    view.hint = "A toggles. B goes back.";
+    view.selected = performance_selection.load();
+    view.rows = {{"Enable Debug DSP Test", audio::adpcm_ahead_requested() ? "On" : "Off"},
+                 {"Guarded Vertex Reuse", !vertex_tracker_available ? "Requires a write-tracked game module"
+                    : vertex_reuse_sd_disabled ? "Disabled by SD setting"
+                    : vertex_page_reuse.load(std::memory_order_relaxed) ? "On" : "Off"}};
+    return view;
+}
+
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
 static std::atomic<bool> storage_open{false};
 static std::mutex storage_menu_mutex;
 static int storage_selection, storage_source, storage_destination, storage_confirm = -1;
 static std::string storage_message, storage_usage;
 static bool storage_has_default;
-static constexpr int storage_row_count = 5;
+static constexpr int storage_backup = 5;
+static constexpr int storage_restore = 6;
+static constexpr int storage_row_count = 7;
 static constexpr const char *storage_devices[] = {"nand", "usb", "sd"};
 static constexpr const char *storage_labels[] = {"NAND", "USB", "SD card"};
 
@@ -6480,6 +6875,17 @@ static void storage_buttons(u32 pressed, bool toggle) {
         storage_destination = next_storage_device(storage_destination, dir, storage_source);
     if (dir || (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN))) storage_confirm = -1;
     if (!(pressed & VPAD_BUTTON_A) || storage_selection == 0) return;
+    if (storage_selection == storage_backup || storage_selection == storage_restore) {
+        if (save_backup::requests.view().busy) return;
+        if (storage_selection == storage_restore && storage_confirm != storage_restore) {
+            storage_confirm = storage_restore;
+            return;
+        }
+        save_backup::requests.request(storage_selection == storage_backup
+            ? save_backup::Action::Export : save_backup::Action::StageRestore);
+        storage_confirm = -1;
+        return;
+    }
     const auto destination = storage_destination >= 0 ? storage_devices[storage_destination] : "";
     const bool source_required = storage_selection <= 3;
     if (source_required && !shared_storage_available(storage_devices[storage_source])) {
@@ -6512,7 +6918,8 @@ static network_menu::View storage_view() {
     view.title = "Shared Storage";
     view.status = storage_message.empty() && !storage_has_default ? "No default selected. Choose the source for this operation."
                                                                   : storage_message;
-    view.hint = storage_confirm >= 0 ? "Press A again to confirm and restart, or B to cancel."
+    view.hint = storage_confirm == storage_restore ? "Press A again to stage the restore, or B to cancel."
+              : storage_confirm >= 0 ? "Press A again to confirm and restart, or B to cancel."
               : storage_selection == 1 || (storage_selection == 0 && !storage_has_default)
                 ? "Left / Right changes device. A selects." : "A selects. B goes back.";
     const auto source = std::string(storage_labels[storage_source]);
@@ -6522,13 +6929,33 @@ static network_menu::View storage_view() {
                                                             : destination},
                  {"Clear Wii U shader cache", "Delete shaders generated on the console from " + source + "."},
                  {"Clear Builder shaders", "Delete imported shader packs from " + source + "."},
-                 {"Reset shared settings", "Reset NAND settings. SD overrides still apply."}};
+                 {"Reset shared settings", "Reset NAND settings. SD overrides still apply."},
+                 {"Back up save to SD card", "Copy this game's save to the SD card."},
+                 {"Restore newest SD card save next start", "Stage this game's newest SD card backup for the next launch."}};
+    if (storage_selection >= storage_backup) {
+        const auto backup = save_backup::requests.view();
+        view.status = backup.message;
+    }
     view.selected = storage_selection;
     return view;
 }
 #endif
 
 void menu_input(u32 pressed, bool toggle) {
+    if (const char *reason = recovery_menu_pending.exchange(nullptr, std::memory_order_acquire)) {
+        performance_open = false;
+#if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
+        storage_open = false;
+#endif
+        if (network_menu::active()) network_menu::close();
+        recovery_menu_reason.store(reason, std::memory_order_relaxed);
+        menu_item = 0;
+        vc_fresh = false;
+        vc_options = true;
+        menu_is_open = true;
+        return;
+    }
+    if (performance_open) { performance_buttons(pressed, toggle); return; }
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     if (storage_open) { storage_buttons(pressed, toggle); return; }
 #endif
@@ -6537,6 +6964,7 @@ void menu_input(u32 pressed, bool toggle) {
 #endif
     if (!menu_is_open) {
         if (menu_allowed && toggle) {
+            recovery_menu_reason.store(nullptr, std::memory_order_relaxed);
             menu_item = 0;
             vc_fresh = vc_enabled;  // the DS Virtual Console menu, made anew
             vc_options = false;
@@ -6589,12 +7017,16 @@ void menu_input(u32 pressed, bool toggle) {
         g_settings.show_fps = !g_settings.show_fps;
         wiiu::settings_due = true;
     }
-    if (cap_game && menu_item == 8 && (dir || (pressed & VPAD_BUTTON_A))) {
-        if (has_darkmoon_profile()) {
-            g_settings.wiiu_render_mode = (std::clamp(g_settings.wiiu_render_mode, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
-            apply_darkmoon_profile();
-            wiiu::settings_due = true;
-        } else cap_fps = cap_fps ? 0 : cap_game;
+    if ((dir || (pressed & VPAD_BUTTON_A)) && menu_item == 8) {
+        const int mode = (frame_limit_mode.load(std::memory_order_relaxed) + (dir < 0 ? 3 : 1)) % 4;
+        frame_limit_mode.store(mode, std::memory_order_relaxed);
+        g_settings.wiiu_frame_limit = mode;
+        wiiu::settings_due = true;
+    }
+    if ((dir || (pressed & VPAD_BUTTON_A)) && menu_item == rows.render_mode) {
+        g_settings.wiiu_render_mode = (std::clamp(g_settings.wiiu_render_mode, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
+        apply_darkmoon_profile();
+        wiiu::settings_due = true;
     }
 #ifndef RECOMP_CLASSIC_MENU
     if (menu_item == rows.smooth && (dir || (pressed & VPAD_BUTTON_A))) {
@@ -6603,9 +7035,10 @@ void menu_input(u32 pressed, bool toggle) {
         wiiu::settings_due = true;
     }
 #endif
-    if (menu_item == rows.dsp_test && (dir || (pressed & VPAD_BUTTON_A))) {
-        const bool enabled = dir ? dir > 0 : !audio::adpcm_ahead_requested();
-        audio::set_debug_dsp_test(enabled);
+    if (menu_item == rows.cheats && (dir || (pressed & VPAD_BUTTON_A))) {
+        const int choices = static_cast<int>(cheat_count()) + 1;
+        const int active = static_cast<int>(selected_cheat());
+        select_cheat((active + (dir < 0 ? choices - 1 : 1)) % choices);
     }
 #ifdef RECOMP_RESUMABLE
     if (pressed & VPAD_BUTTON_A) {
@@ -6616,6 +7049,7 @@ void menu_input(u32 pressed, bool toggle) {
         }
     }
 #endif
+    if ((pressed & VPAD_BUTTON_A) && menu_item == rows.performance) { open_performance_menu(); return; }
     if (pressed & VPAD_BUTTON_A) {
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
         if (menu_item == rows.storage) { open_storage_menu(); return; }
@@ -6630,6 +7064,7 @@ void menu_input(u32 pressed, bool toggle) {
 }
 
 void menu_touch(int x, int y) {
+    if (performance_open) return;
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     if (storage_open) return;
 #endif
@@ -6644,7 +7079,7 @@ void menu_touch(int x, int y) {
         menu_item = row;
         audio::menu_click();
     } else {
-        const bool adjustable = row > 0 && row < rows.states;
+        const bool adjustable = (row > 0 && row < rows.states && row != rows.performance) || row == rows.cheats;
         menu_input(adjustable ? (x < 427 ? VPAD_BUTTON_LEFT : VPAD_BUTTON_RIGHT) : VPAD_BUTTON_A, false);
     }
 #endif
@@ -6654,6 +7089,7 @@ void menu_touch(int x, int y) {
 // Keep the original left-stick options overlay, including checkpoint controls.
 static void draw_menu_on(GX2ColorBuffer *cb) {
     const u32 w = 854, h = 480;
+    const char *recovery = recovery_menu_reason.load(std::memory_order_relaxed);
     GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
     cur_color = nullptr;
     begin_blit();
@@ -6661,7 +7097,11 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
     GX2SetPixelTexture(&black_tex, 0);
     GX2SetPixelSampler(&blit_sampler, 0);
-    set_blit_colors(0, 0, 0, 0.98f, 0.9f, 0.62f);
+    if (recovery) {
+        set_blit_colors(0, 0, 0, 0.64f, 0.15f, 0.16f);
+        draw_rect(w, h, 0, 0, w, h, 0, 0, 1, 1);
+    }
+    set_blit_colors(0, 0, 0, 0.98f, recovery ? 0.76f : 0.9f, recovery ? 0.76f : 0.62f);
     draw_rect(w, h, 127, 60, 727, 470, 0, 0, 1, 1);
     set_blit_colors(0, 0, 0, 0.42f, 0.27f, 0.08f);
     draw_rect(w, h, 127, 60, 727, 104, 0, 0, 1, 1);
@@ -6675,14 +7115,14 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
     GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
     set_blit_colors(1, 1, 1, 0, 0, 0);
-    draw_text(w, h, "OPTIONS", 165, 68, 4);
+    draw_text(w, h, recovery ? "RECOVERY" : "OPTIONS", 165, 68, 4);
     set_blit_colors(0.2f, 0.1f, 0.0f, 0, 0, 0);
     static const char *const k_languages[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
                                                 "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
     static const char *const k_tv_layouts[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
                                                                   "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (STRETCH)"};
     static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (STRETCH)"};
-    char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40];
+    char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40], render[32];
     snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
     snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
     snprintf(lang, sizeof lang, "LANGUAGE: %s", k_languages[menu_language()]);
@@ -6690,22 +7130,27 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     snprintf(pad, sizeof pad, "GAMEPAD: %s", k_pad_layouts[pad_layout % screens::kPadLayouts]);
     snprintf(res, sizeof res, "%s %dP (SET %dP)",
         g_settings.resolution_locked ? "LOCKED" : "AUTO", selected_resolution(), g_settings.resolution);
-    if (has_darkmoon_profile()) {
-        const char *modes[] = {"BALANCED", "SHARP", "FAST"};
-        snprintf(cap, sizeof cap, "MODE: %s", modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)]);
-    } else if (cap_fps) snprintf(cap, sizeof cap, "FRAME LIMIT: %u", (unsigned)cap_fps);
-    else snprintf(cap, sizeof cap, "FRAME LIMIT: OFF");
-    const char *items[16] = {"BACK TO THE GAME", line, vol, lang, tv, pad, res, g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF"};
-    int item_count = 8;
-    if (cap_game) items[item_count++] = cap;
-    items[item_count++] = audio::adpcm_ahead_requested() ? "ENABLE DEBUG DSP TEST: ON" : "ENABLE DEBUG DSP TEST: OFF";
+    const char *modes[] = {"BALANCED", "SHARP", "FAST"};
+    snprintf(render, sizeof render, "RENDER MODE: %s", modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)]);
+    snprintf(cap, sizeof cap, "FRAME LIMIT: %s", frame_limit_labels[frame_limit_mode.load()]);
+    const char *items[18] = {"BACK TO THE GAME", line, vol, lang, tv, pad, res, g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF", cap};
+    int item_count = 9;
+    if (rows.render_mode >= 0) items[item_count++] = render;
+    items[item_count++] = "PERFORMANCE SETTINGS";
 #ifdef RECOMP_RESUMABLE
     items[item_count++] = "SAVE STATE";
     items[item_count++] = checkpoint::has_state() ? "LOAD STATE" : "LOAD STATE (EMPTY)";
 #endif
     items[item_count++] = "NETWORK SETTINGS";
     if (menu_can_open_converter_home) items[item_count++] = "CLOSE GAME AND RETURN TO 3DS HOME";
-    if (menu_rows().storage >= 0) items[item_count++] = "SHARED STORAGE";
+    if (rows.storage >= 0) items[item_count++] = "SHARED STORAGE";
+    char cheats[44];
+    if (rows.cheats >= 0) {
+        const auto choice = selected_cheat();
+        const auto name = choice ? cheat_name(choice - 1) : std::string("Off");
+        snprintf(cheats, sizeof cheats, "CHEAT: %.*s", static_cast<int>(std::min<size_t>(name.size(), 36)), name.data());
+        items[item_count++] = cheats;
+    }
     items[item_count++] = "QUIT TO WII U MENU";
     for (int i = 0; i < item_count; i++) {
         draw_text(w, h, items[i], 165, top + i * rowh + 4, count > 10 ? 3 : 4);
@@ -6714,9 +7159,9 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     const char *hint = "A: CHOOSE   LEFT/RIGHT: CHANGE   B: BACK";
     if (menu_item == 3 && menu_language() != kernel::cfg_language()) hint = "THE GAME CHANGES LANGUAGE WHEN IT NEXT STARTS";  // a game takes its language as it starts
     if (menu_item == 5 && pad_layout == 1) hint = "TOUCH IS OFF WHILE THE GAMEPAD SHOWS THE TOP";
-    if (menu_item == 8 && has_darkmoon_profile()) {
-        const char *hints[] = {top_rows == 720 ? "BALANCED: 85% SCALE, 30 FPS LIMIT" : "BALANCED: 30 FPS LIMIT",
-                               "SHARP: FULL RESOLUTION, 30 FPS LIMIT", "FAST: UNCAPPED; TIMING MAY CHANGE"};
+    if (menu_item == rows.render_mode) {
+        const char *hints[] = {top_rows == 720 ? "BALANCED: 85% SCALE AT 720P" : "BALANCED: STANDARD SCALE",
+                               "SHARP: FULL RESOLUTION", "FAST: REDUCED RENDER SCALE"};
         hint = hints[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
     }
     if (menu_item == 6) hint = resolution_pending() ? "X: AUTO/LOCK   APPLIES NEXT START" : "X: AUTO/LOCK";
@@ -6725,7 +7170,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     if (menu_item == state_item || menu_item == state_item + 1)
         if (const char *result = checkpoint::result_message()) hint = result;
 #endif
-    draw_text(w, h, hint, 165, 446, 2);
+    draw_text(w, h, recovery ? recovery : hint, 165, 446, 2);
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
 }
 #else
@@ -6771,20 +7216,18 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     static const char *const k_pad_layouts[screens::kPadLayouts] = {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top Screen (Stretch)"};
     const auto rows = menu_rows();
     const int count = rows.count(), quit = rows.quit;
-    char speed[16], vol[16], res[40], cap[16];
+    char speed[16], vol[16], res[40];
     snprintf(speed, sizeof speed, "%d%%", menu_speed);
     snprintf(vol, sizeof vol, "%d%%", menu_volume);
     snprintf(res, sizeof res, "%s %dp (set %dp)",
         g_settings.resolution_locked ? "Locked" : "Auto", selected_resolution(), g_settings.resolution);
-    if (cap_fps) snprintf(cap, sizeof cap, "%u fps", (unsigned)cap_fps);
-    else snprintf(cap, sizeof cap, "Off");
     const char *labels[20] = {"Back to Game", "Game Speed", "Volume", "Language", "TV Display", "GamePad Display", "Resolution", "FPS Counter", "Frame Limit"};
     const char *values[20] = {"", speed, vol, k_languages[menu_language()], k_tv_layouts[tv_layout % screens::kTvLayouts],
-                              k_pad_layouts[pad_layout % screens::kPadLayouts], res, g_settings.show_fps ? "On" : "Off", cap};
-    if (cap_game && has_darkmoon_profile()) {
+                              k_pad_layouts[pad_layout % screens::kPadLayouts], res, g_settings.show_fps ? "On" : "Off", frame_limit_labels[frame_limit_mode.load()]};
+    if (rows.render_mode >= 0) {
         const char *modes[] = {"Balanced", "Sharp", "Fast"};
-        labels[8] = "Rendering Mode";
-        values[8] = modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
+        labels[rows.render_mode] = "Rendering Mode";
+        values[rows.render_mode] = modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
     }
 #ifdef RECOMP_RESUMABLE
     const int state_item = rows.states;
@@ -6793,11 +7236,17 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
 #endif
     labels[rows.smooth] = "Screen Filter";
     values[rows.smooth] = screen_smooth.load(std::memory_order_relaxed) ? "Smooth" : "Sharp";
-    labels[rows.dsp_test] = "Enable Debug DSP Test";
-    values[rows.dsp_test] = audio::adpcm_ahead_requested() ? "On" : "Off";
+    labels[rows.performance] = "Performance Settings";
     labels[rows.network] = "Network Settings";
     if (rows.home >= 0) labels[rows.home] = "Close Game and Return to 3DS HOME";
     if (rows.storage >= 0) labels[rows.storage] = "Shared Storage";
+    std::string cheat_label;
+    if (rows.cheats >= 0) {
+        const auto choice = selected_cheat();
+        cheat_label = choice ? cheat_name(choice - 1) : "Off";
+        labels[rows.cheats] = "Cheat";
+        values[rows.cheats] = cheat_label.c_str();
+    }
     labels[quit] = "Return to Wii U Menu";
     values[quit] = "";
 
@@ -6810,9 +7259,11 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE,
                        GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
     // the blue ground, lighter at the top
+    const char *recovery = recovery_menu_reason.load(std::memory_order_relaxed);
     for (int b = 0; b < 24; b++) {
         const float f = b / 23.0f;
-        paint(0.45f - 0.18f * f, 0.59f - 0.20f * f, 0.86f - 0.16f * f);
+        if (recovery) paint(0.69f - 0.22f * f, 0.18f - 0.07f * f, 0.20f - 0.07f * f);
+        else paint(0.45f - 0.18f * f, 0.59f - 0.20f * f, 0.86f - 0.16f * f);
         fill(0, std::floor(H * b / 24), W, std::floor(H * (b + 1) / 24));
     }
     // the heading band, its light edge, and the title on a shadow
@@ -6822,11 +7273,11 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     }
     paint(0.64f, 0.73f, 0.93f);
     fill(0, at(56), W, at(58));
-    const char *title = menu_title.load(std::memory_order_relaxed);
+    const char *title = recovery ? "Recovery" : menu_title.load(std::memory_order_relaxed);
     const float title_x = std::floor((W - text_w(title, 30)) / 2);
     text(title, title_x + at(2), at(11) + at(2), 30, 0.04f, 0.07f, 0.16f);
     text(title, title_x, at(11), 30, 1, 1, 1);
-    std::string status;
+    std::string status = recovery ? recovery : "";
 #ifdef RECOMP_RESUMABLE
     if (const char *result = checkpoint::result_message(); status.empty() && result) status = result;
 #endif
@@ -7301,6 +7752,14 @@ static void draw_vcmenu_on(GX2ColorBuffer *cb, bool drc) {
 }
 
 static void draw_menu() {
+    if (performance_open) {
+        const auto view = performance_view();
+        draw_list_overlay(drc_cb, view, "B: BACK     A: TOGGLE");
+        draw_list_overlay(tv_cb, view, "B: BACK     A: TOGGLE");
+        tv_layout_shown = -1;
+        state_lost = true;
+        return;
+    }
 #if defined(RECOMP_MODULES) || defined(RECOMP_SD_SHADERS)
     if (storage_open) {
         const auto view = storage_view();
@@ -8029,6 +8488,7 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "poolspin") && v<=1) g_pool_idle_spin.store(v!=0,std::memory_order_relaxed);
     else if (!strcmp(name, "vssimd") && v<=1) g_cpu_vs_simd.store(v!=0,std::memory_order_relaxed);
     else if (!strcmp(name, "cpuattr") && v <= 15) gxt_cpu_attr = v;
+    else if (!strcmp(name, "scanouttime") && v <= 1) scanout_timing.store(v != 0, std::memory_order_relaxed);
     else if (!strcmp(name, "drawtrace") && v <= 1) draw_trace_enabled = v;
     else if (!strcmp(name, "bindcache") && v <= 1) {
         shader_bind_cache_enabled = v != 0;
@@ -8041,7 +8501,7 @@ bool gfx_set(const char *name, u32 v) {
         if (v == 4 && !vertex_tracker_available) return false;
         vertex_block_mode.store(v, std::memory_order_relaxed);
     }
-    else if (!strcmp(name, "vtxhash") && v <= 1) {
+    else if (!strcmp(name, "vtxhash") && v <= 2) {
         vertex_hash_experiment.store(v, std::memory_order_relaxed);
         vertex_blocks.fill({});
         vtx_drop_all = true;
@@ -8053,6 +8513,30 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "vtxtest") && v == 1 && vertex_tracker_available) vertex_write_test_requested.store(true, std::memory_order_relaxed);
     else if (!strcmp(name, "vtxcopy") && (v < 2 || v == 4 || v == 5))
         vertex_copy_mode.store(v, std::memory_order_relaxed);
+    else if (!strcmp(name, "vtxlinear") && v <= 1) {
+        if (v && (!wiiu::linear_write_audit_enabled.load(std::memory_order_relaxed) ||
+                  linear_vertex_reuse_rejected.load(std::memory_order_relaxed))) return false;
+        linear_vertex_reuse.store(v != 0, std::memory_order_relaxed);
+        vtx_drop_all.store(true, std::memory_order_relaxed);
+    }
+    else if (!strcmp(name, "vtxpacked") && v <= 1)
+        vertex_packed_integer.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "vtxproof") && v <= 2) {
+        if (v && !vertex_tracker_available) return false;
+        vertex_page_reuse.store(v, std::memory_order_relaxed);
+        vtx_drop_all = true;
+    }
+    else if (!strcmp(name, "vtxproofpages") && (v == 32 || v == 128 || v == VertexAuditPages::capacity)) {
+        vertex_proof_page_limit.store(v, std::memory_order_relaxed);
+    }
+    else if (!strcmp(name, "vtxaudit") && v <= 1) {
+        vertex_write_audit.store(v != 0, std::memory_order_relaxed);
+        vtx_drop_all = true;
+    }
+    else if (!strcmp(name, "vtxadaptive") && v <= 1) {
+        adaptive_vertex_cache.store(v != 0, std::memory_order_relaxed);
+        vtx_drop_all = true;
+    }
     else if (!strcmp(name, "vtxcache")) {  // the vertex data cache (vtx_cached); off drops what it holds
         use_vtx_cache = v;
         if (!v) vtx_drop_all = true;  // by the GPU thread, at its next flip
@@ -8071,7 +8555,7 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "capbypass") && v <= 1) {
         bypass_frame_cap.store(v != 0, std::memory_order_relaxed);
         LOG("[pace] runtime limiter %s (configured %u FPS)\n",
-            v ? "bypassed" : "restored", cap_fps);
+            v ? "bypassed" : "restored", cap_fps.load());
     }
     else if (!strcmp(name, "capfps")) cap_fps = v;  // the game's frames a second (frame_cap_wait); 0 for as fast as it goes
     else if (!strcmp(name, "gsshared")) g_gs_shared = v;  // geometry shader runs on two threads (vertex.cpp: gs_run_shared)
@@ -8211,10 +8695,18 @@ static void write_report() {
     LOG("[prof] VBlanks a top screen picture stayed up: 0 (never shown) %u, 1 %u, 2 %u, 3 %u, 4+ %u\n", st_pace[0], st_pace[1], st_pace[2], st_pace[3], st_pace[4]);
     memset(st_pace, 0, sizeof st_pace);
     {
-        u64 surf = 0;
-        for (const auto &x : surfaces) surf += x->mem1 ? 0 : (x->depth ? x->db.surface.imageSize : x->cb.surface.imageSize);
+        u64 surf = 0, fast_surfaces = depth_block ? depth_block_size : 0;
+        for (const auto &x : surfaces) {
+            if (x->shared_depth) continue;
+            (x->mem1 ? fast_surfaces : surf) += x->depth ? x->db.surface.imageSize : x->cb.surface.imageSize;
+        }
         LOG("[prof] memory the renderer holds: textures %u KB, vertex cache %u KB (%u buffers let go), surfaces outside MEM1 %u KB (%u surfaces)\n", (u32)(tex_memory >> 10),
             (u32)(vtx_cache_size >> 10), (u32)(vtx_retired.size()), (u32)(surf >> 10), (u32)surfaces.size());
+        LOG("[graphics-memory] mem1-surfaces-bytes=%llu mem2-surfaces-bytes=%llu texture-bytes=%llu vertex-ring-bytes=%u vertex-cache-payload-bytes=%llu vertex-retired-bytes=%llu vertex-retired-peak-bytes=%llu\n",
+            (unsigned long long)fast_surfaces, (unsigned long long)surf, (unsigned long long)tex_memory, RING_SIZE,
+            (unsigned long long)vtx_cache_size, (unsigned long long)vtx_retired_bytes,
+            (unsigned long long)vtx_retired_peak_bytes);
+        vtx_retired_peak_bytes = vtx_retired_bytes;
         // vertices the CPU shaded instead of the GPU, by why (vertex.cpp)
         static const char *const why[VCPU_COUNT] = {"no compiled shader", "geometry shader", "continued strip"};
         char line[300] = "";
@@ -8268,6 +8760,44 @@ static void write_report() {
     if (vertex_setup_profile.cross_list_checked)
         LOG("[vertex-block-audit] %u cross-list checks, %u changed without recorded invalidation\n",
             vertex_setup_profile.cross_list_checked, vertex_setup_profile.cross_list_changed);
+    if (cpu_timing_enabled())
+        LOG("[vertex-upload] hashed %llu bytes; uploaded %llu bytes; adaptive bypasses %llu\n",
+            (unsigned long long)vertex_setup_profile.hashed_bytes,
+            (unsigned long long)vertex_upload_bytes, (unsigned long long)adaptive_vertex_bypasses);
+    if (vertex_write_audit.load(std::memory_order_relaxed)) {
+        LOG("[vertex-write-audit] checks %llu; candidate bytes %llu; mismatches %llu; translated tracker %u\n",
+            (unsigned long long)vertex_audit_checks, (unsigned long long)vertex_audit_eligible_bytes,
+            (unsigned long long)vertex_audit_mismatches, (unsigned)vertex_tracker_available);
+        LOG("[vertex-page-audit] candidate bytes %llu; mismatches %llu\n",
+            (unsigned long long)vertex_audit_page_bytes, (unsigned long long)vertex_audit_page_mismatches);
+    }
+    if (linear_vertex_hash_bytes_avoided) {
+        LOG("[vertex-linear-reuse] skipped hashing %llu source bytes\n",
+            (unsigned long long)linear_vertex_hash_bytes_avoided);
+        linear_vertex_hash_bytes_avoided = 0;
+    }
+    if (linear_audit_checks) {
+        LOG("[vertex-linear-audit] checks %llu; candidate bytes %llu; mismatches %llu\n",
+            (unsigned long long)linear_audit_checks, (unsigned long long)linear_audit_candidate_bytes,
+            (unsigned long long)linear_audit_mismatches);
+        linear_audit_checks = linear_audit_candidate_bytes = linear_audit_mismatches = 0;
+    }
+    if (linear_changed_page_hash_bytes) {
+        LOG("[vertex-linear-page-cost] hashed bytes %llu; matching bytes %llu\n",
+            (unsigned long long)linear_changed_page_hash_bytes,
+            (unsigned long long)linear_changed_page_matching_bytes);
+        linear_changed_page_hash_bytes = linear_changed_page_matching_bytes = 0;
+    }
+    if (vertex_invalidation_scans_avoided)
+        LOG("[vertex-invalidation] %llu unrelated VRAM writes skipped the cache scan\n",
+            (unsigned long long)vertex_invalidation_scans_avoided);
+    vertex_invalidation_scans_avoided = 0;
+    if (vertex_page_reuses) LOG("[vertex-page-reuse] %llu content checks avoided\n",
+                                (unsigned long long)vertex_page_reuses);
+    vertex_page_reuses = 0;
+    vertex_audit_page_bytes = vertex_audit_page_mismatches = 0;
+    vertex_audit_checks = vertex_audit_eligible_bytes = vertex_audit_mismatches = 0;
+    vertex_upload_bytes = adaptive_vertex_bypasses = 0;
     vertex_setup_profile = {};
     st_attr_verts = st_attr_bytes = st_attr_streams = st_vtx_hits = st_vtx_misses = 0;
     if (ds_built > 10 * flips) {  // states built by the hundred per flip: which registers keep changing between the builds

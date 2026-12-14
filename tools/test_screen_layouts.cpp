@@ -145,6 +145,15 @@ int main() {
                 }
             }
 
+    for (bool classic : {false, true}) {
+        const wiiu::overlay::Rows profile(true, true, !classic, true, true, true, true);
+        CHECK(profile.render_mode == 9 && profile.dsp_test > profile.render_mode,
+              "rendering mode overlaps the frame limiter or DSP setting");
+        for (int row = 8; row < profile.count(); ++row)
+            CHECK(profile.hit(427, int(profile.top(row) + profile.height() / 2)) == row,
+                  "tap missed profile menu row %d", row);
+    }
+
     if (failures) {
         printf("%d checks failed\n", failures);
         return 1;

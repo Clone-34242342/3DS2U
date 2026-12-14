@@ -674,12 +674,25 @@ struct ForegroundRomfsRead {
 };
 static std::mutex background_romfs_io;
 
-static ssize_t background_romfs_read(int fd, void* buffer, size_t size, u64 offset) {
-    while (!romfs_workers_stopping.load(std::memory_order_relaxed)) {
+static ssize_t background_romfs_read(int fd, void* buffer, size_t size, u64 offset,
+                                     const std::atomic<bool>* enabled = nullptr) {
+    while (!romfs_workers_stopping.load(std::memory_order_relaxed) &&
+           (!enabled || enabled->load(std::memory_order_relaxed))) {
         if (!foreground_romfs_reads.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(background_romfs_io);
-            if (!foreground_romfs_reads.load(std::memory_order_relaxed))
-                return pread(fd, buffer, size, offset);
+            if (!foreground_romfs_reads.load(std::memory_order_relaxed) &&
+                (!enabled || enabled->load(std::memory_order_relaxed))) {
+                const OSTime start = wiiu::av_timing_enabled() ? OSGetSystemTime() : 0;
+                const auto result = pread(fd, buffer, size, offset);
+                if (start) {
+                    const OSTime end = OSGetSystemTime();
+                    LOG("[frame-trace] romfs-background start=%llu end=%llu offset=%llx length=%u returned=%lld\n",
+                        (unsigned long long)OSTicksToMicroseconds(start),
+                        (unsigned long long)OSTicksToMicroseconds(end),
+                        (unsigned long long)offset, (unsigned)size, (long long)result);
+                }
+                return result;
+            }
         }
         OSSleepTicks(OSMillisecondsToTicks(1));
     }
@@ -855,6 +868,7 @@ static std::mutex read_ahead_mutex;
 static OSEvent read_ahead_signal;
 static OSThread read_ahead_thread;
 static std::atomic<bool> read_ahead_started;
+static std::atomic<bool> read_ahead_enabled{true};
 static u64 read_ahead_clock;
 
 static int read_ahead_main(int, void*) {
@@ -869,6 +883,10 @@ static int read_ahead_main(int, void*) {
     }
     size_t next = 0;
     while (!romfs_workers_stopping) {
+        if (!read_ahead_enabled.load(std::memory_order_relaxed)) {
+            OSWaitEvent(&read_ahead_signal);
+            continue;
+        }
         ReadAheadLane* pending = nullptr;
         u64 generation = 0, offset = 0;
         size_t at = 0, count = 0;
@@ -886,7 +904,7 @@ static int read_ahead_main(int, void*) {
             }
         }
         if (!pending) { OSWaitEvent(&read_ahead_signal); continue; }
-        const bool ok = background_romfs_read(fd, buffer, count, offset) == (ssize_t)count;
+        const bool ok = background_romfs_read(fd, buffer, count, offset, &read_ahead_enabled) == (ssize_t)count;
         {
             std::lock_guard<std::mutex> lock(read_ahead_mutex);
             if (pending->generation == generation) {
@@ -922,8 +940,14 @@ static void start_read_ahead() {
     } else read_ahead_lanes.reset();
 }
 
+void set_romfs_read_ahead_enabled(bool enabled) {
+    read_ahead_enabled.store(enabled, std::memory_order_relaxed);
+    if (read_ahead_started.load(std::memory_order_relaxed)) OSSignalEvent(&read_ahead_signal);
+}
+
 static bool read_ahead_lookup(void* dst, u64 offset, u32 size) {
-    if (!read_ahead_started || !size) return false;
+    if (!read_ahead_started || !size ||
+        !read_ahead_enabled.load(std::memory_order_relaxed)) return false;
     auto file = std::upper_bound(romfs_index.begin(), romfs_index.end(), offset,
         [](u64 at, const RomfsFile& f) { return at < f.off; });
     if (file == romfs_index.begin()) return false;
@@ -1004,6 +1028,11 @@ static bool read_romfs_warm_range(void* dst, u64 offset, u32 size) {
     --it;
     const u64 inside = offset - it->offset;
     if (inside >= it->size || size > it->size - inside) return false;
+    if (!romfs_warm_enabled.load(std::memory_order_relaxed)) {
+        romfs_warm_bypasses.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    romfs_warm_hits.fetch_add(1, std::memory_order_relaxed);
     memcpy(dst, it->bytes.get() + inside, size);
     return true;
 }

@@ -72,10 +72,12 @@ struct FramebufferInfo {
     bool valid;
 };
 FramebufferInfo gsp_framebuffer(int screen);  // what the LCD shows (any thread)
+u32 hid_held_buttons();                      // guest kernel lock held
 void gsp_vblank();                             // (host thread, lock not held) VBlank interrupts
 u32 gsp_swaps(int screen);                     // (any thread) the VBlanks at which that screen changed buffer, so far
 struct GspFrameStats {
     u32 vblanks, requests[2], changes[2];
+    u64 top_request_ticks;  // Wii U diagnostic clock, or zero when disabled
 };
 GspFrameStats gsp_frame_stats();  // one coherent snapshot, protected by the framebuffer mutex
 

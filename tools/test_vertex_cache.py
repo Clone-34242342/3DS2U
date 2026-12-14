@@ -32,7 +32,18 @@ def main():
     out = args.out or Path(build3ds.WORK) / 'selftest/vertex_cache'
     out.mkdir(parents=True, exist_ok=True)
     source = (args.backend or root / 'port/wiiu/gx2_backend.cpp').read_text()
-    cache = source[source.index('struct VtxEntry {'):source.index('// A target the game draws at twice')]
+    cache_start = source.find('std::atomic<bool> adaptive_vertex_cache')
+    if cache_start < 0:
+        cache_start = source.index('struct VtxEntry {')
+    cache = source[cache_start:source.index('// A target the game draws at twice')]
+    if 'std::atomic<bool> adaptive_vertex_cache' in cache:
+        cache = '#define VTX_ADAPTIVE_CACHE\n' + cache
+    # The cache tests supply their own fill functions. The production copy
+    # routines use PowerPC assembly and are compiled in the Wii U build.
+    if 'std::atomic<u32> vertex_copy_mode' in cache:
+        start = cache.index('std::atomic<u32> vertex_copy_mode')
+        end = cache.index('// A buffer holding what fill makes', start)
+        cache = cache[:start] + cache[end:]
     hash_source = (root / 'third_party/3dsrecomp/runtime/gpu/gpu.cpp').read_text()
     production = function(hash_source, 'u64 hash_bytes(').replace('u64 hash_bytes(', 'u64 production_hash_bytes(', 1)
     if not args.backend or 'const float *constant_vertex(' in source:
